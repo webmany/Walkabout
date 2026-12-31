@@ -1,0 +1,288 @@
+/* Plain HTTP/1.0 over bsdsocket.library. HTTPS (AmiSSL) comes later. */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+
+#include <exec/types.h>
+#include <proto/exec.h>
+#include <proto/socket.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netdb.h>
+
+#include "net.h"
+#include "url.h"
+
+#define USER_AGENT     "BoingBrowse/0.1 (AmigaOS 3.2; 68k)"
+#define MAX_REDIRECTS  5
+#define MAX_RESPONSE   (16L * 1024 * 1024)
+#define RECV_CHUNK     8192
+
+extern struct Library *SocketBase;     /* opened in main.c */
+
+static int ci_prefix(const char *s, const char *prefix)
+{
+    while (*prefix) {
+        if (tolower((unsigned char)*s) != tolower((unsigned char)*prefix))
+            return 0;
+        s++;
+        prefix++;
+    }
+    return 1;
+}
+
+int http_header(const HttpResponse *resp, const char *name, char *out, int outlen)
+{
+    const char *line = resp->headers;
+    size_t nlen = strlen(name);
+
+    if (!line || outlen <= 0)
+        return -1;
+    /* Skip the status line. */
+    line = strchr(line, '\n');
+    while (line && *line) {
+        line++;
+        if (ci_prefix(line, name) && line[nlen] == ':') {
+            const char *v = line + nlen + 1;
+            int n = 0;
+            while (*v == ' ' || *v == '\t')
+                v++;
+            while (*v && *v != '\r' && *v != '\n' && n < outlen - 1)
+                out[n++] = *v++;
+            out[n] = '\0';
+            return 0;
+        }
+        line = strchr(line, '\n');
+    }
+    return -1;
+}
+
+void http_free(HttpResponse *resp)
+{
+    free(resp->data);
+    memset(resp, 0, sizeof(*resp));
+}
+
+static int send_all(long s, const char *buf, long len)
+{
+    while (len > 0) {
+        long n = send(s, (APTR)buf, len, 0);
+        if (n <= 0)
+            return -1;
+        buf += n;
+        len -= n;
+    }
+    return 0;
+}
+
+/* Locate the blank line ending the headers. Returns the offset of the body
+   or -1 if not seen yet. */
+static long find_body(const char *buf, long len)
+{
+    long i;
+    for (i = 0; i + 1 < len; i++) {
+        if (buf[i] == '\n' && buf[i + 1] == '\n')
+            return i + 2;
+        if (i + 3 < len && buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n')
+            return i + 4;
+    }
+    return -1;
+}
+
+static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
+                      HttpProgressFn progress, void *userdata)
+{
+    struct hostent *he;
+    struct sockaddr_in sa;
+    char req[URL_PATH_MAX + URL_HOST_MAX + 256];
+    char host[URL_HOST_MAX + 8];
+    char *buf;
+    long s, len = 0, cap = 64 * 1024, body_at = -1, total = -1;
+    int reqlen;
+
+    memset(resp, 0, sizeof(*resp));
+
+    if (!SocketBase) {
+        snprintf(err, (size_t)errlen, "No TCP/IP stack is running (bsdsocket.library not found). Start Roadshow or another stack first.");
+        return -1;
+    }
+
+    he = gethostbyname((STRPTR)u->host);
+    if (!he) {
+        snprintf(err, (size_t)errlen, "Can't find the server \"%s\".", u->host);
+        return -1;
+    }
+
+    s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) {
+        snprintf(err, (size_t)errlen, "Can't create a network socket.");
+        return -1;
+    }
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_len = sizeof(sa);
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(u->port);
+    memcpy(&sa.sin_addr, he->h_addr, (size_t)he->h_length);
+
+    if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        CloseSocket(s);
+        snprintf(err, (size_t)errlen, "Can't connect to %s port %u.", u->host, (unsigned)u->port);
+        return -1;
+    }
+
+    if (u->port == 80)
+        snprintf(host, sizeof(host), "%s", u->host);
+    else
+        snprintf(host, sizeof(host), "%s:%u", u->host, (unsigned)u->port);
+
+    reqlen = snprintf(req, sizeof(req),
+                      "GET %s HTTP/1.0\r\n"
+                      "Host: %s\r\n"
+                      "User-Agent: " USER_AGENT "\r\n"
+                      "Accept: text/html, text/plain;q=0.9, */*;q=0.5\r\n"
+                      "Accept-Charset: utf-8, iso-8859-1;q=0.8\r\n"
+                      "Connection: close\r\n"
+                      "\r\n",
+                      u->path, host);
+
+    if (send_all(s, req, reqlen) < 0) {
+        CloseSocket(s);
+        snprintf(err, (size_t)errlen, "The connection to %s was closed while sending.", u->host);
+        return -1;
+    }
+
+    buf = malloc((size_t)cap + 1);
+    if (!buf) {
+        CloseSocket(s);
+        snprintf(err, (size_t)errlen, "Out of memory.");
+        return -1;
+    }
+
+    for (;;) {
+        long n;
+        if (cap - len < RECV_CHUNK) {
+            char *nb;
+            if (cap >= MAX_RESPONSE) {
+                free(buf);
+                CloseSocket(s);
+                snprintf(err, (size_t)errlen, "The page is too large (over %ld MB).", MAX_RESPONSE / (1024 * 1024));
+                return -1;
+            }
+            cap *= 2;
+            nb = realloc(buf, (size_t)cap + 1);
+            if (!nb) {
+                free(buf);
+                CloseSocket(s);
+                snprintf(err, (size_t)errlen, "Out of memory.");
+                return -1;
+            }
+            buf = nb;
+        }
+        n = recv(s, buf + len, RECV_CHUNK, 0);
+        if (n < 0) {
+            free(buf);
+            CloseSocket(s);
+            snprintf(err, (size_t)errlen, "The connection to %s failed while loading.", u->host);
+            return -1;
+        }
+        if (n == 0)
+            break;
+        len += n;
+
+        if (body_at < 0) {
+            body_at = find_body(buf, len);
+            if (body_at >= 0) {
+                char cl[24];
+                buf[body_at - 1] = '\0';          /* temporarily end the headers */
+                resp->headers = buf;
+                if (http_header(resp, "Content-Length", cl, sizeof(cl)) == 0)
+                    total = atol(cl);
+                buf[body_at - 1] = '\n';
+                resp->headers = NULL;
+            }
+        }
+
+        if (progress && progress(userdata, body_at >= 0 ? len - body_at : 0, total)) {
+            free(buf);
+            CloseSocket(s);
+            snprintf(err, (size_t)errlen, "Stopped.");
+            return 1;
+        }
+        if (total >= 0 && body_at >= 0 && len - body_at >= total)
+            break;
+    }
+    CloseSocket(s);
+
+    if (body_at < 0) {
+        free(buf);
+        snprintf(err, (size_t)errlen, "%s sent an incomplete reply.", u->host);
+        return -1;
+    }
+
+    buf[len] = '\0';
+    buf[body_at - 1] = '\0';
+    resp->data = buf;
+    resp->headers = buf;
+    resp->body = buf + body_at;
+    resp->body_len = len - body_at;
+    if (total >= 0 && resp->body_len > total) {
+        resp->body_len = total;
+        resp->body[total] = '\0';
+    }
+
+    if (sscanf(buf, "HTTP/%*d.%*d %d", &resp->status) != 1) {
+        http_free(resp);
+        snprintf(err, (size_t)errlen, "%s did not send a valid HTTP reply.", u->host);
+        return -1;
+    }
+    return 0;
+}
+
+int http_get(const char *url, HttpResponse *resp,
+             char *final_url, int final_len,
+             char *err, int errlen,
+             HttpProgressFn progress, void *userdata)
+{
+    Url u, next;
+    int redirects, rc;
+    char loc[URL_PATH_MAX];
+
+    if (url_parse(url, &u) != 0) {
+        snprintf(err, (size_t)errlen, "\"%s\" is not a valid address.", url);
+        return -1;
+    }
+
+    for (redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
+        if (strcmp(u.scheme, "http") != 0) {
+            url_format(&u, final_url, final_len);
+            if (strcmp(u.scheme, "https") == 0)
+                snprintf(err, (size_t)errlen, "Secure (https://) pages aren't supported yet. That needs AmiSSL, which is coming in a later version.");
+            else
+                snprintf(err, (size_t)errlen, "BoingBrowse can't open %s:// addresses.", u.scheme);
+            return -1;
+        }
+
+        rc = fetch_once(&u, resp, err, errlen, progress, userdata);
+        if (rc != 0)
+            return rc;
+
+        switch (resp->status) {
+        case 301: case 302: case 303: case 307: case 308:
+            if (http_header(resp, "Location", loc, sizeof(loc)) == 0 && url_resolve(&u, loc, &next) == 0) {
+                http_free(resp);
+                u = next;
+                continue;
+            }
+            break;
+        }
+        url_format(&u, final_url, final_len);
+        return 0;
+    }
+
+    http_free(resp);
+    snprintf(err, (size_t)errlen, "Too many redirects.");
+    return -1;
+}
