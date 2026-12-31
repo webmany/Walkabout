@@ -29,8 +29,9 @@ int layout_image_box(const Doc *doc, const Measurer *m, const DocItem *it,
     }
     if (W <= 0 || H <= 0)
         return 0;
-    *w = W;
-    *h = H;
+    /* as for width= and height=: no box bigger than 4096 (line heights are 16-bit) */
+    *w = W > 4096 ? 4096 : W;
+    *h = H > 4096 ? 4096 : H;
     return 1;
 }
 
@@ -1311,6 +1312,21 @@ int layout_run(Layout *lo, const Doc *doc, const Measurer *m, int width)
     }
 
     lo->height = s.y + LAYOUT_MARGIN;
+    /* give back what the doubling didn't use; the next layout grows it again */
+    if (lo->nfrags > 0 && lo->nfrags < lo->cap) {
+        Frag *nf = realloc(lo->frags, (size_t)lo->nfrags * sizeof(Frag));
+        if (nf) {
+            lo->frags = nf;
+            lo->cap = lo->nfrags;
+        }
+    }
+    if (lo->nboxes > 0 && lo->nboxes < lo->boxcap) {
+        LBox *nb = realloc(lo->boxes, (size_t)lo->nboxes * sizeof(LBox));
+        if (nb) {
+            lo->boxes = nb;
+            lo->boxcap = lo->nboxes;
+        }
+    }
     return s.failed ? -1 : 0;
 }
 

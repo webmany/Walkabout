@@ -2197,6 +2197,38 @@ static void init_parser(Parser *p, Doc *d)
     p->eff_bold = p->eff_italic = p->eff_fixed = p->eff_underline = p->eff_size = CSS_UNSET;
 }
 
+/* Give back what the doubling arrays didn't use: about a fifth of a
+   page's memory, kept for as long as it is shown. */
+static void *fit(void *a, long n, long *cap, size_t size)
+{
+    void *na;
+    if (!a || n <= 0 || n >= *cap)
+        return a;
+    na = realloc(a, (size_t)n * size);
+    if (!na)
+        return a;
+    *cap = n;
+    return na;
+}
+
+static void doc_trim(Doc *d)
+{
+    long lc = d->links_cap;
+    d->items = fit(d->items, d->nitems, &d->items_cap, sizeof(DocItem));
+    d->pool = fit(d->pool, d->pool_len + 1, &d->pool_cap, 1);
+    if (d->nlinks > 0 && d->nlinks < lc) {
+        long *a = realloc(d->links, (size_t)d->nlinks * sizeof(long));
+        long *b = realloc(d->link_targets, (size_t)d->nlinks * sizeof(long));
+        if (a)
+            d->links = a;
+        if (b)
+            d->link_targets = b;
+        d->links_cap = d->nlinks;          /* both hold at least this many */
+    }
+    d->images = fit(d->images, d->nimages, &d->images_cap, sizeof(DocImage));
+    d->boxes = fit(d->boxes, d->nboxes, &d->boxes_cap, sizeof(DocBox));
+}
+
 static Doc *finish(Parser *p, char *buf)
 {
     flush_word(p);
@@ -2214,6 +2246,7 @@ static Doc *finish(Parser *p, char *buf)
         doc_free(p->doc);
         return NULL;
     }
+    doc_trim(p->doc);
     return p->doc;
 }
 
@@ -2888,5 +2921,6 @@ Doc *doc_compose_frames(const Doc *top, Doc *const *docs, int ndocs, DocResolveF
         doc_free(d);
         return NULL;
     }
+    doc_trim(d);
     return d;
 }

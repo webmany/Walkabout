@@ -22,8 +22,8 @@ typedef struct {
     long  item;          /* index into doc->items */
     int   x, w;          /* left edge and width, in page coordinates */
     long  top;           /* top of the line it is on */
-    int   height;        /* height of that line */
-    int   baseline;      /* baseline offset from top */
+    short height;        /* height of that line (pictures are at most 4096 high) */
+    short baseline;      /* baseline offset from top */
     /* Table cells sit side by side, so frags (kept in item order) are not
        sorted by position. These two keys are, for finding what is in view:
        reach = lowest bottom of this frag and all before it,

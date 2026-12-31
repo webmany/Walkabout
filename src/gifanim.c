@@ -32,11 +32,17 @@ static int pal_index(GifAnim *g, const unsigned char *rgb)
     return g->ncolors++;
 }
 
+/* The LZW tables: 16 KB, only while decoding. */
+typedef struct {
+    unsigned short prefix[4096];
+    unsigned char suffix[4096], stack[4097];
+} Lzw;
+
 /* LZW-decode one frame's pixels (palette indexes) into out (w*h). */
-static int lzw(Rd *r, unsigned char *out, long npix)
+static int lzw(Rd *r, Lzw *t, unsigned char *out, long npix)
 {
-    static unsigned short prefix[4096];
-    static unsigned char suffix[4096], stack[4097];
+    unsigned short *prefix = t->prefix;
+    unsigned char *suffix = t->suffix, *stack = t->stack;
     int min = byte(r), clear, eoi, avail, size, mask, old = -1, first = 0, bits = 0, n, code;
     unsigned long acc = 0;
     long o = 0;
@@ -141,6 +147,7 @@ int gifanim_decode(const void *data, long len, long max_pixels, GifAnim *g)
     Rd r;
     unsigned char gct[256 * 3], lct[256 * 3], map[256];
     unsigned char *canvas = NULL, *prev = NULL, *pix = NULL;
+    Lzw *tab = NULL;
     int flags, gsize = 0, i, cap = 0;
     int delay = 0, trans = -1, disposal = 0;
     long npix;
@@ -170,7 +177,8 @@ int gifanim_decode(const void *data, long len, long max_pixels, GifAnim *g)
         r.pos += 3 * gsize;
     }
     g->transparent = 255;
-    if (!(canvas = malloc((size_t)npix)) || !(prev = malloc((size_t)npix)) || !(pix = malloc((size_t)npix)))
+    if (!(canvas = malloc((size_t)npix)) || !(prev = malloc((size_t)npix)) || !(pix = malloc((size_t)npix)) ||
+        !(tab = malloc(sizeof(Lzw))))
         goto fail;
     memset(canvas, 255, (size_t)npix);
 
@@ -233,7 +241,7 @@ int gifanim_decode(const void *data, long len, long max_pixels, GifAnim *g)
                     goto fail;
                 pix = np;
             }
-            if (lzw(&r, pix, fpix) < 0)
+            if (lzw(&r, tab, pix, fpix) < 0)
                 goto fail;
             if (disposal == 3)
                 memcpy(prev, canvas, (size_t)npix);
@@ -301,6 +309,7 @@ int gifanim_decode(const void *data, long len, long max_pixels, GifAnim *g)
     free(canvas);
     free(prev);
     free(pix);
+    free(tab);
     if (g->nframes < 2) {
         gifanim_free(g);
         return -1;                             /* one frame: the datatype shows it */
@@ -310,6 +319,7 @@ fail:
     free(canvas);
     free(prev);
     free(pix);
+    free(tab);
     gifanim_free(g);
     return -1;
 }

@@ -233,7 +233,17 @@ typedef struct {
     long  css_len;
     int   charset;              /* from its Content-Type (TEXT_AUTO if none) */
 } FrameSrc;
-static FrameSrc frames[MAX_FRAMES], next_frames[MAX_FRAMES];
+/* 33 KB each, so made only for frameset pages */
+static FrameSrc *frames, *next_frames;
+
+static BOOL frames_alloc(void)
+{
+    if (!frames)
+        frames = calloc(MAX_FRAMES, sizeof(FrameSrc));
+    if (!next_frames)
+        next_frames = calloc(MAX_FRAMES, sizeof(FrameSrc));
+    return frames && next_frames;
+}
 static int nframes, next_nframes;
 
 /* the character set of 'source', and of the next page show_content gets */
@@ -1289,7 +1299,16 @@ static void show_content(const char *text, long len, BOOL is_html)
             free(frames[k].src);
             free(frames[k].css);
         }
-        memcpy(frames, next_frames, sizeof(frames));
+        if (next_nframes > 0) {
+            FrameSrc *t = frames;          /* the new page's frames become these */
+            frames = next_frames;
+            next_frames = t;
+            memset(next_frames, 0, MAX_FRAMES * sizeof(FrameSrc));
+        } else {
+            free(frames);                  /* no frames: give the tables back */
+            free(next_frames);
+            frames = next_frames = NULL;
+        }
         nframes = next_nframes;
         last_frame = -1;
         if (!nframes && show_frame_source) {
@@ -1297,7 +1316,6 @@ static void show_content(const char *text, long len, BOOL is_html)
             set_menu_check(MID_FRAMESOURCE, FALSE);
         }
         set_menu_enabled(MID_FRAMESOURCE, nframes > 0);
-        memset(next_frames, 0, sizeof(next_frames));
         next_nframes = 0;
     }
     build_page();
@@ -1736,6 +1754,8 @@ static void fetch_frames(const char *html, long len, const char *page_url, int m
     n = probe ? doc_frame_count(probe) : 0;
     if (n > MAX_FRAMES)
         n = MAX_FRAMES;
+    if (n > 0 && !frames_alloc())
+        n = 0;
     loading = TRUE;
     update_nav_buttons();
     for (k = 0; k < n && !quit_requested; k++) {
