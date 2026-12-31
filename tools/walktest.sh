@@ -8,7 +8,8 @@
 # Kickstart 3.2.2, the System folder from make_testsys.py as DH0:, this
 # repository as Walkabout: (WA:), WinUAE's bsdsocket emulation for
 # networking, the serial port on TCP 127.0.0.1:$WA_SERIAL_PORT for a Shell,
-# and the parallel port (printer) writing to $BASE/printer.out.
+# the parallel port (printer) writing to $BASE/printer.out, and a UAEGfx
+# graphics card if Picasso96 is installed on the test disk.
 
 set -e
 HERE=$(cd "$(dirname "$0")/.." && pwd)
@@ -52,6 +53,12 @@ gfx_flickerfixer=true
 gfx_center_horizontal=smart
 gfx_center_vertical=smart
 EOF
+
+# An RTG card (UAEGfx, 32 MB) when Picasso96 is on the test disk;
+# WA_RTG=0 leaves it out.
+if [ "${WA_RTG:-1}" != 0 ] && [ -f "$BASE/System/Libs/Picasso96/rtg.library" ]; then
+    printf 'gfxcard_size=32\ngfxcard_type=ZorroIII\n' >> "$CONF"
+fi
 
 if [ "$1" = "--config" ]; then
     echo "$CONF"

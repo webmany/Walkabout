@@ -298,6 +298,19 @@ go out as Super combinations, which WinUAE (Super-Q quits it) or the Linux
 desktop may take for themselves. Use menus through `Ptr` instead. Stop Walkabout with `Break` and its process
 number (from `Status`) instead.
 
+### A graphics card (RTG)
+
+With Picasso96 on the test disk, `tools/walktest.sh` adds a 32 MB UAEGfx
+card (`WA_RTG=0` leaves it out). Picasso96 2.0 is shareware from Aminet
+(`driver/video/Picasso96.lha`); it is not in this repository. Install by
+hand into the test System folder: `Libs/Picasso96API.library`,
+`Libs/Picasso96/` rtg.library, emulation.library and uaegfx.card,
+`Devs/Picasso96Settings`, and `Devs/Monitors/UAEGfx` (the Picasso96
+monitor) with the tooltype `BOARDTYPE=uaegfx`. Leave out its old
+picture.datatype. Then `WA:tools/amiga/Modes` lists the modes and
+`WA:tools/amiga/Modes WB 50041100 16` puts Workbench on 800x600 in
+16-bit colour from the next boot.
+
 ## Source layout
 
 | File | What it does |

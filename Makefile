@@ -99,6 +99,10 @@ clean:
 tools/amiga/Ptr: tools/amiga/ptr.c
 	$(CC) $(CPU) -O2 -noixemul -Wall -o $@ $<
 
+# Modes: lists screen modes; "Modes WB <id> <depth>" sets Workbench's.
+tools/amiga/Modes: tools/amiga/modes.c
+	$(CC) $(CPU) -O2 -noixemul -Wall -o $@ $<
+
 # DTest: checks datatypes picture decoding of a file on the test machine.
 tools/amiga/DTest: tools/amiga/dtest.c
 	$(CC) $(CPU) -O2 -noixemul -Wall -o $@ $<
