@@ -23,6 +23,11 @@ int  http_get(const char *url, HttpResponse *resp,
 
 void http_free(HttpResponse *resp);
 
+/* Ask the next http_get only for a newer copy than the one cached (from
+   its Last-Modified and ETag headers; either may be NULL). The server then
+   replies 304 Not Modified if the cached copy is still good. */
+void http_set_validators(const char *last_modified, const char *etag);
+
 /* Proxy settings to use from now on (NULL: none). The pointer is kept. */
 struct Prefs;
 void http_use_prefs(const struct Prefs *prefs);

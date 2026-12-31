@@ -7,7 +7,8 @@
 # The machine: A1200 (AGA) with a 68040 + FPU, 2 MB chip, 128 MB fast RAM,
 # Kickstart 3.2.2, the System folder from make_testsys.py as DH0:, this
 # repository as BoingBrowse: (BB:), WinUAE's bsdsocket emulation for
-# networking, and the serial port on TCP 127.0.0.1:$BB_SERIAL_PORT for a Shell.
+# networking, the serial port on TCP 127.0.0.1:$BB_SERIAL_PORT for a Shell,
+# and the parallel port (printer) writing to $BASE/printer.out.
 
 set -e
 HERE=$(cd "$(dirname "$0")/.." && pwd)
@@ -41,6 +42,7 @@ filesystem2=rw,DH0:System:$BASE/System,1
 filesystem2=rw,BB:BoingBrowse:$HERE,-128
 bsdsocket_emu=true
 unix.serial_port=TCP://127.0.0.1:$PORT
+unix.parallel_port=$BASE/printer.out
 serial_direct=true
 sound_output=none
 gfx_width_windowed=1280

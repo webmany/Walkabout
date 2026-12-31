@@ -5,3 +5,11 @@ build/
 tools/amiga/Ptr
 tools/amiga/DTest
 __pycache__/
+Cache/
+tools/amiga/SetPrinter
+tools/amiga/PrTest
+tools/amiga/ParTest
+tools/amiga/Devs
+tools/amiga/GetPrefs
+tools/amiga/Snoop
+tools/amiga/DumpTest

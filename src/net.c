@@ -25,6 +25,9 @@
 
 extern struct Library *SocketBase;     /* opened in main.c */
 
+
+/* If-Modified-Since / If-None-Match for the next http_get. */
+static char valid_lm[64], valid_etag[128];
 static const Prefs *net_prefs;
 
 void http_use_prefs(const struct Prefs *prefs)
@@ -125,7 +128,7 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
 {
     struct hostent *he;
     struct sockaddr_in sa;
-    static char req[2 * URL_PATH_MAX + 2 * URL_HOST_MAX + 256];
+    static char req[2 * URL_PATH_MAX + 2 * URL_HOST_MAX + 512];
     static char host[URL_HOST_MAX + 8];
     static char target[URL_PATH_MAX + URL_HOST_MAX + 32];
     const char *conn_host = u->host, *proxy_host = NULL;
@@ -187,9 +190,17 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
                       "User-Agent: " USER_AGENT "\r\n"
                       "Accept: text/html, text/plain;q=0.9, */*;q=0.5\r\n"
                       "Accept-Charset: utf-8, iso-8859-1;q=0.8\r\n"
+                      "%s%s%s%s%s%s"
                       "Connection: close\r\n"
                       "\r\n",
-                      target, host);
+                      target, host,
+                      valid_lm[0] ? "If-Modified-Since: " : "", valid_lm, valid_lm[0] ? "\r\n" : "",
+                      valid_etag[0] ? "If-None-Match: " : "", valid_etag, valid_etag[0] ? "\r\n" : "");
+    if (reqlen >= (int)sizeof(req)) {
+        CloseSocket(s);
+        snprintf(err, (size_t)errlen, "The address is too long.");
+        return -1;
+    }
 
     if (send_all(s, req, reqlen) < 0) {
         CloseSocket(s);
@@ -284,7 +295,28 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
     return 0;
 }
 
+void http_set_validators(const char *last_modified, const char *etag)
+{
+    snprintf(valid_lm, sizeof(valid_lm), "%s", last_modified ? last_modified : "");
+    snprintf(valid_etag, sizeof(valid_etag), "%s", etag ? etag : "");
+}
+
+static int http_get_inner(const char *url, HttpResponse *resp,
+             char *final_url, int final_len,
+             char *err, int errlen,
+             HttpProgressFn progress, void *userdata);
+
 int http_get(const char *url, HttpResponse *resp,
+             char *final_url, int final_len,
+             char *err, int errlen,
+             HttpProgressFn progress, void *userdata)
+{
+    int rc = http_get_inner(url, resp, final_url, final_len, err, errlen, progress, userdata);
+    valid_lm[0] = valid_etag[0] = '\0';     /* for one fetch only */
+    return rc;
+}
+
+static int http_get_inner(const char *url, HttpResponse *resp,
              char *final_url, int final_len,
              char *err, int errlen,
              HttpProgressFn progress, void *userdata)

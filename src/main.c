@@ -55,8 +55,10 @@
 #include "icons_data.h"
 #include "prefs.h"
 #include "prefswin.h"
+#include "cache.h"
+#include "print.h"
 
-#define VERSION_STR "0.4"
+#define VERSION_STR "0.5"
 static const char version_tag[] __attribute__((used)) = "$VER: BoingBrowse " VERSION_STR " (31.12.2026)";
 
 /* Programs started with Run get the Shell's stack (often only 4 KB).
@@ -109,12 +111,14 @@ static const struct { const char *label; const char *url; } directory[] = {
 
 enum {
     MID_OPEN = 1, MID_RELOAD, MID_QUIT, MID_SOURCE, MID_BACK, MID_FORWARD, MID_HOME,
-    MID_ABOUT, MID_AUTOIMG, MID_PREFS, MID_NETPREFS, MID_SAVEOPTS, MID_DIR = 100
+    MID_ABOUT, MID_AUTOIMG, MID_PREFS, MID_NETPREFS, MID_SAVEOPTS, MID_PRINT, MID_DIR = 100
 };
 
 static struct NewMenu menus[] = {
     { NM_TITLE, (STRPTR)"File",                 NULL, 0, 0, NULL },
     { NM_ITEM,  (STRPTR)"Open Location...",     (STRPTR)"L", 0, 0, (APTR)MID_OPEN },
+    { NM_ITEM,  NM_BARLABEL,                    NULL, 0, 0, NULL },
+    { NM_ITEM,  (STRPTR)"Print...",             (STRPTR)"P", 0, 0, (APTR)MID_PRINT },
     { NM_ITEM,  NM_BARLABEL,                    NULL, 0, 0, NULL },
     { NM_ITEM,  (STRPTR)"Quit",                 (STRPTR)"Q", 0, 0, (APTR)MID_QUIT },
     { NM_TITLE, (STRPTR)"View",                 NULL, 0, 0, NULL },
@@ -125,7 +129,7 @@ static struct NewMenu menus[] = {
     { NM_ITEM,  (STRPTR)"Forward",              (STRPTR)"]", 0, 0, (APTR)MID_FORWARD },
     { NM_ITEM,  (STRPTR)"Home",                 (STRPTR)"H", 0, 0, (APTR)MID_HOME },
     { NM_TITLE, (STRPTR)"Options",              NULL, 0, 0, NULL },
-    { NM_ITEM,  (STRPTR)"General Preferences...", (STRPTR)"P", 0, 0, (APTR)MID_PREFS },
+    { NM_ITEM,  (STRPTR)"General Preferences...", NULL, 0, 0, (APTR)MID_PREFS },
     { NM_ITEM,  (STRPTR)"Network Preferences...", NULL, 0, 0, (APTR)MID_NETPREFS },
     { NM_ITEM,  NM_BARLABEL,                    NULL, 0, 0, NULL },
     { NM_ITEM,  (STRPTR)"Auto Load Images",     NULL, CHECKIT | MENUTOGGLE | CHECKED, 0, (APTR)MID_AUTOIMG },
@@ -180,9 +184,14 @@ static char  progress_label[40] = "Document";
 /* Navigation asked for while something is loading: loading stops, then this
    happens. */
 enum { NAV_NONE, NAV_URL, NAV_HISTORY, NAV_REBUILD };
-static struct { int kind; int delta; BOOL add_history; char url[URL_MAX]; } pending;
+static struct { int kind; int delta; BOOL add_history; int mode; char url[URL_MAX]; } pending;
 
-static void go(const char *typed, BOOL add_history);
+/* How to use the cache: as the settings say, as-is for Back and Forward,
+   or always check with the server for Reload. */
+enum { FETCH_NORMAL, FETCH_HISTORY, FETCH_RELOAD };
+static int page_mode = FETCH_NORMAL;      /* for the current page's images too */
+
+static void go(const char *typed, BOOL add_history, int mode);
 static void go_history(int delta);
 static void load_images(void);
 static void handle_input(ULONG result, UWORD code);
@@ -293,6 +302,7 @@ static void update_nav_buttons(void)
     SetGadgetAttrs((struct Gadget *)tool(GID_BACK), win, NULL, GA_Disabled, hist_pos <= 0, TAG_END);
     SetGadgetAttrs((struct Gadget *)tool(GID_FORWARD), win, NULL, GA_Disabled, hist_pos >= hist_count - 1, TAG_END);
     SetGadgetAttrs((struct Gadget *)tool(GID_STOP), win, NULL, GA_Disabled, !loading, TAG_END);
+    SetGadgetAttrs((struct Gadget *)tool(GID_PRINT), win, NULL, GA_Disabled, loading || !page.doc, TAG_END);
     {
         int i, missing = 0;
         for (i = 0; i < page_image_count(&page); i++)
@@ -421,16 +431,22 @@ static BOOL resolve_link(int link, char *out, int outlen)
 }
 
 /* Go somewhere now, or (while loading) stop loading and go there after. */
-static void navigate(const char *url, BOOL add_history)
+static void navigate_mode(const char *url, BOOL add_history, int mode)
 {
     if (loading) {
         pending.kind = NAV_URL;
         pending.add_history = add_history;
+        pending.mode = mode;
         snprintf(pending.url, sizeof(pending.url), "%s", url);
         stop_requested = TRUE;
     } else {
-        go(url, add_history);
+        go(url, add_history, mode);
     }
+}
+
+static void navigate(const char *url, BOOL add_history)
+{
+    navigate_mode(url, add_history, FETCH_NORMAL);
 }
 
 static void navigate_history(int delta)
@@ -471,6 +487,13 @@ static const char *builtin_page(const char *url)
         return
             "<title>What's New</title>"
             "<h1>What's New in BoingBrowse</h1>"
+            "<h3>0.5</h3><ul>"
+            "<li>A memory and disk cache, as in Netscape: Back and Forward are instant, and pages "
+            "and pictures aren't downloaded again unless they changed (Options &gt; General "
+            "Preferences &gt; Cache)"
+            "<li>Print the page (File &gt; Print or the Print button) on the printer chosen in "
+            "Prefs/Printer"
+            "</ul>"
             "<h3>0.4</h3><ul>"
             "<li>Preferences, like Netscape's: toolbar as pictures, text or both; start page and "
             "home page; underlined links; fonts and sizes; text, background, link and followed-link "
@@ -519,6 +542,11 @@ static const char *builtin_page(const char *url)
             "<dt><b>View &gt; Document Source</b><dd>Show the HTML of the page."
             "<dt><b>Options &gt; General Preferences</b><dd>Toolbar style, home page, fonts, colours "
             "and images. Use tries the settings; Save keeps them after a reboot."
+            "<dt><b>File &gt; Print</b><dd>Print the page on the printer chosen in Prefs/Printer, "
+            "black on white, over as many sheets as it needs."
+            "<dt><b>Cache</b><dd>Pages and pictures are kept in memory and on disk. Reload checks "
+            "with the server for a newer copy; the Cache tab in General Preferences sets the sizes "
+            "and clears it."
             "<dt><b>Options &gt; Network Preferences</b><dd>Proxies. A secure proxy lets BoingBrowse "
             "open <tt>https://</tt> pages until AmiSSL support arrives."
             "</dl>"
@@ -597,10 +625,24 @@ static BOOL is_text_type(const HttpResponse *resp, char *type, int typelen)
 
 /* While downloading, keep the Boing Ball spinning and watch for Stop. Other
    input is ignored until the page has loaded. */
-static int load_progress(void *ud, long got, long total)
+/* Handle window input during a long job. The window stays usable:
+   scrolling, hovering and resizing work at once; following a link or going
+   Back stops the job first. Returns non-zero to stop. */
+static int poll_input(void)
 {
     ULONG result;
     UWORD code;
+    while ((result = RA_HandleInput(win_obj, &code)) != WMHI_LASTMSG)
+        handle_input(result, code);
+    if (SetSignal(0, 0) & SIGBREAKF_CTRL_C) {
+        SetSignal(0, SIGBREAKF_CTRL_C);
+        stop_requested = TRUE;
+    }
+    return stop_requested;
+}
+
+static int load_progress(void *ud, long got, long total)
+{
     char tmp[80];
 
     (void)ud;
@@ -613,16 +655,50 @@ static int load_progress(void *ud, long got, long total)
         snprintf(tmp, sizeof(tmp), "%s: Received %ld KB", progress_label, (got + 1023) / 1024);
     }
     show_status(tmp);
+    return poll_input();
+}
 
-    /* The window stays usable: scrolling, hovering and resizing work at
-       once; following a link or going Back stops loading first. */
-    while ((result = RA_HandleInput(win_obj, &code)) != WMHI_LASTMSG)
-        handle_input(result, code);
-    if (SetSignal(0, 0) & SIGBREAKF_CTRL_C) {
-        SetSignal(0, SIGBREAKF_CTRL_C);
-        stop_requested = TRUE;
-    }
-    return stop_requested;
+/* While printing: progress, and the Stop button. */
+static int print_progress(void *ud, long done, long total, int sheet)
+{
+    char tmp[80];
+    (void)ud;
+    draw_boing(TRUE);
+    snprintf(tmp, sizeof(tmp), "Printing sheet %d (%ld%%)...", sheet, done * 100 / total);
+    show_status(tmp);
+    set_progress(done * 100 / total);
+    return poll_input();
+}
+
+static void print_document(void)
+{
+    struct IBox box;
+    static char err[200];
+    int rc;
+
+    if (loading || !page.doc || !gadget_box(page_gad, &box))
+        return;
+    loading = TRUE;
+    stop_requested = FALSE;
+    update_nav_buttons();
+    SetAttrs(win_obj, WA_BusyPointer, TRUE, TAG_END);
+    set_status("Printing...", NULL);
+    page_layout(&page, box.Width);
+    rc = print_page(&page, win->WScreen, box.Width, print_progress, NULL, err, sizeof(err));
+    loading = FALSE;
+    SetAttrs(win_obj, WA_BusyPointer, FALSE, TAG_END);
+    boing.frame = 0;
+    draw_boing(FALSE);
+    if (quit_requested)
+        return;
+    set_progress(0);
+    if (rc == 0)
+        set_status("Document: Printed.", NULL);
+    else if (rc > 0)
+        set_status("Printing stopped.", NULL);
+    else
+        set_status("%s", err);
+    update_nav_buttons();
 }
 
 static void history_push(const char *url)
@@ -654,7 +730,68 @@ static void error_page(const char *message)
     show_content(html, (long)strlen(html), TRUE);
 }
 
-static void go(const char *typed, BOOL add_history)
+/* A copy of a cached reply that http_free() can free. */
+static int from_cache(const CacheEntry *e, HttpResponse *resp, char *final_url, int final_len)
+{
+    char *d = malloc((size_t)(e->hdr_len + e->body_len + 2));
+    if (!d)
+        return -1;
+    memcpy(d, e->headers, (size_t)e->hdr_len + 1);
+    memcpy(d + e->hdr_len + 1, e->body, (size_t)e->body_len + 1);
+    memset(resp, 0, sizeof(*resp));
+    resp->data = resp->headers = d;
+    resp->body = d + e->hdr_len + 1;
+    resp->body_len = e->body_len;
+    resp->status = e->status;
+    snprintf(final_url, (size_t)final_len, "%s", e->final_url);
+    return 0;
+}
+
+/* http_get through the cache. *cached says whether the copy came from it. */
+static int fetch(const char *url, int mode, HttpResponse *resp,
+                 char *final_url, int final_len, char *err, int errlen, BOOL *cached)
+{
+    CacheEntry *e = cache_lookup(url);
+    int rc;
+
+    *cached = FALSE;
+    if (e) {
+        BOOL check = mode == FETCH_RELOAD ||
+                     (mode == FETCH_NORMAL && (prefs.verify == VERIFY_EVERY ||
+                                               (prefs.verify == VERIFY_ONCE && !e->verified)));
+        char lm[64], etag[128];
+        if (!check && from_cache(e, resp, final_url, final_len) == 0) {
+            *cached = TRUE;
+            return 0;
+        }
+        lm[0] = etag[0] = '\0';
+        cache_header(e->headers, "Last-Modified", lm, sizeof(lm));
+        cache_header(e->headers, "ETag", etag, sizeof(etag));
+        if (lm[0] || etag[0])
+            http_set_validators(lm, etag);
+    }
+
+    rc = http_get(url, resp, final_url, final_len, err, errlen, load_progress, NULL);
+    if (rc != 0)
+        return rc;
+    if (resp->status == 304) {
+        /* Not modified: the cached copy is still good. */
+        e = cache_lookup(url);
+        if (e) {
+            http_free(resp);
+            e->verified = TRUE;
+            *cached = TRUE;
+            return from_cache(e, resp, final_url, final_len) == 0 ? 0 :
+                   (snprintf(err, (size_t)errlen, "Out of memory."), -1);
+        }
+    }
+    if (resp->status == 200 && cache_storable(resp->headers))
+        cache_store(url, final_url[0] ? final_url : url, 200, resp->headers,
+                    (long)strlen(resp->headers), resp->body, resp->body_len);
+    return 0;
+}
+
+static void go(const char *typed, BOOL add_history, int mode)
 {
     static char url[URL_MAX];
     const char *builtin;
@@ -676,7 +813,9 @@ static void go(const char *typed, BOOL add_history)
         HttpResponse resp;
         static char final_url[URL_MAX], err[300];
         int rc;
+        BOOL cached;
 
+        page_mode = mode;
         loading = TRUE;
         stop_requested = FALSE;
         update_nav_buttons();
@@ -686,8 +825,7 @@ static void go(const char *typed, BOOL add_history)
         draw_boing(TRUE);
 
         final_url[0] = '\0';
-        rc = http_get(url, &resp, final_url, sizeof(final_url), err, sizeof(err),
-                      load_progress, NULL);
+        rc = fetch(url, mode, &resp, final_url, sizeof(final_url), err, sizeof(err), &cached);
 
         loading = FALSE;
         SetAttrs(win_obj, WA_BusyPointer, FALSE, TAG_END);
@@ -753,7 +891,7 @@ static void go_history(int delta)
     if (pos < 0 || pos >= hist_count)
         return;
     hist_pos = pos;
-    go(history[pos], FALSE);
+    go(history[pos], FALSE, FETCH_HISTORY);
 }
 
 static void go_location_bar(void)
@@ -822,8 +960,8 @@ static void load_images(void)
 
             snprintf(progress_label, sizeof(progress_label), "Image %d of %d", done, total);
             show_status(progress_label);
-            rc = http_get(url, &resp, final_url, sizeof(final_url), err, sizeof(err),
-                          load_progress, NULL);
+            BOOL cached;
+            rc = fetch(url, page_mode, &resp, final_url, sizeof(final_url), err, sizeof(err), &cached);
             if (rc == 0) {
                 if (resp.status < 400 && resp.body_len > 0)
                     page_image_decode(&page, i, resp.body, resp.body_len);
@@ -879,7 +1017,7 @@ static void process_pending(void)
         switch (kind) {
         case NAV_URL:
             snprintf(url, sizeof(url), "%s", pending.url);
-            go(url, pending.add_history);
+            go(url, pending.add_history, pending.mode);
             break;
         case NAV_HISTORY:
             go_history(pending.delta);
@@ -1151,6 +1289,7 @@ static void apply_prefs(const Prefs *np, BOOL save)
     if (!store_prefs(save) && save)
         set_status("Couldn't save the settings to ENVARC:.", NULL);
     set_menu_check(MID_AUTOIMG, prefs.auto_images);
+    cache_setup(prefs.mem_cache_kb, prefs.disk_cache_kb, prefs.cache_dir);
     if (old.toolbar != prefs.toolbar)
         rebuild_toolbar();
     page_prefs_changed(&page);
@@ -1168,7 +1307,8 @@ static void handle_menu(UWORD code)
         id = (ULONG)GTMENUITEM_USERDATA(item);
         switch (id) {
         case MID_OPEN:    activate_location(); break;
-        case MID_RELOAD:  navigate(current_url, FALSE); break;
+        case MID_PRINT:   print_document(); break;
+        case MID_RELOAD:  navigate_mode(current_url, FALSE, FETCH_RELOAD); break;
         case MID_QUIT:    quit_requested = TRUE; stop_requested = TRUE; break;
         case MID_SOURCE:
             show_source = (item->Flags & CHECKED) != 0;
@@ -1216,8 +1356,9 @@ static void handle_input(ULONG result, UWORD code)
         case GID_BACK:    navigate_history(-1); break;
         case GID_FORWARD: navigate_history(1); break;
         case GID_HOME:    navigate(prefs.home, TRUE); break;
-        case GID_RELOAD:  navigate(current_url, FALSE); break;
+        case GID_RELOAD:  navigate_mode(current_url, FALSE, FETCH_RELOAD); break;
         case GID_OPEN:    activate_location(); break;
+        case GID_PRINT:   print_document(); break;
         case GID_STOP:    stop_requested = TRUE; break;
         case GID_IMAGES:
             if (!loading) {
@@ -1359,6 +1500,7 @@ int main(int argc, char **argv)
 
     load_prefs();
     http_use_prefs(&prefs);
+    cache_setup(prefs.mem_cache_kb, prefs.disk_cache_kb, prefs.cache_dir);
     {
         /* Start the Auto Load Images item ticked or not, from the settings. */
         struct NewMenu *nm;
@@ -1401,7 +1543,7 @@ int main(int argc, char **argv)
     boing_ok = boing_init(&boing, win->WScreen, BOING_SIZE, dri->dri_Pens[BACKGROUNDPEN]) == 0;
     draw_boing(FALSE);
 
-    go(argc > 1 ? argv[1] : prefs.start == START_BLANK ? "about:blank" : prefs.home, TRUE);
+    go(argc > 1 ? argv[1] : prefs.start == START_BLANK ? "about:blank" : prefs.home, TRUE, FETCH_NORMAL);
     process_pending();
     if (!SocketBase)
         set_status("No TCP/IP stack found. Only built-in pages will work.", NULL);
@@ -1418,6 +1560,7 @@ int main(int argc, char **argv)
     free_tool_images();
     icons_free();
     prefswin_close();
+    cache_shutdown();
     free(source);
     for (i = 0; i < nvisited; i++)
         free(visited[i]);

@@ -25,6 +25,10 @@ void prefs_defaults(Prefs *p)
     p->http_proxy_port = 8080;
     p->secure_proxy_port = 8080;
     strcpy(p->no_proxy, "localhost, 127.0.0.1");
+    p->mem_cache_kb = 1024;
+    p->disk_cache_kb = 5000;
+    strcpy(p->cache_dir, "PROGDIR:Cache");
+    p->verify = VERIFY_ONCE;
 }
 
 static int lower(int c)
@@ -66,7 +70,7 @@ void prefs_format_color(unsigned long c, char out[8])
 }
 
 /* Table of settings: key, type, where. */
-enum { T_INT, T_BOOL, T_STR, T_COLOR, T_ENUM };
+enum { T_INT, T_BOOL, T_STR, T_COLOR, T_ENUM, T_SIZE };   /* T_SIZE: like T_INT, 0 allowed */
 
 typedef struct {
     const char *key;
@@ -78,6 +82,7 @@ typedef struct {
 
 static const char *const toolbar_names[] = { "pictures", "text", "both", NULL };
 static const char *const start_names[] = { "home", "blank", NULL };
+static const char *const verify_names[] = { "once", "every", "never", NULL };
 
 #define F(key, type, member, size, names) { key, type, offsetof(Prefs, member), size, names }
 static const Field fields[] = {
@@ -100,6 +105,10 @@ static const Field fields[] = {
     F("secure_proxy",      T_STR,   secure_proxy,      PREFS_HOST_MAX, NULL),
     F("secure_proxy_port", T_INT,   secure_proxy_port, 65535, NULL),
     F("no_proxy",          T_STR,   no_proxy,          PREFS_URL_MAX, NULL),
+    F("mem_cache_kb",      T_SIZE,  mem_cache_kb,      65536, NULL),
+    F("disk_cache_kb",     T_SIZE,  disk_cache_kb,     1000000, NULL),
+    F("cache_dir",         T_STR,   cache_dir,         PREFS_URL_MAX, NULL),
+    F("verify",            T_ENUM,  verify,            0, verify_names),
 };
 #define NFIELDS (sizeof(fields) / sizeof(fields[0]))
 
@@ -110,10 +119,11 @@ static void set_field(Prefs *p, const Field *f, const char *v)
     case T_STR:
         snprintf(base, (size_t)f->size, "%s", v);
         break;
-    case T_INT: {
+    case T_INT:
+    case T_SIZE: {
         char *end;
         long n = strtol(v, &end, 10);
-        if (end != v && *end == '\0' && n > 0 && n <= f->size)
+        if (end != v && *end == '\0' && n >= (f->type == T_SIZE ? 0 : 1) && n <= f->size)
             *(int *)base = (int)n;
         break;
     }
@@ -191,7 +201,8 @@ int prefs_format(const Prefs *p, char *out, int outlen)
         const char *base = (const char *)p + f->offset;
         switch (f->type) {
         case T_STR:   ADD("%s=%s\n", f->key, base); break;
-        case T_INT:   ADD("%s=%d\n", f->key, *(const int *)base); break;
+        case T_INT:
+        case T_SIZE:  ADD("%s=%d\n", f->key, *(const int *)base); break;
         case T_BOOL:  ADD("%s=%s\n", f->key, *(const int *)base ? "yes" : "no"); break;
         case T_ENUM:  ADD("%s=%s\n", f->key, f->names[*(const int *)base]); break;
         case T_COLOR: {

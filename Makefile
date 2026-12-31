@@ -15,7 +15,7 @@ CFLAGS  := $(CPU) -O2 -noixemul -std=gnu99 -Wall -Wextra -Wno-unused-parameter -
 # -u ___stkinit pulls in libnix's stack swap, which honours __stack in main.c
 LDFLAGS := $(CPU) -noixemul -Wl,-u,___stkinit
 
-SRCS := src/main.c src/net.c src/url.c src/text.c src/boing.c src/html.c src/layout.c src/page.c src/icons.c src/prefs.c src/prefswin.c
+SRCS := src/main.c src/net.c src/url.c src/text.c src/boing.c src/html.c src/layout.c src/page.c src/icons.c src/prefs.c src/prefswin.c src/cache.c src/print.c
 OBJS := $(SRCS:src/%.c=build/%.o)
 
 HOSTCC     ?= cc
@@ -37,9 +37,11 @@ test: build
 	$(HOSTCC) $(HOSTCFLAGS) -o build/test_host tests/test_host.c src/url.c src/text.c
 	$(HOSTCC) $(HOSTCFLAGS) -o build/test_html tests/test_html.c src/html.c src/layout.c src/text.c
 	$(HOSTCC) $(HOSTCFLAGS) -o build/test_prefs tests/test_prefs.c src/prefs.c
+	$(HOSTCC) $(HOSTCFLAGS) -o build/test_cache tests/test_cache.c src/cache.c
 	./build/test_host
 	./build/test_html
 	./build/test_prefs
+	./build/test_cache
 
 clean:
 	rm -rf build BoingBrowse
@@ -52,4 +54,8 @@ tools/amiga/Ptr: tools/amiga/ptr.c
 
 # DTest: checks datatypes picture decoding of a file on the test machine.
 tools/amiga/DTest: tools/amiga/dtest.c
+	$(CC) $(CPU) -O2 -noixemul -Wall -o $@ $<
+
+# SetPrinter: picks the PostScript printer driver on the test machine.
+tools/amiga/SetPrinter: tools/amiga/setprinter.c
 	$(CC) $(CPU) -O2 -noixemul -Wall -o $@ $<

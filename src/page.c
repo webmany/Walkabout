@@ -466,17 +466,21 @@ static void draw_picture(Page *pg, struct RastPort *rp, const DocItem *it, int x
     }
 }
 
-static void draw_page(Page *pg, struct Window *win, const struct IBox *box, int only_image)
+/* Draw the document from y = top into box of rp. For printing, the page's
+   own colours and background are left out: dark text on white paper. */
+static void draw_page(Page *pg, struct RastPort *rp, struct Layer *layer, const struct IBox *box,
+                      long top0, int only_image, BOOL print, long stop)
 {
-    struct RastPort *rp = win->RPort;
     struct TextFont *saved_font = rp->Font;
     struct Region *region, *old;
     struct Rectangle r;
     Doc *doc = pg->doc;
     LONG bg, text_pen, link_pen, vlink_pen, shine, shadow;
     const Prefs *pr = pg->prefs;
-    BOOL mine = pr->always_my_colors || !doc;
-    long i, bottom = pg->top + box->Height;
+    BOOL mine = pr->always_my_colors || !doc || print;
+    long i, bottom = top0 + box->Height;
+    if (stop > 0 && stop < bottom)
+        bottom = stop;                  /* printing: the rest of the sheet stays blank */
     int cur_slot = -1, cur_style = -1;
 
     if (box->Width <= 0 || box->Height <= 0)
@@ -490,10 +494,10 @@ static void draw_page(Page *pg, struct Window *win, const struct IBox *box, int 
     r.MaxX = box->Left + box->Width - 1;
     r.MaxY = box->Top + box->Height - 1;
     OrRectRegion(region, &r);
-    old = InstallClipRegion(win->WLayer, region);
+    old = InstallClipRegion(layer, region);
 
-    bg = pen_for(pg, !mine && doc->bgcolor != COLOR_DEFAULT ? doc->bgcolor : pr->bg_color);
-    text_pen = pen_for(pg, !mine && doc->text_color != COLOR_DEFAULT ? doc->text_color : pr->text_color);
+    bg = pen_for(pg, print ? 0xFFFFFF : !mine && doc->bgcolor != COLOR_DEFAULT ? doc->bgcolor : pr->bg_color);
+    text_pen = pen_for(pg, print ? 0x000000 : !mine && doc->text_color != COLOR_DEFAULT ? doc->text_color : pr->text_color);
     link_pen = pen_for(pg, !mine && doc->link_color != COLOR_DEFAULT ? doc->link_color : pr->link_color);
     vlink_pen = pen_for(pg, !mine && doc->vlink_color != COLOR_DEFAULT ? doc->vlink_color : pr->followed_color);
     shine = pg->dri->dri_Pens[SHINEPEN];
@@ -506,12 +510,12 @@ static void draw_page(Page *pg, struct Window *win, const struct IBox *box, int 
 
     if (doc) {
         SetDrMd(rp, JAM1);
-        for (i = layout_first_visible(&pg->layout, pg->top);
+        for (i = layout_first_visible(&pg->layout, top0);
              i < pg->layout.nfrags && pg->layout.frags[i].top < bottom; i++) {
             const Frag *f = &pg->layout.frags[i];
             const DocItem *it = &doc->items[f->item];
             int x = box->Left + f->x;
-            int top = box->Top + (int)(f->top - pg->top);
+            int top = box->Top + (int)(f->top - top0);
             int baseline = top + f->baseline;
             int slot = layout_font_slot(it);
             int style = it->style & ~ST_UNDERLINE;     /* underlines drawn by hand */
@@ -528,7 +532,7 @@ static void draw_page(Page *pg, struct Window *win, const struct IBox *box, int 
                 if (it->image != only_image && pi->share != only_image)
                     continue;
             }
-            pen = it->color != COLOR_DEFAULT && !pr->always_my_colors ? pen_for(pg, it->color)
+            pen = it->color != COLOR_DEFAULT && !mine ? pen_for(pg, it->color)
                 : it->link >= 0 ? lpen : text_pen;
 
             switch (it->type) {
@@ -616,19 +620,40 @@ static void draw_page(Page *pg, struct Window *win, const struct IBox *box, int 
         SetFont(rp, saved_font);
     }
 
-    InstallClipRegion(win->WLayer, old);
+    InstallClipRegion(layer, old);
     DisposeRegion(region);
 }
 
 void page_draw(Page *pg, struct Window *win, const struct IBox *box)
 {
-    draw_page(pg, win, box, -1);
+    draw_page(pg, win->RPort, win->WLayer, box, pg->top, -1, FALSE, 0);
 }
 
 void page_draw_image(Page *pg, struct Window *win, const struct IBox *box, int image)
 {
     if (pg->doc && image >= 0 && image < pg->nimages)
-        draw_page(pg, win, box, image);
+        draw_page(pg, win->RPort, win->WLayer, box, pg->top, image, FALSE, 0);
+}
+
+void page_render(Page *pg, struct RastPort *rp, struct Layer *layer, int width, long top, int height, long stop)
+{
+    struct IBox box;
+    box.Left = 0;
+    box.Top = 0;
+    box.Width = (WORD)width;
+    box.Height = (WORD)height;
+    draw_page(pg, rp, layer, &box, top, -1, TRUE, stop);
+}
+
+long page_break_before(const Page *pg, long y)
+{
+    long i, best = y;
+    for (i = 0; i < pg->layout.nfrags; i++) {
+        const Frag *f = &pg->layout.frags[i];
+        if (f->top < y && f->top + f->height > y && f->top < best)
+            best = f->top;
+    }
+    return best;
 }
 
 /* ------------------------------------------------------------------ */

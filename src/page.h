@@ -76,6 +76,15 @@ void  page_draw(Page *pg, struct Window *win, const struct IBox *box);
    the layout did not change). */
 void  page_draw_image(Page *pg, struct Window *win, const struct IBox *box, int image);
 
+/* Draw the page from y = top, height lines, into rp at 0,0 for printing:
+   black text on white. Lines starting at or below stop (if > 0) are left
+   out, so a sheet can end early. layer clips the drawing. */
+struct Layer;
+void  page_render(Page *pg, struct RastPort *rp, struct Layer *layer, int width, long top, int height, long stop);
+
+/* Where to end a printed page near y without cutting a line in half. */
+long  page_break_before(const Page *pg, long y);
+
 /* Clamp and set the scroll position. TRUE if it changed. */
 BOOL  page_scroll_to(Page *pg, long top, int view_height);
 

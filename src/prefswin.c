@@ -41,6 +41,7 @@
 #include <clib/alib_protos.h>
 
 #include "prefswin.h"
+#include "cache.h"
 
 /* Gadget classes only this window uses; opened when it first opens. */
 struct Library *ClickTabBase, *ChooserBase, *CheckBoxBase, *GetFontBase,
@@ -51,6 +52,7 @@ enum {
     G_FONT, G_FIXED,
     G_TEXT, G_BG, G_LINK, G_FOLLOWED, G_MYCOLOURS,
     G_AUTOIMG,
+    G_MEMCACHE, G_DISKCACHE, G_CACHEDIR, G_VERIFY, G_CLEARMEM, G_CLEARDISK,
     G_HTTP, G_HTTPPORT, G_SECURE, G_SECUREPORT, G_NOPROXY,
     G_SAVE, G_USE, G_CANCEL, G_COUNT
 };
@@ -65,8 +67,9 @@ static char font_name[2][PREFS_NAME_MAX + 8];
 
 static STRPTR toolbar_labels[] = { (STRPTR)"Pictures", (STRPTR)"Text", (STRPTR)"Pictures and Text", NULL };
 static STRPTR start_labels[] = { (STRPTR)"Home page", (STRPTR)"Blank page", NULL };
-static const char *tab_names[] = { "Appearance", "Fonts", "Colours", "Images", "Network" };
-#define NTABS 5
+static STRPTR verify_labels[] = { (STRPTR)"Once per session", (STRPTR)"Every time", (STRPTR)"Never", NULL };
+static const char *tab_names[] = { "Appearance", "Fonts", "Colours", "Images", "Cache", "Network" };
+#define NTABS 6
 
 static BOOL open_libs(void)
 {
@@ -236,6 +239,54 @@ static Object *make_window(struct Screen *scr, int tab)
             LAYOUT_AddImage, label("If off, the Images button loads them."),
             LAYOUT_AddChild, SpaceObject, End,
         End,
+        /* Cache */
+        PAGE_Add, VLayoutObject,
+            LAYOUT_SpaceOuter, TRUE,
+            LAYOUT_AddChild, HLayoutObject,
+                LAYOUT_AddChild, gad[G_MEMCACHE] = IntegerObject,
+                    GA_ID, G_MEMCACHE,
+                    GA_TabCycle, TRUE,
+                    INTEGER_Minimum, 0,
+                    INTEGER_Maximum, 65536,
+                    INTEGER_MaxChars, 6,
+                    INTEGER_Number, edit.mem_cache_kb,
+                End,
+                LAYOUT_AddChild, gad[G_CLEARMEM] = ButtonObject,
+                    GA_ID, G_CLEARMEM, GA_RelVerify, TRUE, GA_Text, (ULONG)"Clear Memory Cache Now",
+                End,
+            End,
+            CHILD_Label, label("Memory cache (KB)"),
+            LAYOUT_AddChild, HLayoutObject,
+                LAYOUT_AddChild, gad[G_DISKCACHE] = IntegerObject,
+                    GA_ID, G_DISKCACHE,
+                    GA_TabCycle, TRUE,
+                    INTEGER_Minimum, 0,
+                    INTEGER_Maximum, 1000000,
+                    INTEGER_MaxChars, 7,
+                    INTEGER_Number, edit.disk_cache_kb,
+                End,
+                LAYOUT_AddChild, gad[G_CLEARDISK] = ButtonObject,
+                    GA_ID, G_CLEARDISK, GA_RelVerify, TRUE, GA_Text, (ULONG)"Clear Disk Cache Now",
+                End,
+            End,
+            CHILD_Label, label("Disk cache (KB)"),
+            LAYOUT_AddChild, gad[G_CACHEDIR] = StringObject,
+                GA_ID, G_CACHEDIR,
+                GA_TabCycle, TRUE,
+                STRINGA_MaxChars, PREFS_URL_MAX - 1,
+                STRINGA_TextVal, (ULONG)edit.cache_dir,
+            End,
+            CHILD_Label, label("Disk cache folder"),
+            LAYOUT_AddChild, gad[G_VERIFY] = ChooserObject,
+                GA_ID, G_VERIFY,
+                CHOOSER_PopUp, TRUE,
+                CHOOSER_LabelArray, (ULONG)verify_labels,
+                CHOOSER_Selected, edit.verify,
+            End,
+            CHILD_Label, label("Check pages"),
+            LAYOUT_AddImage, label("Reload always checks with the server."),
+            LAYOUT_AddChild, SpaceObject, End,
+        End,
         /* Network */
         PAGE_Add, VLayoutObject,
             LAYOUT_SpaceOuter, TRUE,
@@ -310,7 +361,7 @@ static Object *make_window(struct Screen *scr, int tab)
                 CLICKTAB_Current, tab,
                 CLICKTAB_PageGroup, (ULONG)pages,
             End,
-            CHILD_MinWidth, 520,        /* room for all five tabs and the Network page */
+            CHILD_MinWidth, 580,        /* room for all six tabs and the Network page */
             LAYOUT_AddChild, HLayoutObject,
                 LAYOUT_EvenSize, TRUE,
                 LAYOUT_AddChild, gad[G_SAVE] = ButtonObject,
@@ -428,6 +479,12 @@ static void collect(Prefs *p)
     copy_string(G_SECURE, p->secure_proxy, sizeof(p->secure_proxy));
     p->secure_proxy_port = (int)get(G_SECUREPORT, INTEGER_Number);
     copy_string(G_NOPROXY, p->no_proxy, sizeof(p->no_proxy));
+    p->mem_cache_kb = (int)get(G_MEMCACHE, INTEGER_Number);
+    p->disk_cache_kb = (int)get(G_DISKCACHE, INTEGER_Number);
+    copy_string(G_CACHEDIR, p->cache_dir, sizeof(p->cache_dir));
+    if (!p->cache_dir[0])
+        strcpy(p->cache_dir, "PROGDIR:Cache");
+    p->verify = (int)get(G_VERIFY, CHOOSER_Selected);
 }
 
 int prefswin_handle(Prefs *out)
@@ -452,6 +509,17 @@ int prefswin_handle(Prefs *out)
             case G_TEXT: case G_BG: case G_LINK: case G_FOLLOWED:
                 DoMethod(gad[result & WMHI_GADGETMASK], GCOLOR_REQUEST, (ULONG)win);
                 break;
+            case G_CLEARMEM:
+                cache_clear_memory();
+                break;
+            case G_CLEARDISK: {
+                struct EasyStruct es = { sizeof(struct EasyStruct), 0, (STRPTR)"BoingBrowse",
+                    (STRPTR)"This will remove all the files in\nyour disk cache. Are you sure?",
+                    (STRPTR)"Clear|Cancel" };
+                if (EasyRequest(win, &es, NULL, NULL) == 1)
+                    cache_clear_disk();
+                break;
+            }
             case G_SAVE:   done = PW_SAVE; break;
             case G_USE:    done = PW_USE; break;
             case G_CANCEL: done = PW_CANCEL; break;

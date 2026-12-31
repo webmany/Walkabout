@@ -8,6 +8,7 @@
 
 enum { TB_PICTURES, TB_TEXT, TB_BOTH };          /* show toolbar as */
 enum { START_HOME, START_BLANK };                 /* browser starts with */
+enum { VERIFY_ONCE, VERIFY_EVERY, VERIFY_NEVER }; /* check cached pages */
 
 #define PREFS_URL_MAX  512
 #define PREFS_NAME_MAX 64
@@ -35,6 +36,11 @@ typedef struct Prefs {
     char secure_proxy[PREFS_HOST_MAX]; /* fetches https:// pages for us */
     int  secure_proxy_port;
     char no_proxy[PREFS_URL_MAX];      /* comma-separated hosts/domains */
+    /* Cache */
+    int  mem_cache_kb;                 /* 0: off */
+    int  disk_cache_kb;                /* 0: off */
+    char cache_dir[PREFS_URL_MAX];
+    int  verify;                       /* VERIFY_ */
 } Prefs;
 
 void prefs_defaults(Prefs *p);
