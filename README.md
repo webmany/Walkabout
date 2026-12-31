@@ -140,6 +140,21 @@ layout engine) have host-side tests:
 make test
 ```
 
+### The installable package
+
+```bash
+make package
+```
+
+This builds a second copy for the 68020/030 (in `build/020`) and writes
+`build/Walkabout-<version>.lha`, plus the same files unpacked in
+`build/package`. The archive holds a Walkabout drawer with both
+programs, their icons, a user ReadMe and an Installer script that picks
+the right program for the CPU and copies it into a drawer you choose
+(keeping existing bookmarks, cookies and settings). The icons are drawn
+by `tools/make_package.py`; the archive uses LhA's stored method, which
+any LhA or LZX unpacker reads. No AmigaOS files go into it.
+
 ## Testing in WinUAE
 
 The `tools/` folder sets up an emulated test machine for the native Linux
@@ -272,6 +287,7 @@ number (from `Status`) instead.
 | `tools/test_server.py`  | Test web server: forms echo, cookies, downloads, ismap |
 | `tools/test_ftp.py`     | Read-only test FTP server |
 | `tools/test_gopher.py`  | Read-only test gopher server (port 7070) |
+| `tools/make_package.py` | Icons, ReadMe, Installer script and LhA archive for `make package` |
 | `tools/amiga/dtest.c`   | Check datatypes picture decoding on the test machine |
 | `tests/pages/`          | Test pages: pictures, tables, forms, CSS (`css.html`), frames (`frames.html`), refresh |
 | `tools/gen_icons.py`    | Draws the toolbar icons and writes `src/icons_data.h` |
