@@ -24,6 +24,14 @@ static void set_path(Url *u, const char *src)
     u->path[n] = '\0';
 }
 
+static int starts_ci(const char *s, const char *prefix)
+{
+    for (; *prefix; s++, prefix++)
+        if (tolower((unsigned char)*s) != *prefix)
+            return 0;
+    return 1;
+}
+
 int url_parse(const char *in, Url *out)
 {
     const char *p, *sep;
@@ -45,7 +53,8 @@ int url_parse(const char *in, Url *out)
         p = sep + 3;
     } else {
         strcpy(out->scheme, (tolower((unsigned char)in[0]) == 'f' && tolower((unsigned char)in[1]) == 't' &&
-                             tolower((unsigned char)in[2]) == 'p' && in[3] == '.') ? "ftp" : "http");
+                             tolower((unsigned char)in[2]) == 'p' && in[3] == '.') ? "ftp" :
+                            (starts_ci(in, "gopher.") ? "gopher" : "http"));
         p = in;
     }
 

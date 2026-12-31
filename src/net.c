@@ -20,6 +20,7 @@
 #include "prefs.h"
 #include "cookies.h"
 #include "ftp.h"
+#include "gopher.h"
 
 #define USER_AGENT     "Walkabout/0.8 (AmigaOS 3.2; 68k)"
 #define MAX_REDIRECTS  5
@@ -711,6 +712,120 @@ out:
     return rc;
 }
 
+/* Hand 'page' (an HTML page) back as a 200 reply. Frees it. */
+static int html_reply(char *page, long hl, HttpResponse *resp, char *err, int errlen)
+{
+    static const char hdr[] = "HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n";
+    long n = (long)sizeof(hdr) - 1;
+    Recv r;
+    if (!page || recv_start(&r) != 0) {
+        free(page);
+        snprintf(err, (size_t)errlen, "Out of memory.");
+        return -1;
+    }
+    if (n + hl + 1 > r.cap) {
+        char *nb = realloc(r.buf, (size_t)(n + hl + 1));
+        if (!nb) {
+            free(page);
+            free(r.buf);
+            snprintf(err, (size_t)errlen, "Out of memory.");
+            return -1;
+        }
+        r.buf = nb;
+    }
+    memcpy(r.buf, hdr, (size_t)n);
+    memcpy(r.buf + n, page, (size_t)hl + 1);
+    free(page);
+    r.body_at = n;
+    r.len = n + hl;
+    recv_finish(&r, resp);
+    resp->status = 200;
+    return 0;
+}
+
+/* gopher://: send the selector, read until the server closes. Menus and
+   searches become pages; other items come back with a made-up header so
+   they are shown or saved like anything else. */
+static int gopher_fetch(const Url *u, HttpResponse *resp, char *err, int errlen,
+                        HttpProgressFn progress, void *userdata)
+{
+    static char sel[URL_PATH_MAX], hdr[300], where[URL_PATH_MAX + URL_HOST_MAX + 40];
+    struct in_addr addr;
+    Recv r;
+    long s, hl = 0;
+    int type, rc = -1, n;
+
+    memset(resp, 0, sizeof(*resp));
+    memset(&r, 0, sizeof(r));
+    type = gopher_request(u->path, sel, sizeof(sel) - 2);
+    if (!type) {
+        snprintf(err, (size_t)errlen, "That gopher address is too long.");
+        return -1;
+    }
+    if (type == '7' && !strchr(sel, '\t')) {
+        /* a search: first ask what to look for */
+        char *page;
+        url_format(u, where, sizeof(where));
+        hl = 0;
+        page = gopher_search_html(where, &hl);
+        return html_reply(page, hl, resp, err, errlen);
+    }
+    if (type == '8' || type == 'T' || type == '2' || type == '3') {
+        snprintf(err, (size_t)errlen, "Walkabout can't open that kind of gopher item.");
+        return -1;
+    }
+    s = tcp_connect(u->host, u->port, &addr, 0, err, errlen);
+    if (s < 0)
+        return -1;
+    strcat(sel, "\r\n");
+    if (send_all(s, sel, (long)strlen(sel)) != 0) {
+        snprintf(err, (size_t)errlen, "The connection to %s was lost.", u->host);
+        goto out;
+    }
+    sel[strlen(sel) - 2] = '\0';
+    if (recv_start(&r) != 0) {
+        snprintf(err, (size_t)errlen, "Out of memory.");
+        goto out;
+    }
+
+    if (type == '1' || type == '7') {
+        r.body_at = 1;                   /* the menu alone: no headers */
+        r.buf[0] = '\n';
+        r.len = 1;
+        rc = receive(s, &r, u, err, errlen, progress, userdata);
+        if (rc != 0)
+            goto out;
+        {
+            char *page = gopher_menu_html(r.buf + 1, r.len - 1, u->host, u->port, sel, &hl);
+            rc = html_reply(page, hl, resp, err, errlen);
+        }
+        goto out;
+    }
+
+    n = snprintf(hdr, sizeof(hdr), "HTTP/1.0 200 OK\r\nContent-Type: %s\r\n\r\n", gopher_type(type, sel));
+    memcpy(r.buf, hdr, (size_t)n + 1);
+    r.len = r.body_at = n;
+    if ((rc = headers_ready(&r, u)) != 0) {
+        if (rc > 0)
+            snprintf(err, (size_t)errlen, "Stopped.");
+        else
+            snprintf(err, (size_t)errlen, "The file couldn't be written. Is the disk full?");
+        goto out;
+    }
+    rc = receive(s, &r, u, err, errlen, progress, userdata);
+    if (rc != 0)
+        goto out;
+    recv_finish(&r, resp);
+    resp->status = 200;
+    if (type == '0' && !resp->streamed)
+        resp->body_len = gopher_text_end(resp->body, resp->body_len);
+
+out:
+    CloseSocket(s);
+    free(r.buf);
+    return rc;
+}
+
 void http_set_sink(HttpSink *s)
 {
     sink = s;
@@ -765,7 +880,7 @@ static int http_get_inner(const char *url, HttpResponse *resp,
     for (redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
         const char *ph;
         int pp;
-        if (strcmp(u.scheme, "http") != 0 && strcmp(u.scheme, "ftp") != 0 &&
+        if (strcmp(u.scheme, "http") != 0 && strcmp(u.scheme, "ftp") != 0 && strcmp(u.scheme, "gopher") != 0 &&
             !(strcmp(u.scheme, "https") == 0 && proxy_for(&u, &ph, &pp))) {
             url_format(&u, final_url, final_len);
             if (strcmp(u.scheme, "https") == 0)
@@ -778,6 +893,8 @@ static int http_get_inner(const char *url, HttpResponse *resp,
 
         if (strcmp(u.scheme, "ftp") == 0 && !proxy_for(&u, &ph, &pp))
             rc = ftp_fetch(&u, resp, err, errlen, progress, userdata);
+        else if (strcmp(u.scheme, "gopher") == 0)
+            rc = gopher_fetch(&u, resp, err, errlen, progress, userdata);
         else
             rc = fetch_once(&u, resp, err, errlen, progress, userdata);
         if (rc != 0)

@@ -49,6 +49,9 @@ int main(void)
     CHECK_STR(parsed("  Example.COM/Path  "), "http://example.com/Path");
     CHECK_STR(parsed("http://aminet.net"), "http://aminet.net/");
     CHECK_STR(parsed("ftp.aminet.net/pub"), "ftp://ftp.aminet.net/pub");
+    CHECK_STR(parsed("Gopher.Floodgap.com"), "gopher://gopher.floodgap.com/");
+    CHECK_STR(parsed("gopher://h:7070/1/x"), "gopher://h:7070/1/x");
+    CHECK_STR(parsed("gopher://h:70/0/a"), "gopher://h/0/a");
     CHECK_STR(parsed("ftp://ftp.example.org:2121/"), "ftp://ftp.example.org:2121/");
     CHECK_STR(parsed("ftp://me:secret@Host.org/x"), "ftp://me:secret@host.org/x");
     CHECK_STR(parsed("ftp://anon@host.org"), "ftp://anon@host.org/");

@@ -828,6 +828,7 @@ static const char *builtin_page(const char *url)
             "click one, with Options &gt; Choose Mail Program, or on the Apps tab; File &gt; "
             "Send Mail starts it with no address"
             "<li>View &gt; Frame Source shows the HTML of the frame you last clicked in"
+            "<li><tt>gopher://</tt> menus, text, pictures, searches and downloads"
             "<li>Stop now works while a page is loading"
             "</ul>"
             "<h3>0.7</h3><ul>"
@@ -925,6 +926,10 @@ static const char *builtin_page(const char *url)
             "files open or are saved like any other. Addresses starting with ftp. need no "
             "<tt>ftp://</tt>. Log in with <tt>ftp://user:password@host/</tt>; otherwise "
             "Walkabout logs in anonymously."
+            "<dt><b>Gopher</b><dd><tt>gopher://</tt> menus are shown as lists marked [DIR], "
+            "[TXT], [IMG], [BIN] and so on. Text and pictures open, other files are saved, "
+            "and [ ? ] items ask what to search for. Addresses starting with gopher. need no "
+            "<tt>gopher://</tt>."
             "<dt><b>Mail links</b><dd>The first time you click a <tt>mailto:</tt> link, "
             "Walkabout asks which mail program to use (Options &gt; Choose Mail Program "
             "changes it). YAM and SimpleMail are set up for you; for others, %s in the "
@@ -2238,7 +2243,7 @@ static void load_images(void)
         src = doc_image_src(page.doc, i);
         if (!src || !resolve_href(src, url, sizeof(url)) ||
             (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0 &&
-             strncmp(url, "ftp://", 6) != 0)) {
+             strncmp(url, "ftp://", 6) != 0 && strncmp(url, "gopher://", 9) != 0)) {
             page_image_failed(&page, i);      /* data: and others aren't supported yet */
             continue;
         }
