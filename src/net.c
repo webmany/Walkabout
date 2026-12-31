@@ -21,8 +21,9 @@
 #include "cookies.h"
 #include "ftp.h"
 #include "gopher.h"
+#include "tls.h"
 
-#define USER_AGENT     "Walkabout/0.9 (AmigaOS 3.2; 68k)"
+#define USER_AGENT     "Walkabout/0.10 (AmigaOS 3.2; 68k)"
 #define MAX_REDIRECTS  5
 #define MAX_RESPONSE   (16L * 1024 * 1024)
 #define RECV_CHUNK     8192
@@ -178,10 +179,22 @@ static const char *post_headers(long len)
     return h;
 }
 
+/* The secure connection on cur_tls_sock, if any: sending and receiving
+   on that socket go through TLS. Only one https fetch runs at a time. */
+static Tls *cur_tls;
+static long cur_tls_sock = -1;
+
+static long net_recv(long s, char *buf, long len)
+{
+    if (cur_tls && s == cur_tls_sock)
+        return tls_recv(cur_tls, buf, len);
+    return recv(s, buf, len, 0);
+}
+
 static int send_all(long s, const char *buf, long len)
 {
     while (len > 0) {
-        long n = send(s, (APTR)buf, len, 0);
+        long n = cur_tls && s == cur_tls_sock ? tls_send(cur_tls, buf, len) : send(s, (APTR)buf, len, 0);
         if (n <= 0)
             return -1;
         buf += n;
@@ -286,7 +299,7 @@ static int receive(long s, Recv *r, const Url *u, char *err, int errlen,
             r->buf = nb;
             r->cap *= 2;
         }
-        n = recv(s, r->buf + r->len, RECV_CHUNK, 0);
+        n = net_recv(s, r->buf + r->len, RECV_CHUNK);
         if (n < 0) {
             snprintf(err, (size_t)errlen, "The connection to %s failed while loading.", u->host);
             return -1;
@@ -385,6 +398,23 @@ static long tcp_connect(const char *host, int port, struct in_addr *addr, int pr
     return s;
 }
 
+static char last_security[80];
+
+const char *http_security(void)
+{
+    return last_security;
+}
+
+static void close_conn(long s)
+{
+    if (cur_tls && s == cur_tls_sock) {
+        tls_end(cur_tls);
+        cur_tls = NULL;
+        cur_tls_sock = -1;
+    }
+    CloseSocket(s);
+}
+
 static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
                       HttpProgressFn progress, void *userdata)
 {
@@ -413,6 +443,16 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
     s = tcp_connect(conn_host, conn_port, NULL, via_proxy, err, errlen);
     if (s < 0)
         return -1;
+    if (strcmp(u->scheme, "https") == 0 && !via_proxy) {
+        if (!(cur_tls = tls_start(s, u->host, err, errlen))) {
+            close_conn(s);
+            return -1;
+        }
+        cur_tls_sock = s;
+        snprintf(last_security, sizeof(last_security), "%s", tls_cipher(cur_tls));
+    } else {
+        last_security[0] = '\0';
+    }
 
     if (u->port == default_port)
         snprintf(host, sizeof(host), "%s", u->host);
@@ -441,24 +481,24 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
                       cookie[0] ? "Cookie: " : "", cookie, cookie[0] ? "\r\n" : "",
                       post_body ? post_headers(post_len) : "");
     if (reqlen >= (int)sizeof(req)) {
-        CloseSocket(s);
+        close_conn(s);
         snprintf(err, (size_t)errlen, "The address is too long.");
         return -1;
     }
 
     if (send_all(s, req, reqlen) < 0 || (post_body && post_len && send_all(s, post_body, post_len) < 0)) {
-        CloseSocket(s);
+        close_conn(s);
         snprintf(err, (size_t)errlen, "The connection to %s was closed while sending.", u->host);
         return -1;
     }
 
     if (recv_start(&r) != 0) {
-        CloseSocket(s);
+        close_conn(s);
         snprintf(err, (size_t)errlen, "Out of memory.");
         return -1;
     }
     rc = receive(s, &r, u, err, errlen, progress, userdata);
-    CloseSocket(s);
+    close_conn(s);
     if (rc != 0) {
         free(r.buf);
         return rc;
@@ -881,13 +921,9 @@ static int http_get_inner(const char *url, HttpResponse *resp,
         const char *ph;
         int pp;
         if (strcmp(u.scheme, "http") != 0 && strcmp(u.scheme, "ftp") != 0 && strcmp(u.scheme, "gopher") != 0 &&
-            !(strcmp(u.scheme, "https") == 0 && proxy_for(&u, &ph, &pp))) {
+            strcmp(u.scheme, "https") != 0) {
             url_format(&u, final_url, final_len);
-            if (strcmp(u.scheme, "https") == 0)
-                snprintf(err, (size_t)errlen, "Secure (https://) pages need AmiSSL, which is coming in a later version. "
-                         "Until then, a secure proxy (Options > Preferences > Network) can fetch them.");
-            else
-                snprintf(err, (size_t)errlen, "Walkabout can't open %s:// addresses.", u.scheme);
+            snprintf(err, (size_t)errlen, "Walkabout can't open %s:// addresses.", u.scheme);
             return -1;
         }
 

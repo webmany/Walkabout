@@ -9,7 +9,7 @@ corner, the **pulser** (a gold W against a night sky, with meteors streaking
 behind it) animates while pages load. All the artwork is drawn by Walkabout
 itself.
 
-## Status: version 0.9 (early)
+## Status: version 0.10 (early)
 
 Works now:
 - ReAction window with an icon toolbar, Location bar, menus and status bar
@@ -37,8 +37,12 @@ Works now:
   menu changes.
 - Helvetica by default (easier to read than Times on Amiga screens)
 - Followed links shown in their own colour
-- `https://` pages through a secure proxy (one that accepts
-  `GET https://...` over plain HTTP, such as WebOne or Squid)
+- **`https://`** through AmiSSL 6 (`src/tls.c`): TLS 1.2 or later, SNI,
+  certificates checked against `AmiSSL:Certs` and the host name; failures
+  explained on the error page; the status line names the connection.
+  AmiSSL is opened only when needed, so Walkabout runs without it. A
+  secure proxy (one that accepts `GET https://...` over plain HTTP, such
+  as WebOne or Squid), if set, is used instead.
 - **Cache**, as in Netscape: a memory cache for instant Back and Forward and
   a disk cache (`PROGDIR:Cache` by default) that lasts between sessions.
   Pages are checked with the server once per session, every time or never
@@ -100,7 +104,7 @@ Works now:
 - Scrolling with the scroller, cursor keys, Space and Backspace
 
 Planned, roughly in order:
-1. `https://` through AmiSSL 5 (without a proxy)
+1. gzip-compressed pages; more character sets
 2. Maybe a small JavaScript engine (QuickJS/Duktape)
 
 ## Requirements
@@ -108,6 +112,7 @@ Planned, roughly in order:
 - AmigaOS 3.2 (uses the ReAction classes that come with it)
 - A 68040-class CPU or faster. PiStorm/Emu68 is the main target.
 - A TCP/IP stack such as Roadshow for anything beyond the built-in pages
+- AmiSSL 6 for `https://` (optional)
 
 ## Building
 
@@ -139,6 +144,17 @@ layout engine) have host-side tests:
 ```bash
 make test
 ```
+
+### AmiSSL (for https://)
+
+`https://` support needs the AmiSSL SDK at build time. Unpack
+`AmiSSL-6.x-SDK.lha` (from https://github.com/jens-maus/amissl/releases)
+so that `~/Amiga/AmiSSL/sdk/AmiSSL/Developer/include` exists, or point
+`make AMISSL=/path/to/AmiSSL/Developer` at it. Without the SDK, Walkabout
+builds without https (secure proxies still work). The SDK stays out of
+this repository. `tools/make_testsys.py` installs AmiSSL on the test
+machine too when `~/Amiga/AmiSSL/os3/AmiSSL` (the unpacked
+`AmiSSL-6.x-OS3.lha`) is there.
 
 ### The installable package
 
@@ -273,6 +289,7 @@ number (from `Status`) instead.
 | `src/cookies.c` | Cookie jar, Set-Cookie parsing and cookies.txt (portable, host-tested) |
 | `src/css.c` | Style sheet parser and cascade (portable, host-tested) |
 | `src/ftp.c` | FTP replies, passive mode answers and directory listings (portable, host-tested) |
+| `src/tls.c` | Secure connections through AmiSSL (Amiga only; `NO_AMISSL` without the SDK) |
 | `src/helpers.c` | The Helpers table: matching, storing, commands (portable, host-tested) |
 | `src/gopher.c` | Gopher requests and menus as pages (portable, host-tested) |
 | `src/handoff.c` | Names for saved files and mail program commands (portable, host-tested) |

@@ -263,6 +263,8 @@ What it needs
 - A 68020 or better. The 68040/060 version is also the one for a
   PiStorm with Emu68; the installer picks the right one.
 - A TCP/IP stack with bsdsocket.library, such as Roadshow, running.
+- For secure (https://) pages: AmiSSL 6, free on Aminet. Without it,
+  a secure proxy (Options > Network Preferences) can fetch them.
 - Memory: a few MB of Fast RAM; more for big pages and pictures.
 
 Installing
@@ -279,15 +281,14 @@ Walkabout, on a 68020/030) and Walkabout.info into a drawer.
 What works
 ----------
 Web pages over http:// with pictures (GIF, JPEG, PNG through datatypes),
-tables, forms, frames, basic style sheets, cookies, bookmarks, a cache,
+secure https:// pages (with AmiSSL), tables, forms, frames, basic style
+sheets, cookies, bookmarks, a cache,
 printing and Find; downloads, image maps, ftp://, gopher:// and
 mailto: links; Helpers for other kinds of file. Help > About and
 Help > What's New in Walkabout itself say more.
 
 Not yet
 -------
-- Secure (https://) pages: until AmiSSL support comes, a secure proxy
-  can fetch them (Options > Network Preferences).
 - JavaScript.
 
 Files

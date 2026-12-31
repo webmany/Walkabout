@@ -14,12 +14,21 @@ CPU     ?= -m68040
 OBJDIR  ?= build
 OUT     ?= Walkabout
 
+# AmiSSL SDK (for https://), kept outside the repository. Without it
+# Walkabout is built without https (src/tls.c with NO_AMISSL).
+AMISSL  ?= $(HOME)/Amiga/AmiSSL/sdk/AmiSSL/Developer
+ifneq ($(wildcard $(AMISSL)/include/proto/amissl.h),)
+SSLFLAGS := -I$(AMISSL)/include
+else
+SSLFLAGS := -DNO_AMISSL
+endif
+
 # -Wno-pointer-sign: the NDK's ReAction macros mix STRPTR and char *
 CFLAGS  := $(CPU) -O2 -noixemul -std=gnu99 -Wall -Wextra -Wno-unused-parameter -Wno-pointer-sign -Isrc
 # -u ___stkinit pulls in libnix's stack swap, which honours __stack in main.c
 LDFLAGS := $(CPU) -noixemul -Wl,-u,___stkinit
 
-SRCS := src/main.c src/net.c src/url.c src/text.c src/pulse.c src/pulse_art.c src/html.c src/layout.c src/page.c src/icons.c src/prefs.c src/prefswin.c src/cache.c src/print.c src/findwin.c src/bookmarks.c src/forms.c src/cookies.c src/css.c src/ftp.c src/handoff.c src/gopher.c src/helpers.c
+SRCS := src/main.c src/net.c src/url.c src/text.c src/pulse.c src/pulse_art.c src/html.c src/layout.c src/page.c src/icons.c src/prefs.c src/prefswin.c src/cache.c src/print.c src/findwin.c src/bookmarks.c src/forms.c src/cookies.c src/css.c src/ftp.c src/handoff.c src/gopher.c src/helpers.c src/tls.c
 OBJS := $(SRCS:src/%.c=$(OBJDIR)/%.o)
 
 HOSTCC     ?= cc
@@ -32,6 +41,10 @@ $(OUT): $(OBJS)
 
 $(OBJDIR)/%.o: src/%.c src/*.h | $(OBJDIR)
 	$(CC) $(CFLAGS) -c -o $@ $<
+
+# only tls.c sees the AmiSSL headers
+$(OBJDIR)/tls.o: src/tls.c src/tls.h | $(OBJDIR)
+	$(CC) $(CFLAGS) $(SSLFLAGS) -c -o $@ $<
 
 $(OBJDIR):
 	mkdir -p $@

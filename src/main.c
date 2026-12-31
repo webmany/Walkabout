@@ -62,6 +62,7 @@
 #include "cookies.h"
 #include "handoff.h"
 #include "helpers.h"
+#include "tls.h"
 #include <proto/locale.h>
 #include <proto/asl.h>
 #include <libraries/asl.h>
@@ -73,7 +74,7 @@
 #include <devices/inputevent.h>
 #include <devices/timer.h>
 
-#define VERSION_STR "0.9"
+#define VERSION_STR "0.10"
 static const char version_tag[] __attribute__((used)) = "$VER: Walkabout " VERSION_STR " (31.12.2026)";
 
 /* Programs started with Run get the Shell's stack (often only 4 KB).
@@ -317,6 +318,17 @@ static void set_status(const char *fmt, const char *arg)
     show_status(idle_status);
 }
 
+static char page_security[80];             /* the page's TLS connection, if any */
+
+/* "Done", saying so when the page came over a checked secure connection. */
+static void done_status(void)
+{
+    if (page_security[0] && strncmp(current_url, "https://", 8) == 0)
+        set_status("Document: Done. Secure connection (%s).", page_security);
+    else
+        set_status("Document: Done.", NULL);
+}
+
 static void set_progress(long level)
 {
     if (win)
@@ -470,6 +482,7 @@ static BOOL resolve_link(int link, char *out, int outlen);
 static BOOL ci_starts(const char *s, const char *w);
 static void set_menu_check(ULONG id, BOOL on);
 static void set_menu_enabled(ULONG id, BOOL on);
+static void done_status(void);
 static void apply_prefs(const Prefs *np, BOOL save);
 
 static void mark_visited_links(void)
@@ -801,8 +814,8 @@ static const char *builtin_page(const char *url)
             "<p>A web browser for <b>AmigaOS 3.2</b>, built for PiStorm and Emu68 machines.</p>"
             "<p>This version renders HTML: headings, paragraphs, <b>bold</b>, <i>italic</i>, "
             "<tt>fixed width</tt>, lists, rules, tables and links you can click. "
-            "Pictures load after the text. Secure <tt>https://</tt> pages work through a secure proxy "
-            "(Options &gt; Network Preferences); built-in AmiSSL support is on the way.</p>"
+            "Pictures load after the text. Secure <tt>https://</tt> pages need AmiSSL 6 (free on Aminet), "
+            "or a secure proxy (Options &gt; Network Preferences).</p>"
             "<p>Type an address in the Location bar and press Return, or try one of these "
             "sites made for vintage computers:</p>"
             "<ul>"
@@ -816,6 +829,14 @@ static const char *builtin_page(const char *url)
         return
             "<title>What's New</title>"
             "<h1>What's New in Walkabout</h1>"
+            "<h3>0.10</h3><ul>"
+            "<li>Secure <tt>https://</tt> pages, with AmiSSL 6 installed: certificates are checked, and the status line says when a page came over a secure connection"
+            "</ul>"
+            "<h3>0.9</h3><ul>"
+            "<li><tt>gopher://</tt> menus, text, pictures, searches and downloads"
+            "<li>Helpers: choose what happens to each kind of file - let Walkabout show it, save "
+            "it, or open it in another program (Options &gt; General Preferences &gt; Helpers)"
+            "</ul>"
             "<h3>0.8</h3><ul>"
             "<li>Downloads: files Walkabout can't show are saved to disk as they arrive, "
             "with a file requester (Options &gt; General Preferences &gt; Apps sets the folder). "
@@ -829,11 +850,6 @@ static const char *builtin_page(const char *url)
             "click one, with Options &gt; Choose Mail Program, or on the Apps tab; File &gt; "
             "Send Mail starts it with no address"
             "<li>View &gt; Frame Source shows the HTML of the frame you last clicked in"
-            "</ul>"
-            "<h3>0.9</h3><ul>"
-            "<li><tt>gopher://</tt> menus, text, pictures, searches and downloads"
-            "<li>Helpers: choose what happens to each kind of file - let Walkabout show it, save "
-            "it, or open it in another program (Options &gt; General Preferences &gt; Helpers)"
             "<li>Stop now works while a page is loading"
             "</ul>"
             "<h3>0.7</h3><ul>"
@@ -870,7 +886,7 @@ static const char *builtin_page(const char *url)
             "<li>Settings are kept in ENV:Walkabout.prefs (Use) and ENVARC: (Save)"
             "<li>Helvetica is the default font: much easier to read than Times on Amiga screens"
             "<li>Links you have followed this session show in their own colour"
-            "<li><tt>https://</tt> pages through a secure proxy such as WebOne or Squid"
+            "<li><tt>https://</tt> pages through a secure proxy such as WebOne or Squid (AmiSSL came in 0.10)"
             "</ul>"
             "<h3>0.3</h3><ul>"
             "<li>Pictures: GIF, JPEG, PNG and anything else your datatypes understand, "
@@ -957,8 +973,13 @@ static const char *builtin_page(const char *url)
             "<dt><b>Cache</b><dd>Pages and pictures are kept in memory and on disk. Reload checks "
             "with the server for a newer copy; the Cache tab in General Preferences sets the sizes "
             "and clears it."
-            "<dt><b>Options &gt; Network Preferences</b><dd>Proxies. A secure proxy lets Walkabout "
-            "open <tt>https://</tt> pages until AmiSSL support arrives."
+            "<dt><b>Options &gt; Network Preferences</b><dd>Proxies. Walkabout opens <tt>https://</tt> "
+            "pages itself when AmiSSL 6 is installed; a secure proxy, if you set one, is used instead "
+            "(handy on machines without AmiSSL)."
+            "<dt><b>Secure pages</b><dd>With AmiSSL, Walkabout checks each secure site's certificate "
+            "against AmiSSL's list of authorities and the site's name. If the check fails (an expired, "
+            "self-signed or wrong certificate) the page isn't opened, and the error page says why. "
+            "When a page came over a secure connection, the status line says so."
             "</dl>"
             "<p>Keys in the page: cursor up and down scroll, Space pages down, "
             "Backspace pages up.</p>"
@@ -2244,7 +2265,9 @@ static void go(const char *typed, BOOL add_history, int mode)
                 snprintf(st, sizeof(st), "%d", resp.status);
                 set_status("Document: The server replied with error %s.", st);
             } else {
-                set_status("Document: Done.", NULL);
+                snprintf(page_security, sizeof(page_security), "%s",
+                         strncmp(url, "https://", 8) == 0 ? http_security() : "");
+                done_status();
             }
             set_progress(100);
             http_free(&resp);
@@ -2396,7 +2419,10 @@ static void load_images(void)
     pulse.frame = 0;
     draw_pulse(FALSE);
     if (!quit_requested) {
-        set_status(interrupted || stop_requested ? "Transfer interrupted." : "Document: Done.", NULL);
+        if (interrupted || stop_requested)
+            set_status("Transfer interrupted.", NULL);
+        else
+            done_status();
         set_progress(0);
         update_nav_buttons();
     }
@@ -3383,6 +3409,7 @@ static BOOL open_libs(void)
 
 static void close_libs(void)
 {
+    tls_cleanup();                  /* before the TCP/IP stack goes */
     if (SocketBase)    CloseLibrary(SocketBase);
     if (DataTypesBase) CloseLibrary(DataTypesBase);
     if (DiskfontBase)  CloseLibrary(DiskfontBase);

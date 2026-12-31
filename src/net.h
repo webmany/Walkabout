@@ -35,6 +35,10 @@ int  http_get(const char *url, HttpResponse *resp,
 
 void http_free(HttpResponse *resp);
 
+/* The last page's secure connection, e.g. "TLSv1.3, AES(256)", or "" if it
+   wasn't fetched over https:// directly. */
+const char *http_security(void);
+
 /* Ask the next http_get only for a newer copy than the one cached (from
    its Last-Modified and ETag headers; either may be NULL). The server then
    replies 304 Not Modified if the cached copy is still good. */

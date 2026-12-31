@@ -16,6 +16,7 @@ You need your own AmigaOS 3.2 and 3.2.2 files; none are included here.
 import argparse
 import gzip
 import importlib.util
+import glob
 import os
 import shutil
 import struct
@@ -111,6 +112,15 @@ Path WA: ADD
 Run >NIL: NewShell AUX: FROM S:AUX-Startup
 """
 
+AMISSL_STARTUP = """\
+;BEGIN AmiSSL
+Assign AmiSSL: "DEVS:AmiSSL"
+If Exists AmiSSL:Libs
+  Assign LIBS: AmiSSL:Libs ADD
+EndIf
+;END AmiSSL
+"""
+
 AUX_STARTUP = """\
 ; Startup for the serial-port Shell
 Prompt "AUX %N> "
@@ -124,6 +134,8 @@ def main():
     ap.add_argument("--update322", required=True)
     ap.add_argument("--dest", required=True)
     ap.add_argument("--force", action="store_true", help="replace an existing dest folder")
+    ap.add_argument("--amissl", default=os.path.expanduser("~/Amiga/AmiSSL/os3/AmiSSL"),
+                    help="unpacked AmiSSL-OS3 archive's AmiSSL drawer, installed if present (for https)")
     args = ap.parse_args()
 
     sys_dir = os.path.abspath(args.dest)
@@ -204,8 +216,23 @@ def main():
             print(f"  Startup-Sequence from {cand}")
             break
 
+    user_startup = USER_STARTUP
+
+    # AmiSSL, laid out as its installer does: DEVS:AmiSSL with the master
+    # library, the 68020-40 library and the root certificates.
+    if os.path.isdir(args.amissl):
+        lib3 = os.path.join(args.amissl, "Libs", "AmigaOS3")
+        dest = ci_path(sys_dir, "Devs/AmiSSL")
+        os.makedirs(os.path.join(dest, "Libs", "AmiSSL"), exist_ok=True)
+        shutil.copy2(os.path.join(lib3, "amisslmaster.library"), os.path.join(dest, "Libs"))
+        for lib in glob.glob(os.path.join(lib3, "AmiSSL", "68020-40", "*.library")):
+            shutil.copy2(lib, os.path.join(dest, "Libs", "AmiSSL"))
+        shutil.copytree(os.path.join(args.amissl, "Certs"), os.path.join(dest, "Certs"), dirs_exist_ok=True)
+        user_startup += AMISSL_STARTUP
+        print("  AmiSSL installed in DEVS:AmiSSL")
+
     with open(ci_path(sys_dir, "S/User-Startup"), "w") as f:
-        f.write(USER_STARTUP)
+        f.write(user_startup)
     with open(ci_path(sys_dir, "S/AUX-Startup"), "w") as f:
         f.write(AUX_STARTUP)
 
