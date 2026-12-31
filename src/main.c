@@ -80,7 +80,7 @@
 #include <devices/inputevent.h>
 #include <devices/timer.h>
 
-#define VERSION_STR "0.10"
+#define VERSION_STR "0.11"
 static const char version_tag[] __attribute__((used)) = "$VER: Walkabout " VERSION_STR " (31.12.2026)";
 
 /* Programs started with Run get the Shell's stack (often only 4 KB).
@@ -970,6 +970,26 @@ static const char *builtin_page(const char *url)
         return
             "<title>What's New</title>"
             "<h1>What's New in Walkabout</h1>"
+            "<h3>0.11</h3><ul>"
+            "<li>Text first: a page's text appears straight away, with room kept for each picture "
+            "(its size read from its first bytes), and the pictures fill in as they arrive"
+            "<li>Animated GIFs play (Options &gt; Animate Images turns this off)"
+            "<li>Downloads run in their own small window, so you can go on browsing; its close "
+            "gadget cancels"
+            "<li>Page layout: pictures and tables that float left or right with text beside them, "
+            "CSS <tt>float</tt> and <tt>clear</tt>, flexbox rows, lists without bullets, attribute "
+            "selectors, and inline frames shown as a link to their page"
+            "<li>Select text by dragging, then Edit &gt; Copy; Edit &gt; Select All"
+            "<li>File &gt; New Window, and Go &gt; History... to go back to any page of this session"
+            "<li>Pages behind a password ask for it; forms can upload files"
+            "<li>Connections to a site are kept open and reused. Network Preferences sets how "
+            "many at once (1-4): fewer leaves more time for a slower Amiga"
+            "<li>An ARexx port (WALKABOUT.1, .2 for a second copy): OPEN, GETURL, GETTITLE, BACK, "
+            "FORWARD, HOME, RELOAD, STOP, NEWWINDOW, TOFRONT, QUIT"
+            "<li>Drop a file's icon on the window to show it; <tt>file:</tt> addresses work"
+            "<li>A secure page whose certificate can't be checked can be opened anyway, after asking"
+            "<li>The Directory menu is gone; What's New and the help page are in the Help menu"
+            "</ul>"
             "<h3>0.10</h3><ul>"
             "<li>Secure <tt>https://</tt> pages, with AmiSSL 6 installed: certificates are checked, and the status line says when a page came over a secure connection"
             "<li>Compressed (gzip) pages, so most sites arrive faster"

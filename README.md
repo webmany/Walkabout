@@ -9,7 +9,7 @@ corner, the **pulser** (a gold W against a night sky, with meteors streaking
 behind it) animates while pages load. All the artwork is drawn by Walkabout
 itself.
 
-## Status: version 0.10 (early)
+## Status: version 0.11 (early)
 
 Works now:
 - ReAction window with an icon toolbar, Location bar, menus and status bar
@@ -109,9 +109,32 @@ Works now:
 - **gzip/deflate** pages (`src/inflate.c`, tested against zlib); downloads
   that arrive packed are saved unpacked, `.gz` files are left alone
 - Scrolling with the scroller, cursor keys, Space and Backspace
+- **Text first**: the text appears at once with room kept for pictures,
+  whose sizes come from a short Range request for their first bytes
+  (`src/imgsize.c`); the pictures fill in as they arrive
+- **Animated GIFs** (`src/gifanim.c`): every frame decoded and timed;
+  Options > Animate Images turns them off
+- **Background downloads**: a saved file is fetched by a second copy of
+  Walkabout (`Walkabout DOWNLOAD url file`) in a small progress window
+  whose close gadget cancels; browsing goes on meanwhile
+- **Layout**: `align=left/right` pictures and tables and CSS `float` /
+  `clear` with text flowing beside them; flexbox rows; `list-style: none`;
+  attribute selectors (`[a]`, `=`, `~=`, `^=`, `$=`, `*=`, `|=`);
+  `<iframe>` shown as a link to its page
+- **Text selection**: drag to select, Edit > Copy (to the clipboard),
+  Edit > Select All
+- File > New Window; Go > History...
+- **Logins** (Basic authentication, kept until quit) and **file uploads**
+  (`multipart/form-data`)
+- **Connection reuse** (keep-alive), up to 1-4 connections at once
+  (Network Preferences)
+- **ARexx** port `WALKABOUT.1` (`.2`, ... for more copies): OPEN, GETURL,
+  GETTITLE, BACK, FORWARD, HOME, RELOAD, STOP, NEWWINDOW, TOFRONT, QUIT
+- Icons dropped on the window open; `file:` addresses
+- Certificate problems can be overridden with Open Anyway, after asking
 
 Planned, roughly in order:
-1. Maybe a small JavaScript engine (QuickJS/Duktape)
+1. JavaScript, with a popup blocker on by default
 
 ## Requirements
 

@@ -282,10 +282,11 @@ What works
 ----------
 Web pages over http:// with pictures (GIF, JPEG, PNG through datatypes),
 secure https:// pages (with AmiSSL), compressed pages, many character
-sets, tables, forms, frames, basic style
-sheets, cookies, bookmarks, a cache,
-printing and Find; downloads, image maps, ftp://, gopher:// and
-mailto: links; Helpers for other kinds of file. Help > About and
+sets, tables, forms (with file uploads and logins), frames, style
+sheets with floats and flexbox rows, animated GIFs, cookies, bookmarks,
+a cache, history, printing, Find and Copy; downloads in their own
+window while you browse, image maps, ftp://, gopher:// and mailto:
+links; Helpers for other kinds of file; an ARexx port. Help > About and
 Help > What's New in Walkabout itself say more.
 
 Not yet
