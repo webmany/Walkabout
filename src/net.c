@@ -230,7 +230,73 @@ typedef struct {
     long got;                    /* body bytes so far */
     int streaming;               /* the body goes to the sink */
     int sink_later;              /* compressed: unpack first, then give it to the sink */
+    int chunked;                 /* Transfer-Encoding: chunked, decoded as it comes */
+    int ch_state;                /* CH_ below */
+    long ch_left;                /* bytes left in this chunk (or its size so far) */
+    int ch_line;                 /* length of the trailer line so far */
+    int closed;                  /* ended by the server closing */
 } Recv;
+
+enum { CH_SIZE, CH_EXT, CH_DATA, CH_DATA_END, CH_TRAILER, CH_DONE };
+
+/* Decode n bytes of chunked body at p in place. Returns the bytes left. */
+static long dechunk(Recv *r, char *p, long n)
+{
+    long in = 0, out = 0;
+    while (in < n && r->ch_state != CH_DONE) {
+        char c = p[in];
+        switch (r->ch_state) {
+        case CH_SIZE:
+            in++;
+            if (c >= '0' && c <= '9')
+                r->ch_left = r->ch_left * 16 + (c - '0');
+            else if ((c | 32) >= 'a' && (c | 32) <= 'f')
+                r->ch_left = r->ch_left * 16 + ((c | 32) - 'a' + 10);
+            else if (c == '\n')
+                r->ch_state = r->ch_left ? CH_DATA : CH_TRAILER;
+            else if (c != '\r')
+                r->ch_state = CH_EXT;              /* ;extension, or spaces */
+            if (r->ch_state == CH_TRAILER)
+                r->ch_line = 0;
+            break;
+        case CH_EXT:
+            in++;
+            if (c == '\n') {
+                r->ch_state = r->ch_left ? CH_DATA : CH_TRAILER;
+                r->ch_line = 0;
+            }
+            break;
+        case CH_DATA: {
+            long k = n - in < r->ch_left ? n - in : r->ch_left;
+            memmove(p + out, p + in, (size_t)k);
+            out += k;
+            in += k;
+            r->ch_left -= k;
+            if (!r->ch_left)
+                r->ch_state = CH_DATA_END;
+            break;
+        }
+        case CH_DATA_END:
+            in++;
+            if (c == '\n') {
+                r->ch_state = CH_SIZE;
+                r->ch_left = 0;
+            }
+            break;
+        case CH_TRAILER:
+            in++;
+            if (c == '\n') {
+                if (r->ch_line == 0)
+                    r->ch_state = CH_DONE;
+                r->ch_line = 0;
+            } else if (c != '\r') {
+                r->ch_line++;
+            }
+            break;
+        }
+    }
+    return out;
+}
 
 /* The headers in r->buf are complete: note the length and offer the body
    to the sink. Returns 0, 1 if the sink stopped it, -1 if writing failed. */
@@ -252,6 +318,15 @@ static int headers_ready(Recv *r, const Url *u)
     tmp.headers = r->buf;
     if (http_header(&tmp, "Content-Length", cl, sizeof(cl)) == 0)
         r->total = atol(cl);
+    if (http_header(&tmp, "Transfer-Encoding", cl, sizeof(cl)) == 0 && strstr(cl, "hunked")) {
+        r->chunked = 1;
+        r->total = -1;                   /* the chunks say how long it is */
+    }
+    if (sscanf(r->buf, "HTTP/%*d.%*d %d", &status) == 1 && (status == 204 || status == 304 || status < 200)) {
+        r->total = 0;                    /* never a body */
+        r->chunked = 0;
+    }
+    status = 0;
     if (sink && sscanf(r->buf, "HTTP/%*d.%*d %d", &status) == 1 && status >= 200 && status < 300) {
         static char where[URL_PATH_MAX + URL_HOST_MAX + 200];
         int w;
@@ -271,6 +346,8 @@ static int headers_ready(Recv *r, const Url *u)
     r->buf[r->body_at - 1] = '\n';
     if (rc)
         return rc;
+    if (r->chunked)
+        r->len = r->body_at + dechunk(r, r->buf + r->body_at, r->len - r->body_at);
     r->got = r->len - r->body_at;
     if (r->streaming) {
         if (r->total >= 0 && r->got > r->total)
@@ -319,8 +396,12 @@ static int receive(long s, Recv *r, const Url *u, char *err, int errlen,
             snprintf(err, (size_t)errlen, "The connection to %s failed while loading.", u->host);
             return -1;
         }
-        if (n == 0)
+        if (n == 0) {
+            r->closed = 1;
             break;
+        }
+        if (r->chunked && r->body_at >= 0)
+            n = dechunk(r, r->buf + r->len, n);
         if (r->streaming) {
             if (r->total >= 0 && r->got + n > r->total)
                 n = r->total - r->got;
@@ -353,7 +434,7 @@ static int receive(long s, Recv *r, const Url *u, char *err, int errlen,
             snprintf(err, (size_t)errlen, "Stopped.");
             return 1;
         }
-        if (r->total >= 0 && r->body_at >= 0 && r->got >= r->total)
+        if (r->body_at >= 0 && (r->chunked ? r->ch_state == CH_DONE : r->total >= 0 && r->got >= r->total))
             break;
     }
     return 0;
@@ -475,6 +556,118 @@ static long tcp_connect(const char *host, int port, struct in_addr *addr, int pr
 
 static char last_security[80];
 
+/* ---- Connections kept open between requests (HTTP/1.1 keep-alive) ---- */
+
+#define POOL_MAX   4
+#define POOL_IDLE 30                     /* seconds before an idle one is closed */
+typedef struct {
+    int open;
+    long sock;
+    Tls *tls;
+    char host[URL_HOST_MAX];
+    int port, secure;
+    unsigned long since;
+    char security[80];
+} PoolConn;
+static PoolConn pool[POOL_MAX];
+
+static void pool_drop(PoolConn *c)
+{
+    if (c->tls)
+        tls_end(c->tls);
+    CloseSocket(c->sock);
+    c->open = 0;
+    c->tls = NULL;
+}
+
+/* An open connection to host:port, or -1. A TLS one becomes cur_tls. */
+static long pool_take(const char *host, int port, int secure)
+{
+    unsigned long now = http_now();
+    int i;
+    for (i = 0; i < POOL_MAX; i++) {
+        PoolConn *c = &pool[i];
+        if (!c->open)
+            continue;
+        if (now - c->since > POOL_IDLE) {
+            pool_drop(c);
+            continue;
+        }
+        if (c->port == port && c->secure == secure && strcmp(c->host, host) == 0) {
+            long s = c->sock;
+            if (c->tls) {
+                cur_tls = c->tls;
+                cur_tls_sock = s;
+            }
+            snprintf(last_security, sizeof(last_security), "%s", c->security);
+            c->open = 0;
+            c->tls = NULL;
+            return s;
+        }
+    }
+    return -1;
+}
+
+/* Keep socket s (the current connection) for the next request there. */
+static void pool_put(long s, const char *host, int port, int secure)
+{
+    int i, slot = 0;
+    for (i = 0; i < POOL_MAX; i++) {
+        if (!pool[i].open) {
+            slot = i;
+            break;
+        }
+        if (pool[i].since < pool[slot].since)
+            slot = i;                    /* full: replace the oldest */
+    }
+    if (pool[slot].open)
+        pool_drop(&pool[slot]);
+    pool[slot].open = 1;
+    pool[slot].sock = s;
+    pool[slot].tls = (cur_tls && cur_tls_sock == s) ? cur_tls : NULL;
+    if (pool[slot].tls) {
+        cur_tls = NULL;
+        cur_tls_sock = -1;
+    }
+    snprintf(pool[slot].host, sizeof(pool[slot].host), "%s", host);
+    pool[slot].port = port;
+    pool[slot].secure = secure;
+    pool[slot].since = http_now();
+    snprintf(pool[slot].security, sizeof(pool[slot].security), "%s", last_security);
+}
+
+void http_close_idle(void)
+{
+    int i;
+    for (i = 0; i < POOL_MAX; i++)
+        if (pool[i].open)
+            pool_drop(&pool[i]);
+}
+
+/* May the connection stay open after this reply? */
+static int keep_alive(const Recv *r)
+{
+    HttpResponse tmp;
+    char conn[40];
+    int minor = 0;
+    if (r->closed || r->streaming || r->body_at < 0 || (!r->chunked && r->total < 0))
+        return 0;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.headers = r->buf;
+    sscanf(r->buf, "HTTP/1.%d", &minor);
+    if (http_header(&tmp, "Connection", conn, sizeof(conn)) == 0) {
+        char *q;
+        for (q = conn; *q; q++)
+            if (*q >= 'A' && *q <= 'Z')
+                *q += 32;
+        if (strstr(conn, "close"))
+            return 0;
+        if (strstr(conn, "keep-alive"))
+            return 1;
+    }
+    return minor >= 1;
+}
+
 const char *http_security(void)
 {
     return last_security;
@@ -503,7 +696,8 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
     int default_port = strcmp(u->scheme, "https") == 0 ? 443 : strcmp(u->scheme, "ftp") == 0 ? 21 : 80;
     Recv r;
     long s;
-    int reqlen, rc;
+    int reqlen, rc, reused = 0, attempt;
+    int secure = strcmp(u->scheme, "https") == 0 && !via_proxy;
 
     memset(resp, 0, sizeof(*resp));
 
@@ -515,18 +709,25 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
         snprintf(target, sizeof(target), "%s", u->path);
     }
 
-    s = tcp_connect(conn_host, conn_port, NULL, via_proxy, err, errlen);
-    if (s < 0)
-        return -1;
-    if (strcmp(u->scheme, "https") == 0 && !via_proxy) {
-        if (!(cur_tls = tls_start(s, u->host, err, errlen))) {
-            close_conn(s);
+  for (attempt = 0; attempt < 2; attempt++) {
+    /* a connection left open by the last request there, unless posting
+       (a POST mustn't be sent twice if the server had closed it) */
+    s = post_body || attempt ? -1 : pool_take(conn_host, conn_port, secure);
+    reused = s >= 0;
+    if (!reused) {
+        s = tcp_connect(conn_host, conn_port, NULL, via_proxy, err, errlen);
+        if (s < 0)
             return -1;
+        if (secure) {
+            if (!(cur_tls = tls_start(s, u->host, err, errlen))) {
+                close_conn(s);
+                return -1;
+            }
+            cur_tls_sock = s;
+            snprintf(last_security, sizeof(last_security), "%s", tls_cipher(cur_tls));
+        } else {
+            last_security[0] = '\0';
         }
-        cur_tls_sock = s;
-        snprintf(last_security, sizeof(last_security), "%s", tls_cipher(cur_tls));
-    } else {
-        last_security[0] = '\0';
     }
 
     if (u->port == default_port)
@@ -540,7 +741,7 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
                        cookie, sizeof(cookie));
 
     reqlen = snprintf(req, sizeof(req),
-                      "%s %s HTTP/1.0\r\n"
+                      "%s %s HTTP/1.1\r\n"
                       "Host: %s\r\n"
                       "User-Agent: " USER_AGENT "\r\n"
                       "Accept: text/html, text/plain;q=0.9, */*;q=0.5\r\n"
@@ -549,7 +750,7 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
                       "%s%s%s%s%s%s"
                       "%s%s%s"
                       "%s"
-                      "Connection: close\r\n"
+                      "Connection: keep-alive\r\n"
                       "\r\n",
                       post_body ? "POST" : "GET", target, host,
                       "Accept-Encoding: gzip, deflate\r\n",
@@ -565,6 +766,8 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
 
     if (send_all(s, req, reqlen) < 0 || (post_body && post_len && send_all(s, post_body, post_len) < 0)) {
         close_conn(s);
+        if (reused)
+            continue;                    /* it had closed while idle: a new one */
         snprintf(err, (size_t)errlen, "The connection to %s was closed while sending.", u->host);
         return -1;
     }
@@ -575,11 +778,22 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
         return -1;
     }
     rc = receive(s, &r, u, err, errlen, progress, userdata);
-    close_conn(s);
+    if (reused && r.len == 0 && rc <= 0) {
+        /* the server had closed it while idle: nothing came, try a new one */
+        close_conn(s);
+        free(r.buf);
+        continue;
+    }
+    if (rc == 0 && keep_alive(&r))
+        pool_put(s, conn_host, conn_port, secure);
+    else
+        close_conn(s);
     if (rc != 0) {
         free(r.buf);
         return rc;
     }
+    break;
+  }
     if (r.body_at < 0) {
         free(r.buf);
         snprintf(err, (size_t)errlen, "%s sent an incomplete reply.", u->host);

@@ -3432,6 +3432,7 @@ static BOOL open_libs(void)
 
 static void close_libs(void)
 {
+    http_close_idle();
     tls_cleanup();                  /* before the TCP/IP stack goes */
     if (SocketBase)    CloseLibrary(SocketBase);
     if (DataTypesBase) CloseLibrary(DataTypesBase);

@@ -14,6 +14,10 @@ enough to watch (and Stop) the download; with inline=1 it is a slow
 text page instead. /map?x,y shows where an ismap
 picture was clicked.
 
+/chunked?file=F sends a page with chunked transfer encoding. Replies are
+HTTP/1.1 with keep-alive; each new connection is logged, so reuse can be
+seen.
+
 /packed?enc=gzip|deflate|raw&file=F sends tests/pages/F (default
 tables.html) compressed that way, and the page says what the browser
 offered in Accept-Encoding; with dl=1 as an attachment.
@@ -27,9 +31,41 @@ import urllib.parse
 PAGES = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'tests', 'pages')
 
 
+CONNECTIONS = [0]
+
+
 class Handler(http.server.SimpleHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'          # keep-alive, so connection reuse can be tested
+
     def __init__(self, *a, **kw):
         super().__init__(*a, directory=PAGES, **kw)
+
+    def setup(self):
+        super().setup()
+        CONNECTIONS[0] += 1
+        sys.stderr.write('connection %d from port %d\n' % (CONNECTIONS[0], self.client_address[1]))
+
+    def chunked(self, query):
+        """tests/pages/F (default tables.html) sent in uneven chunks, with an
+        extension and a trailer, as servers without a length do."""
+        q = dict(urllib.parse.parse_qsl(query))
+        name = os.path.basename(q.get('file', 'tables.html'))
+        with open(os.path.join(PAGES, name), 'rb') as f:
+            page = f.read()
+        page = page.replace(b'</body>', b'<hr><p><b>Chunked test:</b> this page came in chunks.</p></body>')
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html')
+        self.send_header('Transfer-Encoding', 'chunked')
+        self.end_headers()
+        i, sizes, k = 0, [1, 7, 300, 2, 4096, 50], 0
+        while i < len(page):
+            n = sizes[k % len(sizes)]
+            k += 1
+            part = page[i:i + n]
+            i += n
+            ext = b';note=x' if k == 3 else b''
+            self.wfile.write(b'%X%s\r\n%s\r\n' % (len(part), ext, part))
+        self.wfile.write(b'0\r\nX-Trailer: done\r\n\r\n')
 
     def echo(self, method, data):
         fields = urllib.parse.parse_qsl(data, keep_blank_values=True)
@@ -92,6 +128,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.cookies(query)
         elif path == '/download':
             self.download(query)
+        elif path == '/chunked':
+            self.chunked(query)
         elif path == '/packed':
             self.packed(query)
         elif path == '/map':
