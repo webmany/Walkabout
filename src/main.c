@@ -58,6 +58,8 @@
 #include "cache.h"
 #include "print.h"
 #include "findwin.h"
+#include "bookmarks.h"
+#include <proto/gadtools.h>
 
 #define VERSION_STR "0.5"
 static const char version_tag[] __attribute__((used)) = "$VER: Walkabout " VERSION_STR " (31.12.2026)";
@@ -112,7 +114,7 @@ static const struct { const char *label; const char *url; } directory[] = {
 
 enum {
     MID_OPEN = 1, MID_RELOAD, MID_QUIT, MID_SOURCE, MID_BACK, MID_FORWARD, MID_HOME,
-    MID_ABOUT, MID_AUTOIMG, MID_PREFS, MID_NETPREFS, MID_SAVEOPTS, MID_PRINT, MID_FIND, MID_FINDNEXT, MID_DIR = 100
+    MID_ABOUT, MID_AUTOIMG, MID_PREFS, MID_NETPREFS, MID_SAVEOPTS, MID_PRINT, MID_FIND, MID_FINDNEXT, MID_ADDBM, MID_VIEWBM, MID_DIR = 100, MID_BM = 200
 };
 
 static struct NewMenu menus[] = {
@@ -470,6 +472,170 @@ static void navigate_history(int delta)
 /* ------------------------------------------------------------------ */
 /* Built-in pages                                                      */
 
+/* ------------------------------------------------------------------ */
+/* Bookmarks and the menu strip                                        */
+
+#define BM_FILE      "PROGDIR:Bookmarks.html"
+#define BM_MENU_MAX  40                 /* bookmarks shown in the menu */
+#define BM_LABEL_MAX 44
+
+static Bookmarks bookmarks;
+static BOOL page_is_error;              /* the page shown is an error message */
+static struct Menu *menu_strip;
+static APTR visual_info;
+static char bm_labels[BM_MENU_MAX][BM_LABEL_MAX];
+static char *bm_page_text;              /* about:bookmarks, malloc'd */
+
+static void load_bookmarks(void)
+{
+    FILE *f = fopen(BM_FILE, "rb");
+    long len;
+    char *buf;
+    if (!f)
+        return;
+    fseek(f, 0, SEEK_END);
+    len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (len > 0 && (buf = malloc((size_t)len))) {
+        if (fread(buf, 1, (size_t)len, f) == (size_t)len)
+            bm_parse(&bookmarks, buf, len);
+        free(buf);
+    }
+    fclose(f);
+}
+
+static BOOL save_bookmarks(void)
+{
+    char *text = bm_format(&bookmarks);
+    FILE *f;
+    BOOL ok = FALSE;
+    if (!text)
+        return FALSE;
+    if ((f = fopen(BM_FILE, "wb"))) {
+        ok = fwrite(text, 1, strlen(text), f) == strlen(text);
+        if (fclose(f) != 0)
+            ok = FALSE;
+    }
+    free(text);
+    return ok;
+}
+
+/* The menu strip: the fixed menus with a Bookmarks menu (Add, View, then
+   the bookmarks themselves) before Directory. Built again when the
+   bookmarks change. */
+static struct Menu *make_menus(void)
+{
+    static struct NewMenu nm[sizeof(menus) / sizeof(menus[0]) + BM_MENU_MAX + 8];
+    const struct NewMenu *src;
+    struct Menu *strip;
+    int n = 0, i;
+
+    for (src = menus; src->nm_Type != NM_END; src++) {
+        if (src->nm_Type == NM_TITLE && strcmp((const char *)src->nm_Label, "Directory") == 0) {
+            static const struct NewMenu head[] = {
+                { NM_TITLE, (STRPTR)"Bookmarks",        NULL, 0, 0, NULL },
+                { NM_ITEM,  (STRPTR)"Add Bookmark",     (STRPTR)"D", 0, 0, (APTR)MID_ADDBM },
+                { NM_ITEM,  (STRPTR)"View Bookmarks...", (STRPTR)"B", 0, 0, (APTR)MID_VIEWBM },
+            };
+            for (i = 0; i < 3; i++)
+                nm[n++] = head[i];
+            if (bookmarks.n) {
+                struct NewMenu bar = { NM_ITEM, NM_BARLABEL, NULL, 0, 0, NULL };
+                nm[n++] = bar;
+            }
+            for (i = 0; i < bookmarks.n && i < BM_MENU_MAX; i++) {
+                const char *t = bookmarks.items[i].title;
+                if ((int)strlen(t) < BM_LABEL_MAX)
+                    snprintf(bm_labels[i], BM_LABEL_MAX, "%s", t);
+                else
+                    snprintf(bm_labels[i], BM_LABEL_MAX, "%.*s...", BM_LABEL_MAX - 4, t);
+                memset(&nm[n], 0, sizeof(nm[n]));
+                nm[n].nm_Type = NM_ITEM;
+                nm[n].nm_Label = (STRPTR)bm_labels[i];
+                nm[n].nm_UserData = (APTR)(MID_BM + i);
+                n++;
+            }
+            if (bookmarks.n > BM_MENU_MAX) {
+                struct NewMenu more = { NM_ITEM, (STRPTR)"More...", NULL, 0, 0, (APTR)MID_VIEWBM };
+                nm[n++] = more;
+            }
+        }
+        nm[n] = *src;
+        /* ticks follow the current settings */
+        if ((ULONG)src->nm_UserData == MID_AUTOIMG)
+            nm[n].nm_Flags = (UWORD)((src->nm_Flags & ~CHECKED) | (prefs.auto_images ? CHECKED : 0));
+        if ((ULONG)src->nm_UserData == MID_SOURCE)
+            nm[n].nm_Flags = (UWORD)((src->nm_Flags & ~CHECKED) | (show_source ? CHECKED : 0));
+        n++;
+    }
+    memset(&nm[n], 0, sizeof(nm[n]));
+    nm[n].nm_Type = NM_END;
+
+    strip = CreateMenus(nm, TAG_END);
+    if (strip && !LayoutMenus(strip, visual_info, GTMN_NewLookMenus, TRUE, TAG_END)) {
+        FreeMenus(strip);
+        strip = NULL;
+    }
+    return strip;
+}
+
+static void rebuild_menus(void)
+{
+    struct Menu *strip = make_menus();
+    if (!strip || !win)
+        return;                         /* keep the old one */
+    ClearMenuStrip(win);
+    SetAttrs(win_obj, WINDOW_MenuStrip, (ULONG)strip, TAG_END);
+    if (win->MenuStrip != strip)
+        SetMenuStrip(win, strip);
+    if (menu_strip)
+        FreeMenus(menu_strip);
+    menu_strip = strip;
+}
+
+static void add_bookmark(void)
+{
+    int rc;
+    if (!current_url[0] || strncmp(current_url, "about:", 6) == 0 || page_is_error) {
+        set_status("Only web pages can be bookmarked.", NULL);
+        return;
+    }
+    rc = bm_add(&bookmarks, page.doc && page.doc->title[0] ? page.doc->title : current_url, current_url);
+    if (rc == 1) {
+        set_status("This page is already in your bookmarks.", NULL);
+        return;
+    }
+    if (rc != 0) {
+        set_status("Not enough memory to add the bookmark.", NULL);
+        return;
+    }
+    rebuild_menus();
+    set_status(save_bookmarks() ? "Added \"%s\" to your bookmarks."
+                                : "Added \"%s\", but couldn't save PROGDIR:Bookmarks.html.",
+               bookmarks.items[bookmarks.n - 1].title);
+}
+
+/* about:bookmarks, with ?remove=N, ?up=N or ?down=N from its links. */
+static const char *bookmarks_page(const char *url)
+{
+    const char *q = strchr(url, '?');
+    if (q) {
+        int i = atoi(strchr(q, '=') ? strchr(q, '=') + 1 : "-1");
+        if (strncmp(q + 1, "remove=", 7) == 0)
+            bm_remove(&bookmarks, i);
+        else if (strncmp(q + 1, "up=", 3) == 0)
+            bm_move(&bookmarks, i, -1);
+        else if (strncmp(q + 1, "down=", 5) == 0)
+            bm_move(&bookmarks, i, 1);
+        rebuild_menus();
+        if (!save_bookmarks())
+            set_status("Couldn't save PROGDIR:Bookmarks.html.", NULL);
+    }
+    free(bm_page_text);
+    bm_page_text = bm_page(&bookmarks);
+    return bm_page_text ? bm_page_text : "<p>Not enough memory to show the bookmarks.</p>";
+}
+
 static const char *builtin_page(const char *url)
 {
     if (strcmp(url, "about:home") == 0 || strcmp(url, "about:") == 0)
@@ -546,6 +712,11 @@ static const char *builtin_page(const char *url)
             "<dt><b>Stop</b><dd>Cancel a page that is loading (Ctrl-C also works)."
             "<dt><b>Images</b><dd>Load the page's pictures, if Options &gt; Auto Load Images is off "
             "or some failed."
+            "<dt><b>Find</b><dd>Edit &gt; Find (Right Amiga-F) or the Find button looks for words "
+            "on the page. Press Find again, or Edit &gt; Find Again (Right Amiga-G), for the next one."
+            "<dt><b>Bookmarks</b><dd>Bookmarks &gt; Add Bookmark (Right Amiga-D) keeps the page in the "
+            "Bookmarks menu. View Bookmarks (Right Amiga-B) lists them so you can reorder or remove "
+            "them. They are kept in PROGDIR:Bookmarks.html, in Netscape's bookmark file format."
             "<dt><b>View &gt; Document Source</b><dd>Show the HTML of the page."
             "<dt><b>Options &gt; General Preferences</b><dd>Toolbar style, home page, fonts, colours "
             "and images. Use tries the settings; Save keeps them after a reboot."
@@ -560,6 +731,8 @@ static const char *builtin_page(const char *url)
             "<p>Keys in the page: cursor up and down scroll, Space pages down, "
             "Backspace pages up.</p>"
             "<p>Walkabout needs a running TCP/IP stack such as Roadshow.</p>";
+    if (strncmp(url, "about:bookmarks", 15) == 0 && (url[15] == '\0' || url[15] == '?'))
+        return bookmarks_page(url);
     if (strcmp(url, "about:blank") == 0)
         return "";
     return NULL;
@@ -583,6 +756,7 @@ static void build_page(void)
 /* Keep a copy of the received page and display it. */
 static void show_content(const char *text, long len, BOOL is_html)
 {
+    page_is_error = FALSE;
     char *copy = malloc((size_t)len + 1);
     if (!copy)
         return;
@@ -790,6 +964,7 @@ static void error_page(const char *message)
     char html[600];
     snprintf(html, sizeof(html), "<title>Error</title><h2>Can't open this page</h2><p>%s</p>", message);
     show_content(html, (long)strlen(html), TRUE);
+    page_is_error = TRUE;
 }
 
 /* A copy of a cached reply that http_free() can free. */
@@ -865,6 +1040,10 @@ static void go(const char *typed, BOOL add_history, int mode)
         return;
 
     builtin = builtin_page(url);
+    if (builtin && strncmp(url, "about:bookmarks?", 16) == 0) {
+        url[15] = '\0';                  /* the edit is done; don't keep it in history */
+        add_history = add_history && strcmp(current_url, "about:bookmarks") != 0;
+    }
     if (builtin) {
         snprintf(current_url, sizeof(current_url), "%s", url);
         visited_add(url);
@@ -1210,7 +1389,7 @@ static Object *make_window(struct Screen *scr)
         WA_Height, height,
         WA_IDCMP, IDCMP_RAWKEY | IDCMP_MOUSEMOVE | IDCMP_MOUSEBUTTONS,
         WINDOW_Position, WPOS_CENTERSCREEN,
-        WINDOW_NewMenu, menus,
+        WINDOW_MenuStrip, menu_strip,
         WINDOW_IDCMPHook, &idcmp_hook,
         WINDOW_IDCMPHookBits, IDCMP_IDCMPUPDATE,
         WINDOW_ParentGroup, VLayoutObject,
@@ -1372,6 +1551,8 @@ static void handle_menu(UWORD code)
         case MID_PRINT:   print_document(); break;
         case MID_FIND:    open_find(); break;
         case MID_FINDNEXT: find_next(); break;
+        case MID_ADDBM:   add_bookmark(); break;
+        case MID_VIEWBM:  navigate("about:bookmarks", TRUE); break;
         case MID_RELOAD:  navigate_mode(current_url, FALSE, FETCH_RELOAD); break;
         case MID_QUIT:    quit_requested = TRUE; stop_requested = TRUE; break;
         case MID_SOURCE:
@@ -1396,6 +1577,8 @@ static void handle_menu(UWORD code)
         default:
             if (id >= MID_DIR && id < MID_DIR + NDIR)
                 navigate(directory[id - MID_DIR].url, TRUE);
+            else if (id >= MID_BM && id < MID_BM + (ULONG)bookmarks.n)
+                navigate(bookmarks.items[id - MID_BM].url, TRUE);
             break;
         }
         code = item->NextSelect;
@@ -1595,6 +1778,9 @@ int main(int argc, char **argv)
         close_libs();
         return RETURN_FAIL;
     }
+    load_bookmarks();
+    visual_info = GetVisualInfo(scr, TAG_END);
+    menu_strip = visual_info ? make_menus() : NULL;
     if (icons_init(scr) != 0) {
         printf("Walkabout could not set up its toolbar icons.\n");
         UnlockPubScreen(NULL, scr);
@@ -1634,6 +1820,12 @@ int main(int argc, char **argv)
     if (dri)
         FreeScreenDrawInfo(win->WScreen, dri);
     DisposeObject(win_obj);               /* closes the window and frees the gadgets */
+    if (menu_strip)
+        FreeMenus(menu_strip);
+    if (visual_info)
+        FreeVisualInfo(visual_info);
+    bm_free(&bookmarks);
+    free(bm_page_text);
     free_tool_images();
     icons_free();
     findwin_close();
