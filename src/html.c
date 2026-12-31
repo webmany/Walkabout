@@ -26,6 +26,7 @@ typedef struct {
     unsigned char skip;          /* its tags aren't acted on (display: inline on a block) */
     unsigned char made_block;    /* display: block on an inline element */
     unsigned char has_bg;        /* it started a background (IT_BG_START) */
+    unsigned char has_float;     /* it started a float (IT_FLOAT_START) */
     signed char bold, italic, fixed, underline, size;     /* CSS, or CSS_UNSET */
     short saved_ncolors;         /* -1 if it set no colour */
     short saved_naligns;         /* -1 if it set no alignment */
@@ -85,6 +86,7 @@ typedef struct {
     /* CSS */
     const CssSheet *css;
     int view_width;
+    signed char void_float;      /* CSS float of the void tag (img) being read, or CSS_UNSET */
     Elem elems[MAX_ELEMS];
     int nelems;
     int hidden;                  /* inside display: none */
@@ -472,6 +474,15 @@ static void add_image(Parser *p, const char *a, int alen)
     im->border = get_attr(a, alen, "border", v, sizeof(v)) ? (short)pixel_attr(a, alen, "border") : -1;
     im->control = -1;
     im->usemap = -1;
+    im->floated = 0;
+    if (get_attr(a, alen, "align", v, sizeof(v)) && (ci_eq(v, "left") || ci_eq(v, "right")))
+        im->floated = (unsigned char)((ci_eq(v, "left") ? AL_LEFT : AL_RIGHT) + 1);
+    if (p->void_float == CSS_FLOAT_LEFT)
+        im->floated = AL_LEFT + 1;
+    else if (p->void_float == CSS_FLOAT_RIGHT)
+        im->floated = AL_RIGHT + 1;
+    else if (p->void_float == CSS_FLOAT_NONE)
+        im->floated = 0;
     if (get_attr(a, alen, "usemap", src, sizeof(src)) && src[0]) {
         const char *m = strchr(src, '#') ? strchr(src, '#') + 1 : src;
         if (*m)
@@ -670,6 +681,11 @@ static void open_table(Parser *p, const char *a, int alen)
         b->padding = (short)num_attr(a, alen, "cellpadding", 1, 1, 100);
         b->spacing = (short)num_attr(a, alen, "cellspacing", 2, 2, 100);
         b->align = (unsigned char)parse_align(a, alen, cur_align(p));
+        {
+            char v[16];
+            if (get_attr(a, alen, "align", v, sizeof(v)) && (ci_eq(v, "left") || ci_eq(v, "right")))
+                b->floated = 1;     /* text wraps beside it, as in Netscape */
+        }
     }
     it = add_structure(p, IT_TABLE);
     if (it)
@@ -1379,6 +1395,11 @@ static const char *tag_action(Parser *p, const char *name, int closing,
     /* Line and block structure */
     } else if (name_is(name, "br")) {
         line_break(p);
+        if (get_attr(a, alen, "clear", v, sizeof(v)) && !ci_eq(v, "none")) {
+            DocItem *c = add_structure(p, IT_CLEAR);
+            if (c)
+                c->space = (unsigned char)(ci_eq(v, "left") ? 1 : ci_eq(v, "right") ? 2 : 3);
+        }
     } else if (name_is(name, "p")) {
         block(p, 2);
         p->para_align = closing ? -1 : parse_align(a, alen, -1);
@@ -1624,7 +1645,7 @@ static void recompute(Parser *p)
 static void pop_elem(Parser *p, const char *end)
 {
     Elem *e = &p->elems[p->nelems - 1];
-    int act = !e->in_hidden && !e->skip;
+    int act = !e->in_hidden && !e->skip, has_float = e->has_float;
     char tag[16];
     strcpy(tag, e->tag);
     if (e->has_bg) {
@@ -1645,6 +1666,12 @@ static void pop_elem(Parser *p, const char *end)
     recompute(p);
     if (act)
         tag_action(p, tag, 1, "", 0, end, end);
+    if (has_float) {
+        flush_word(p);
+        add_structure(p, IT_FLOAT_END);
+        p->at_line_start = 0;
+        p->pending_space = 1;
+    }
 }
 
 /* The innermost open 'tag' before any of 'stops', or -1. */
@@ -1730,9 +1757,14 @@ static void style_box(Parser *p, const char *tag, const CssStyle *st)
     Doc *d = p->doc;
     DocBox *b;
     if (!d->nboxes || (st->background == CSS_NO_COLOR && st->width == CSS_UNSET &&
-                       st->align == CSS_UNSET && st->nowrap == CSS_UNSET))
+                       st->align == CSS_UNSET && st->nowrap == CSS_UNSET && st->floating == CSS_UNSET))
         return;
     b = &d->boxes[d->nboxes - 1];
+    if (strcmp(tag, "table") == 0 && st->floating != CSS_UNSET) {
+        b->floated = st->floating != CSS_FLOAT_NONE;
+        if (b->floated)
+            b->align = (unsigned char)(st->floating == CSS_FLOAT_LEFT ? AL_LEFT : AL_RIGHT);
+    }
     if (st->background != CSS_NO_COLOR) {
         b->bgcolor = st->background;
         if (p->ntables && strcmp(tag, "tr") == 0)
@@ -1777,15 +1809,19 @@ static const char *handle_tag(Parser *p, const char *name, int closing,
     if (in_list(name, void_tags)) {
         if (was_hidden)
             return after;
+        p->void_float = CSS_UNSET;
         if (p->css || alen > 4) {
             Elem tmp;
             style_for(p, name, a, alen, &tmp, &st);
             if (st.display == CSS_DISPLAY_NONE || st.hidden == 1)
                 return after;
+            p->void_float = st.floating;
         }
         if (strcmp(name, "hr") == 0)
             implied_ends(p, name, after);
-        return tag_action(p, name, 0, a, alen, after, end);
+        after = tag_action(p, name, 0, a, alen, after, end);
+        p->void_float = CSS_UNSET;
+        return after;
     }
 
     if (!was_hidden)
@@ -1861,6 +1897,32 @@ static const char *handle_tag(Parser *p, const char *name, int closing,
     if (st.align != CSS_UNSET && (in_list(name, block_tags) || e->made_block)) {
         e->saved_naligns = (short)p->naligns;
         push_align(p, st.align);
+    }
+    if (st.clear != CSS_UNSET && st.clear != 0 && !e->skip) {
+        DocItem *c;
+        flush_word(p);
+        if ((c = add_structure(p, IT_CLEAR)) != NULL)
+            c->space = (unsigned char)st.clear;
+    }
+    if ((st.floating == CSS_FLOAT_LEFT || st.floating == CSS_FLOAT_RIGHT) && !e->skip &&
+        strcmp(name, "table") != 0 && strcmp(name, "body") != 0 && strcmp(name, "html") != 0 &&
+        !in_list(name, raw_tags) && !(p->ntables && !p->tables[p->ntables - 1].in_cell)) {
+        DocBox *b = NULL;
+        int bi = -1;
+        DocItem *it;
+        flush_word(p);
+        if (st.width != CSS_UNSET && (bi = add_docbox(p, "", 0, &b)) >= 0 && b) {
+            b->width = st.width;
+            b->width_pct = st.width_pct;
+        }
+        it = add_structure(p, IT_FLOAT_START);
+        if (it) {
+            it->align = (unsigned char)(st.floating == CSS_FLOAT_LEFT ? AL_LEFT : AL_RIGHT);
+            it->image = (short)bi;
+            e->has_float = 1;
+        }
+        p->at_line_start = 1;
+        p->pending_space = 0;
     }
     if (st.background != CSS_NO_COLOR && (in_list(name, block_tags) || e->made_block) && !e->skip &&
         !(p->ntables && !p->tables[p->ntables - 1].in_cell)) {
@@ -2063,6 +2125,7 @@ static void init_parser(Parser *p, Doc *d)
     p->link = -1;
     p->form = -1;
     p->frameset = -1;
+    p->void_float = CSS_UNSET;
     p->map = -1;
     p->para_align = -1;
     p->at_line_start = 1;

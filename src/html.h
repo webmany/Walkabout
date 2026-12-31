@@ -24,7 +24,14 @@ enum {
     IT_TABLE_END,
     IT_CONTROL,   /* form control: 'image' indexes doc->controls; text is a button's label */
     IT_BG_START,  /* a block with a CSS background ('color' is the fill) starts... */
-    IT_BG_END     /* ...and ends; always paired */
+    IT_BG_END,    /* ...and ends; always paired */
+    /* A floated block (CSS float on a div, figure, span...): its contents
+       go in a column at the left or right ('align' AL_LEFT/AL_RIGHT) with
+       the text wrapping beside it. 'image' indexes doc->boxes for its
+       width, or -1. Always paired. */
+    IT_FLOAT_START,
+    IT_FLOAT_END,
+    IT_CLEAR      /* move below floats: 'space' 1 left, 2 right, 3 both */
 };
 
 /* Form controls */
@@ -82,6 +89,7 @@ typedef struct {
     unsigned char valign;   /* VA_ (cells) */
     unsigned char nowrap;
     unsigned char caption;  /* a <caption>: colspan 0 means every column */
+    unsigned char floated;  /* tables: align=left/right or CSS float; 'align' says which side */
     short border, padding, spacing;     /* tables */
     short colspan, rowspan;             /* cells */
     unsigned long bgcolor;  /* or COLOR_DEFAULT */
@@ -122,6 +130,7 @@ typedef struct {
     short control;          /* <input type=image>: its control, else -1 */
     long  usemap;           /* usemap= (pool offset, without '#'), or -1 */
     unsigned char ismap;    /* ismap: the link gets ?x,y of the click */
+    unsigned char floated;  /* 0, or AL_LEFT + 1 / AL_RIGHT + 1: align= or CSS float */
 } DocImage;
 
 /* An <area> of an image map. */

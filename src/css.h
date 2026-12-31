@@ -16,7 +16,7 @@
 
    Properties: display, visibility, color, background(-color), font-weight,
    font-style, font-family (monospace or not), font-size, font, text-align,
-   text-decoration, width (px, %), white-space: nowrap.
+   text-decoration, width (px, em, %), white-space: nowrap, float, clear.
    Portable and tested on the host. */
 
 #define CSS_UNSET (-1)
@@ -37,7 +37,14 @@ typedef struct {
     unsigned long background;
     short width;                /* CSS_UNSET, or pixels (width_pct 0) / percent */
     unsigned char width_pct;
+    signed char floating;       /* CSS_FLOAT_ or CSS_UNSET */
+    signed char clear;          /* CSS_CLEAR_ bits (0 none), or CSS_UNSET */
 } CssStyle;
+
+enum { CSS_FLOAT_NONE, CSS_FLOAT_LEFT, CSS_FLOAT_RIGHT };
+#define CSS_CLEAR_LEFT  1
+#define CSS_CLEAR_RIGHT 2
+#define CSS_EM_PX       9           /* pixels in an em, for widths */
 
 /* An element as the matcher sees it. */
 typedef struct {

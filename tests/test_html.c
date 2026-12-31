@@ -390,6 +390,112 @@ static long frag_of(const Layout *lo, const Doc *d, const char *w)
     return -1;
 }
 
+/* the frag showing picture number 'image' */
+static long image_frag(const Layout *lo, const Doc *d, int image)
+{
+    long i;
+    for (i = 0; i < lo->nfrags; i++)
+        if (d->items[lo->frags[i].item].type == IT_IMAGE && d->items[lo->frags[i].item].image == image)
+            return i;
+    return -1;
+}
+
+static void test_floats(void)
+{
+    Layout lo = { 0 };
+    const char *h;
+    Doc *d;
+    long f, g, i;
+    int wide;
+
+    /* align=right picture: at the right edge, text wraps beside it, then
+       goes full width below it */
+    h = "<img src=a.gif width=100 height=50 align=right>aa bb cc dd ee ff gg hh ii jj kk ll mm nn oo pp "
+        "qq rr ss tt uu vv ww xx yy zz ab ac ad ae af ag ah ai aj ak al am an ao ap";
+    d = doc_from_html(h, (long)strlen(h));
+    CHECK(d && d->images[0].floated == AL_RIGHT + 1);
+    layout_run(&lo, d, &fake, 300);
+    f = image_frag(&lo, d, 0);
+    g = frag_of(&lo, d, "aa");
+    CHECK(f >= 0 && lo.frags[f].x == 300 - LAYOUT_MARGIN - 100 && lo.frags[f].top == LAYOUT_MARGIN / 2);
+    CHECK(g >= 0 && lo.frags[g].x == LAYOUT_MARGIN && lo.frags[g].top == lo.frags[f].top);
+    wide = 0;
+    for (i = 0; i < lo.nfrags; i++) {
+        const Frag *fr = &lo.frags[i];
+        if (i == f)
+            continue;
+        if (fr->top < lo.frags[f].top + 50)
+            CHECK(fr->x + fr->w <= lo.frags[f].x - 8);     /* beside: never under it */
+        else if (fr->x + fr->w > lo.frags[f].x)
+            wide = 1;                                       /* below: full width */
+    }
+    CHECK(wide);
+    doc_free(d);
+
+    /* align=left: text starts after it */
+    h = "<img src=a.gif width=60 height=40 align=left>hello";
+    d = doc_from_html(h, (long)strlen(h));
+    layout_run(&lo, d, &fake, 300);
+    g = frag_of(&lo, d, "hello");
+    CHECK(g >= 0 && lo.frags[g].x == LAYOUT_MARGIN + 60 + 8);
+    CHECK(lo.height >= LAYOUT_MARGIN / 2 + 40);            /* the page is as tall as the float */
+    doc_free(d);
+
+    /* <br clear=all> goes below it */
+    h = "<img src=a.gif width=60 height=40 align=left>one<br clear=all>two";
+    d = doc_from_html(h, (long)strlen(h));
+    layout_run(&lo, d, &fake, 300);
+    g = frag_of(&lo, d, "two");
+    CHECK(g >= 0 && lo.frags[g].x == LAYOUT_MARGIN && lo.frags[g].top >= LAYOUT_MARGIN / 2 + 40);
+    doc_free(d);
+
+    /* met mid-line: placed below that line */
+    h = "aaa <img src=a.gif width=50 height=20 align=right> bbb";
+    d = doc_from_html(h, (long)strlen(h));
+    layout_run(&lo, d, &fake, 300);
+    f = image_frag(&lo, d, 0);
+    g = frag_of(&lo, d, "bbb");
+    CHECK(f >= 0 && g >= 0 && lo.frags[g].top == LAYOUT_MARGIN / 2 && lo.frags[f].top == LAYOUT_MARGIN / 2 + 14);
+    doc_free(d);
+
+    /* CSS float on a picture and on a block with a width */
+    h = "<img src=a.gif width=50 height=50 style=\"float:right\">t";
+    d = doc_from_html(h, (long)strlen(h));
+    layout_run(&lo, d, &fake, 300);
+    f = image_frag(&lo, d, 0);
+    CHECK(f >= 0 && lo.frags[f].x == 300 - LAYOUT_MARGIN - 50);
+    doc_free(d);
+    h = "<style>.box{float:right;width:100px}</style><div class=box>boxed words</div><p>text";
+    d = doc_from_html(h, (long)strlen(h));
+    layout_run(&lo, d, &fake, 300);
+    f = frag_of(&lo, d, "boxed");
+    g = frag_of(&lo, d, "text");
+    CHECK(f >= 0 && lo.frags[f].x >= 300 - LAYOUT_MARGIN - 100);
+    CHECK(g >= 0 && lo.frags[g].x == LAYOUT_MARGIN && lo.frags[g].top < lo.frags[f].top + 30);   /* beside it, after <p>'s gap */
+    doc_free(d);
+    /* clear: both on a block */
+    h = "<div style=\"float:left;width:80px\">a<br>b<br>c</div>x<p style=\"clear:both\">y";
+    d = doc_from_html(h, (long)strlen(h));
+    layout_run(&lo, d, &fake, 300);
+    f = frag_of(&lo, d, "c");
+    g = frag_of(&lo, d, "y");
+    CHECK(f >= 0 && g >= 0 && lo.frags[g].top >= lo.frags[f].top + lo.frags[f].height && lo.frags[g].x == LAYOUT_MARGIN);
+    g = frag_of(&lo, d, "x");
+    CHECK(g >= 0 && lo.frags[g].x >= LAYOUT_MARGIN + 8 + 8 && lo.frags[g].top == LAYOUT_MARGIN / 2);
+    doc_free(d);
+
+    /* <table align=right>: text beside it */
+    h = "<table align=right><tr><td>cell</td></tr></table>beside";
+    d = doc_from_html(h, (long)strlen(h));
+    layout_run(&lo, d, &fake, 300);
+    f = frag_of(&lo, d, "cell");
+    g = frag_of(&lo, d, "beside");
+    CHECK(f >= 0 && g >= 0 && lo.frags[f].x > 200 && lo.frags[g].x == LAYOUT_MARGIN &&
+          lo.frags[g].top < lo.frags[f].top + lo.frags[f].height);
+    doc_free(d);
+    layout_free(&lo);
+}
+
 static void test_forms(void)
 {
     const char *h;
@@ -891,6 +997,7 @@ int main(void)
     test_images();
     test_parser();
     test_layout();
+    test_floats();
     printf("html/layout: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

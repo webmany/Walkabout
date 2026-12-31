@@ -1,0 +1,24 @@
+<html><head><title>Floats</title>
+<style>
+.infobox { float: right; width: 15em; background: #eef; }
+.thumb { float: left; width: 170px; }
+.clear { clear: both; }
+</style></head>
+<body>
+<h2>Floats</h2>
+<table class=infobox border=1><tr><th colspan=2>Infobox</th></tr>
+<tr><td>Maker</td><td>Commodore</td></tr><tr><td>CPU</td><td>68000</td></tr>
+<tr><td>Year</td><td>1985</td></tr></table>
+<p>A table floated right with CSS, like Wikipedia's infobox. This paragraph
+should wrap beside it, and the lines should go full width once the text is
+below the box. Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed
+do eiusmod tempor incididunt ut labore et dolore magna aliqua.</p>
+<div class=thumb><img src="swirl.jpg" width=160 height=100><br>A floated block with a picture and a caption under it.</div>
+<p>A div floated left with a picture and caption, like a Wikipedia thumbnail.
+Text runs down its right side. Ut enim ad minim veniam, quis nostrud
+exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis
+aute irure dolor in reprehenderit in voluptate velit esse cillum dolore.</p>
+<p class=clear><img src="button.gif" align=right>An old-style <tt>img align=right</tt>:
+the button sits at the right and this text wraps to its left, as in
+Netscape 3. <br clear=all>After <tt>br clear=all</tt>, below everything.</p>
+</body></html>

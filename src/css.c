@@ -225,6 +225,7 @@ void css_style_init(CssStyle *s)
     s->color = s->background = CSS_NO_COLOR;
     s->width = CSS_UNSET;
     s->width_pct = 0;
+    s->floating = s->clear = CSS_UNSET;
 }
 
 static const struct { const char *name; unsigned long rgb; } named[] = {
@@ -503,8 +504,27 @@ static void declare(CssStyle *st, const char *n, const char *ne, const char *v, 
             } else if (word_is(t, ve, "px") && w < 400000) {
                 st->width = (short)(w / 100);
                 st->width_pct = 0;
+            } else if ((word_is(t, ve, "em") || word_is(t, ve, "rem")) && w < 40000) {
+                st->width = (short)(w * CSS_EM_PX / 100);
+                st->width_pct = 0;
             }
         }
+    } else if (word_is(n, ne, "float")) {
+        if (word_is(v, ve, "left") || word_is(v, ve, "inline-start"))
+            st->floating = CSS_FLOAT_LEFT;
+        else if (word_is(v, ve, "right") || word_is(v, ve, "inline-end"))
+            st->floating = CSS_FLOAT_RIGHT;
+        else if (word_is(v, ve, "none"))
+            st->floating = CSS_FLOAT_NONE;
+    } else if (word_is(n, ne, "clear")) {
+        if (word_is(v, ve, "both"))
+            st->clear = CSS_CLEAR_LEFT | CSS_CLEAR_RIGHT;
+        else if (word_is(v, ve, "left"))
+            st->clear = CSS_CLEAR_LEFT;
+        else if (word_is(v, ve, "right"))
+            st->clear = CSS_CLEAR_RIGHT;
+        else if (word_is(v, ve, "none"))
+            st->clear = 0;
     } else if (word_is(n, ne, "white-space")) {
         st->nowrap = word_is(v, ve, "nowrap") || word_is(v, ve, "pre");
     }
@@ -910,6 +930,8 @@ static void merge(CssStyle *o, const CssStyle *s)
     if (s->size != CSS_UNSET) o->size = s->size;
     if (s->align != CSS_UNSET) o->align = s->align;
     if (s->nowrap != CSS_UNSET) o->nowrap = s->nowrap;
+    if (s->floating != CSS_UNSET) o->floating = s->floating;
+    if (s->clear != CSS_UNSET) o->clear = s->clear;
     if (s->color != CSS_NO_COLOR) o->color = s->color;
     if (s->background != CSS_NO_COLOR) o->background = s->background;
     if (s->width != CSS_UNSET) {

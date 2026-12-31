@@ -88,6 +88,17 @@ void layout_control_size(const Doc *doc, const Measurer *m, const DocItem *it,
     }
 }
 
+/* A float: a picture or block at the left or right of its column, with
+   lines beside it shortened until its bottom. */
+#define MAX_FLOATS     16
+#define FLOAT_GAP      8      /* between a float and the text beside it */
+#define FLOAT_MIN_LINE 60     /* narrower than this beside floats: go below them */
+typedef struct {
+    long top, bottom;
+    int  x0, x1;
+    unsigned char side;       /* AL_LEFT or AL_RIGHT */
+} Float;
+
 typedef struct {
     Layout *lo;
     const Doc *doc;
@@ -111,7 +122,80 @@ typedef struct {
     long bg_slot[16], bg_top[16];   /* open CSS backgrounds: box, and where it starts */
     int  nbg;
     int  bg_extra;              /* open ones past the 16 followed */
+    Float fl[MAX_FLOATS];       /* this column's floats */
+    int  nfl;
+    long fq[8];                 /* floats met mid-line: placed when it ends */
+    int  nfq;
 } State;
+
+static void run_range(State *s, long i, long end);
+static int  item_width(State *s, const DocItem *it);
+static void measure_range(State *s, long i, long end, int base, int *pmin, int *pmax);
+static long place_float(State *s, long i);
+static long layout_table(State *s, long ti);
+
+/* The room left between the floats at height y. */
+static void float_edges(const State *s, long y, int *l, int *r)
+{
+    int i;
+    *l = s->box_left;
+    *r = s->box_right;
+    for (i = 0; i < s->nfl; i++) {
+        const Float *f = &s->fl[i];
+        if (f->top > y || f->bottom <= y)
+            continue;
+        if (f->side == AL_LEFT) {
+            if (f->x1 + FLOAT_GAP > *l)
+                *l = f->x1 + FLOAT_GAP;
+        } else if (f->x0 - FLOAT_GAP < *r) {
+            *r = f->x0 - FLOAT_GAP;
+        }
+    }
+}
+
+/* The nearest bottom of a float beside height y, or -1 if none. */
+static long float_next(const State *s, long y)
+{
+    long b = -1;
+    int i;
+    for (i = 0; i < s->nfl; i++)
+        if (s->fl[i].top <= y && s->fl[i].bottom > y && (b < 0 || s->fl[i].bottom < b))
+            b = s->fl[i].bottom;
+    return b;
+}
+
+/* Below the floats on these sides (1 left, 2 right) and the text so far. */
+static long floats_bottom(const State *s, int sides)
+{
+    long b = s->y;
+    int i;
+    for (i = 0; i < s->nfl; i++)
+        if ((sides & (s->fl[i].side == AL_LEFT ? 1 : 2)) && s->fl[i].bottom > b)
+            b = s->fl[i].bottom;
+    return b;
+}
+
+/* Forget floats wholly above the current line. */
+static void floats_forget(State *s)
+{
+    int i, n = 0;
+    for (i = 0; i < s->nfl; i++)
+        if (s->fl[i].bottom > s->y)
+            s->fl[n++] = s->fl[i];
+    s->nfl = n;
+}
+
+static int is_float_image(const Doc *doc, const DocItem *it)
+{
+    return it->type == IT_IMAGE && it->image >= 0 && it->image < doc->nimages &&
+           doc->images[it->image].floated;
+}
+
+static int is_float_table(const Doc *doc, const DocItem *it)
+{
+    return it->type == IT_TABLE && it->image >= 0 && it->image < doc->nboxes &&
+           doc->boxes[it->image].floated;
+}
 
 static int add_frag(State *s, long item, int x, int w)
 {
@@ -155,6 +239,20 @@ static void start_line(State *s, const DocItem *it)
     s->pending_gap = -1;
     s->left = s->box_left + (it->indent > s->base_indent ? it->indent - s->base_indent : 0) * LAYOUT_INDENT;
     s->right = s->box_right;
+    if (s->nfl) {
+        /* shortened beside floats, or below them if too little is left */
+        int fl, fr, ind = s->left - s->box_left;
+        long nb;
+        for (;;) {
+            float_edges(s, s->y, &fl, &fr);
+            if (fr - fl >= FLOAT_MIN_LINE || (nb = float_next(s, s->y)) < 0)
+                break;
+            s->y = nb;
+        }
+        if (fl > s->box_left)
+            s->left = fl + ind;
+        s->right = fr;
+    }
     if (s->left > s->right - 40)
         s->left = s->right - 40 > s->box_left ? s->right - 40 : s->box_left;
     s->x = s->left;
@@ -191,6 +289,15 @@ static void finish_line(State *s)
     s->y += h;
     s->line_open = 0;
     s->placed_any = 1;
+    if (s->nfq) {
+        /* floats met on that line go below it */
+        long q[8];
+        int k, n = s->nfq;
+        memcpy(q, s->fq, sizeof(q));
+        s->nfq = 0;
+        for (k = 0; k < n; k++)
+            place_float(s, q[k]);
+    }
 }
 
 static int item_width(State *s, const DocItem *it)
@@ -233,7 +340,7 @@ static long place_group(State *s, long i, long end)
     } while (j < end &&
              (doc->items[j].type == IT_TEXT || doc->items[j].type == IT_BOX ||
               doc->items[j].type == IT_IMAGE || doc->items[j].type == IT_CONTROL) &&
-             doc->items[j].space == 0);
+             doc->items[j].space == 0 && !is_float_image(doc, &doc->items[j]));
 
     if (s->line_open && s->line_words && first->space)
         sw = s->m->text_width(s->m->ctx, layout_font_slot(first), first->style, " ", 1);
@@ -243,6 +350,15 @@ static long place_group(State *s, long i, long end)
         sw = 0;
     }
     start_line(s, first);
+    if (!s->line_words && s->nfl && s->lo->nfrags == s->line_first) {
+        /* too wide for the room beside the floats: below them */
+        long nb;
+        while (s->x + gw > s->right && (nb = float_next(s, s->y)) >= 0) {
+            s->line_open = 0;
+            s->y = nb;
+            start_line(s, first);
+        }
+    }
     s->x += sw;
 
     for (k = i; k < j; k++) {
@@ -299,6 +415,179 @@ static void end_background(State *s)
     s->placed_any = 1;
 }
 
+/* Put the float starting at item i (a picture, a floated block, or a
+   floated table) at the left or right of the column, at the current
+   height or lower down where it fits. Returns the item after it. */
+static long place_float(State *s, long i)
+{
+    const Doc *doc = s->doc;
+    const DocItem *it = &doc->items[i];
+    int side, W, need, cw, fl = 0, fr = 0, x, minx, maxx, colw = s->box_right - s->box_left;
+    long y, nb, start, end, next, bottom, f0 = s->lo->nfrags, b0 = s->lo->nboxes, k;
+    int is_table = it->type == IT_TABLE;
+    Float *f;
+    State sub;
+
+    if (s->placed_any && s->pending_gap > 0)
+        s->y += (long)s->pending_gap * s->normal_height / 2;
+    s->pending_gap = -1;
+    if (s->nfl == MAX_FLOATS)
+        floats_forget(s);
+    if (s->nfl == MAX_FLOATS) {
+        s->y = floats_bottom(s, 3);
+        s->nfl = 0;
+    }
+
+    if (it->type == IT_IMAGE) {
+        int iw, ih, b, a, d;
+        long h;
+        side = doc->images[it->image].floated - 1;
+        if (layout_image_box(doc, s->m, it, &iw, &ih, &b)) {
+            W = iw + 2 * b;
+            h = ih + 2 * b;
+        } else {
+            W = item_width(s, it);
+            s->m->metrics(s->m->ctx, layout_font_slot(it), &a, &d);
+            h = a + d + 1 + 2 * BOX_PAD;
+        }
+        for (y = s->y;; y = nb) {
+            float_edges(s, y, &fl, &fr);
+            if (fr - fl >= W || (nb = float_next(s, y)) < 0)
+                break;
+        }
+        x = side == AL_LEFT ? fl : fr - W;
+        if (x < s->box_left)
+            x = s->box_left;
+        if (add_frag(s, i, x, W) != 0)
+            return i + 1;
+        f0 = s->lo->nfrags - 1;
+        s->lo->frags[f0].top = y;
+        s->lo->frags[f0].height = (int)h;
+        s->lo->frags[f0].baseline = layout_image_box(doc, s->m, it, &iw, &ih, &b) ? (int)h : (int)h - BOX_PAD - 2;
+        f = &s->fl[s->nfl++];
+        f->top = y;
+        f->bottom = y + h + FLOAT_GAP / 2;
+        f->x0 = x;
+        f->x1 = x + W;
+        f->side = (unsigned char)side;
+        s->placed_any = 1;
+        return i + 1;
+    }
+
+    /* a block or table: where its contents start and end */
+    if (is_table) {
+        int depth = 0;
+        side = doc->boxes[it->image].align == AL_LEFT ? AL_LEFT : AL_RIGHT;
+        start = i;
+        for (end = i; end < doc->nitems; end++) {
+            if (doc->items[end].type == IT_TABLE)
+                depth++;
+            else if (doc->items[end].type == IT_TABLE_END && --depth == 0)
+                break;
+        }
+        if (end < doc->nitems)
+            end++;
+        next = end;
+    } else {
+        int depth = 0;
+        side = it->align == AL_LEFT ? AL_LEFT : AL_RIGHT;
+        start = i + 1;
+        for (end = i; end < doc->nitems; end++) {
+            if (doc->items[end].type == IT_FLOAT_START)
+                depth++;
+            else if (doc->items[end].type == IT_FLOAT_END && --depth == 0)
+                break;
+        }
+        next = end < doc->nitems ? end + 1 : end;
+    }
+
+    /* how wide: as given, else as wide as its contents want, up to half
+       the column (more if a word or picture in it needs it) */
+    W = colw;
+    need = 40;
+    if (!is_table) {
+        const DocBox *bx = it->image >= 0 && it->image < doc->nboxes ? &doc->boxes[it->image] : NULL;
+        int minw = 0, maxw = 0;
+        measure_range(s, start, end, start < end ? doc->items[start].indent : 0, &minw, &maxw);
+        if (bx && bx->width)
+            W = bx->width_pct ? (int)((long)colw * bx->width / 100) : bx->width;
+        else
+            W = maxw < colw / 2 ? maxw : colw / 2;
+        if (W < minw)
+            W = minw;
+        if (W > colw)
+            W = colw;
+        if (W < 1)
+            W = 1;
+        need = W;
+    }
+    for (y = s->y;; y = nb) {
+        float_edges(s, y, &fl, &fr);
+        if (fr - fl >= need || (nb = float_next(s, y)) < 0)
+            break;
+    }
+    cw = is_table ? fr - fl : (W < fr - fl ? W : fr - fl);
+    if (cw < 1)
+        cw = 1;
+    x = side == AL_LEFT ? fl : fr - cw;
+
+    sub = *s;
+    sub.nfl = sub.nfq = 0;
+    sub.box_left = x;
+    sub.box_right = x + cw;
+    sub.base_indent = start < end ? doc->items[start].indent : 0;
+    sub.y = y;
+    sub.line_open = 0;
+    sub.placed_any = 0;
+    sub.pending_gap = -1;
+    if (is_table)
+        layout_table(&sub, start);        /* not run_range: it would float it again */
+    else
+        run_range(&sub, start, end);
+    finish_line(&sub);
+    bottom = floats_bottom(&sub, 3);
+    if (sub.failed)
+        s->failed = 1;
+
+    /* where its contents really are; then over to its side */
+    minx = x + cw;
+    maxx = x;
+    for (k = f0; k < s->lo->nfrags; k++) {
+        if (s->lo->frags[k].x < minx)
+            minx = s->lo->frags[k].x;
+        if (s->lo->frags[k].x + s->lo->frags[k].w > maxx)
+            maxx = s->lo->frags[k].x + s->lo->frags[k].w;
+    }
+    for (k = b0; k < s->lo->nboxes; k++) {
+        if (s->lo->boxes[k].x < minx)
+            minx = s->lo->boxes[k].x;
+        if (s->lo->boxes[k].x + s->lo->boxes[k].w > maxx)
+            maxx = s->lo->boxes[k].x + s->lo->boxes[k].w;
+    }
+    if (maxx <= minx || bottom <= y)
+        return next;                      /* nothing in it */
+    {
+        int dx = side == AL_RIGHT ? x + cw - maxx : x - minx;
+        if (dx) {
+            for (k = f0; k < s->lo->nfrags; k++)
+                s->lo->frags[k].x += dx;
+            for (k = b0; k < s->lo->nboxes; k++)
+                s->lo->boxes[k].x += dx;
+            minx += dx;
+            maxx += dx;
+        }
+    }
+    x = minx;
+    f = &s->fl[s->nfl++];
+    f->top = y;
+    f->bottom = bottom + FLOAT_GAP / 2;
+    f->x0 = x;
+    f->x1 = maxx;
+    f->side = (unsigned char)side;
+    s->placed_any = 1;
+    return next;
+}
+
 static void run_range(State *s, long i, long end)
 {
     const Doc *doc = s->doc;
@@ -308,6 +597,32 @@ static void run_range(State *s, long i, long end)
     while (i < end && !s->failed) {
         const DocItem *it = &doc->items[i];
 
+        if (is_float_image(doc, it) || it->type == IT_FLOAT_START || is_float_table(doc, it)) {
+            long next;
+            if (it->type == IT_IMAGE) {
+                next = i + 1;
+            } else {
+                int depth = 0;
+                int open = it->type, close = open == IT_TABLE ? IT_TABLE_END : IT_FLOAT_END;
+                for (next = i; next < end; next++) {
+                    if (doc->items[next].type == open)
+                        depth++;
+                    else if (doc->items[next].type == close && --depth == 0)
+                        break;
+                }
+                if (next < end)
+                    next++;
+            }
+            if (it->type == IT_TABLE)
+                finish_line(s);
+            if (s->line_open && s->nfq < 8)
+                s->fq[s->nfq++] = i;      /* after this line */
+            else
+                place_float(s, i);
+            i = next;
+            continue;
+        }
+
         switch (it->type) {
         case IT_TEXT:
         case IT_BOX:
@@ -315,6 +630,15 @@ static void run_range(State *s, long i, long end)
         case IT_CONTROL:
             i = place_group(s, i, end);
             continue;
+
+        case IT_CLEAR:
+            finish_line(s);
+            s->y = floats_bottom(s, it->space);
+            floats_forget(s);
+            break;
+
+        case IT_FLOAT_END:
+            break;                        /* a stray end */
 
         case IT_BREAK:
             if (s->line_open) {
@@ -371,6 +695,25 @@ static void run_range(State *s, long i, long end)
             if (s->placed_any && s->pending_gap > 0)
                 s->y += (long)s->pending_gap * s->normal_height / 2;
             s->pending_gap = -1;
+            if (s->nfl) {
+                /* beside floats: in the room between them, or below them */
+                int fl, fr, bl = s->box_left, br = s->box_right;
+                float_edges(s, s->y, &fl, &fr);
+                if (fl > bl || fr < br) {
+                    if (fr - fl < 200) {
+                        s->y = floats_bottom(s, 3);
+                        floats_forget(s);
+                    } else {
+                        s->box_left = fl;
+                        s->box_right = fr;
+                        i = layout_table(s, i);
+                        s->box_left = bl;
+                        s->box_right = br;
+                        s->placed_any = 1;
+                        continue;
+                    }
+                }
+            }
             i = layout_table(s, i);
             s->placed_any = 1;
             continue;
@@ -446,7 +789,7 @@ typedef struct {
 
 static const DocBox *docbox(const Doc *doc, const DocItem *it)
 {
-    static const DocBox none = { 0, 0, AL_LEFT, VA_MIDDLE, 0, 0, 0, 1, 2, 1, 1, COLOR_DEFAULT };
+    static const DocBox none = { 0, 0, AL_LEFT, VA_MIDDLE, 0, 0, 0, 0, 1, 2, 1, 1, COLOR_DEFAULT };
     return it->image >= 0 && it->image < doc->nboxes ? &doc->boxes[it->image] : &none;
 }
 
@@ -858,10 +1201,12 @@ static long layout_table(State *s, long ti)
             sub.line_open = 0;
             sub.placed_any = 0;
             sub.pending_gap = -1;
+            sub.nfl = sub.nfq = 0;
             tc->frag_first = s->lo->nfrags;
             tc->box_first = s->lo->nboxes;
             run_range(&sub, tc->start, tc->end);
             finish_line(&sub);
+            sub.y = floats_bottom(&sub, 3);   /* tall enough for its floats */
             if (sub.failed)
                 s->failed = 1;
             tc->frag_end = s->lo->nfrags;
@@ -950,6 +1295,7 @@ int layout_run(Layout *lo, const Doc *doc, const Measurer *m, int width)
 
     run_range(&s, 0, doc->nitems);
     finish_line(&s);
+    s.y = floats_bottom(&s, 3);
 
     /* the keys for finding what is in view */
     reach = 0;
