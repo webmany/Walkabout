@@ -519,6 +519,15 @@ static void test_floats(void)
     CHECK_STR(parse_flat("<ul style=\"list-style-type:none\"><li>a<li style=\"list-style:disc\">b</ul>"),
               "a/* b/");
 
+    /* an inline frame: a framed link to its page; fallback text skipped */
+    CHECK_STR(parse_flat("a <iframe src=\"https://www.youtube.com/embed/xyz\" title=\"Boing demo\">no frames</iframe> b"
+                         " <iframe src=\"map.html\"></iframe> <iframe src=about:blank></iframe>c"),
+              "a [Inline frame: Boing demo] b [Inline frame: map.html] c");
+    h = "<iframe src=\"http://example.com/x\"></iframe>";
+    d = doc_from_html(h, (long)strlen(h));
+    CHECK(d && d->nitems >= 1 && d->items[0].type == IT_BOX && d->items[0].link >= 0);
+    doc_free(d);
+
     /* <table align=right>: text beside it */
     h = "<table align=right><tr><td>cell</td></tr></table>beside";
     d = doc_from_html(h, (long)strlen(h));

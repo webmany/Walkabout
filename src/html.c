@@ -1333,6 +1333,27 @@ static const char *tag_action(Parser *p, const char *name, int closing,
     /* Raw-text elements */
     if (!closing && (name_is(name, "script") || name_is(name, "style")))
         return skip_raw(after, end, name, NULL, 0);
+    if (!closing && name_is(name, "iframe")) {
+        /* An inline frame: a framed link to its page (as Netscape 3 had
+           none, its fallback text inside is skipped). */
+        char src[URL_MAX_ATTR], label[160], t[120];
+        if (get_attr(a, alen, "src", src, sizeof(src)) && src[0] &&
+            strncmp(src, "about:", 6) != 0 && strncmp(src, "javascript:", 11) != 0 &&
+            strncmp(src, "data:", 5) != 0) {
+            short old = (short)p->link;
+            if (!get_attr(a, alen, "title", t, sizeof(t)) || !t[0]) {
+                const char *u = strstr(src, "//") ? strstr(src, "//") + 2 : src;
+                snprintf(t, sizeof(t), "%.48s%s", u, strlen(u) > 48 ? "..." : "");
+            }
+            collapse_spaces(t);
+            snprintf(label, sizeof(label), "Inline frame: %s", t);
+            p->link = new_link(p, src, "", 0);
+            add_box(p, label);
+            p->link = old;
+            p->pending_space = 1;
+        }
+        return skip_raw(after, end, "iframe", NULL, 0);
+    }
     if (!closing && name_is(name, "title")) {
         after = skip_raw(after, end, "title", p->doc->title, sizeof(p->doc->title));
         collapse_spaces(p->doc->title);
@@ -1576,7 +1597,7 @@ static const char *const void_tags[] = { "area", "base", "br", "col", "embed", "
     "link", "meta", "param", "source", "track", "wbr", "keygen", "basefont", "frame", "isindex",
     "spacer", "bgsound", NULL };
 /* Tags whose content the parser reads itself, up to their end tag */
-static const char *const raw_tags[] = { "script", "style", "title", "textarea", "select", NULL };
+static const char *const raw_tags[] = { "script", "style", "title", "textarea", "select", "iframe", NULL };
 /* Blocks that display: inline turns into plain runs of text */
 static const char *const inlinable[] = { "p", "div", "li", "ul", "ol", "dl", "dt", "dd", "h1", "h2",
     "h3", "h4", "h5", "h6", "center", "blockquote", "address", "header", "footer", "nav", "section",
