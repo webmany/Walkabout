@@ -34,6 +34,7 @@ typedef struct Prefs {
     int  use_css;                      /* follow the page's style sheets */
     /* Images */
     int  auto_images;
+    int  animate;                      /* play animated GIFs */
     /* Network */
     char http_proxy[PREFS_HOST_MAX];   /* empty: none */
     int  http_proxy_port;

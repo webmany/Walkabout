@@ -30,6 +30,13 @@ typedef struct {
     struct BitMap *scaled;   /* this place's copy at another size, or NULL */
     int    sw, sh;           /* size of scaled */
     int    kw, kh;           /* size read from its first bytes, before it arrives */
+    /* an animated GIF: a bitmap per frame (bm is the one shown) */
+    struct BitMap **frames;
+    unsigned short *delays;  /* 1/100 s each */
+    int    nframes, cur;
+    long   left;             /* ms until the next frame */
+    LONG  *pens;             /* the pens its colours use (256; ncolors + see-through obtained) */
+    int    npens;
 } PageImage;
 
 typedef struct {
@@ -133,6 +140,11 @@ int   page_images_pending(const Page *pg);    /* how many not loaded yet */
    the page may need a new layout (page_layout notices). */
 int   page_image_decode(Page *pg, int image, const void *data, long len);
 void  page_image_failed(Page *pg, int image);
+/* Move animated GIFs on by elapsed ms. The pictures that changed are put
+   in changed[] (up to max; *nchanged says how many). Returns the ms
+   until the next frame is due, or -1 if nothing on the page animates.
+   With elapsed 0 and changed NULL it only says when the next is due. */
+long  page_animate(Page *pg, long elapsed, int *changed, int max, int *nchanged);
 /* A picture's size, known before the picture itself (from its first
    bytes), so its box is the right size while it loads. */
 void  page_image_set_size(Page *pg, int image, int w, int h);

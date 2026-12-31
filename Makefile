@@ -28,7 +28,7 @@ CFLAGS  := $(CPU) -O2 -noixemul -std=gnu99 -Wall -Wextra -Wno-unused-parameter -
 # -u ___stkinit pulls in libnix's stack swap, which honours __stack in main.c
 LDFLAGS := $(CPU) -noixemul -Wl,-u,___stkinit
 
-SRCS := src/main.c src/net.c src/url.c src/text.c src/pulse.c src/pulse_art.c src/html.c src/layout.c src/page.c src/icons.c src/prefs.c src/prefswin.c src/cache.c src/print.c src/findwin.c src/bookmarks.c src/forms.c src/cookies.c src/css.c src/ftp.c src/handoff.c src/gopher.c src/helpers.c src/tls.c src/inflate.c src/imgsize.c
+SRCS := src/main.c src/net.c src/url.c src/text.c src/pulse.c src/pulse_art.c src/html.c src/layout.c src/page.c src/icons.c src/prefs.c src/prefswin.c src/cache.c src/print.c src/findwin.c src/bookmarks.c src/forms.c src/cookies.c src/css.c src/ftp.c src/handoff.c src/gopher.c src/helpers.c src/tls.c src/inflate.c src/imgsize.c src/gifanim.c
 OBJS := $(SRCS:src/%.c=$(OBJDIR)/%.o)
 
 HOSTCC     ?= cc
@@ -74,6 +74,7 @@ test: build
 	$(HOSTCC) $(HOSTCFLAGS) -o build/test_helpers tests/test_helpers.c src/helpers.c
 	$(HOSTCC) $(HOSTCFLAGS) -o build/test_inflate tests/test_inflate.c src/inflate.c -lz
 	$(HOSTCC) $(HOSTCFLAGS) -o build/test_imgsize tests/test_imgsize.c src/imgsize.c
+	$(HOSTCC) $(HOSTCFLAGS) -o build/test_gifanim tests/test_gifanim.c src/gifanim.c
 	./build/test_host
 	./build/test_html
 	./build/test_prefs
@@ -87,6 +88,7 @@ test: build
 	./build/test_helpers
 	./build/test_inflate
 	./build/test_imgsize
+	./build/test_gifanim
 
 clean:
 	rm -rf build Walkabout

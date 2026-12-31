@@ -125,7 +125,7 @@ static const struct { ULONG id; int icon; const char *label; BOOL disabled; } to
 enum {
     MID_OPEN = 1, MID_RELOAD, MID_QUIT, MID_SOURCE, MID_BACK, MID_FORWARD, MID_HOME,
     MID_ABOUT, MID_AUTOIMG, MID_PREFS, MID_NETPREFS, MID_SAVEOPTS, MID_PRINT, MID_FIND, MID_FINDNEXT, MID_ADDBM, MID_VIEWBM,
-    MID_SAVEAS, MID_FRAMESOURCE, MID_SENDMAIL, MID_CHOOSEMAIL, MID_NEWWIN, MID_HISTORY, MID_COPY, MID_SELALL,
+    MID_SAVEAS, MID_FRAMESOURCE, MID_SENDMAIL, MID_CHOOSEMAIL, MID_NEWWIN, MID_HISTORY, MID_COPY, MID_SELALL, MID_ANIMATE,
     MID_HELPPAGE = 100, MID_WHATSNEW, MID_BM = 200
 };
 
@@ -161,6 +161,7 @@ static struct NewMenu menus[] = {
     { NM_ITEM,  (STRPTR)"Choose Mail Program...", NULL, 0, 0, (APTR)MID_CHOOSEMAIL },
     { NM_ITEM,  NM_BARLABEL,                    NULL, 0, 0, NULL },
     { NM_ITEM,  (STRPTR)"Auto Load Images",     NULL, CHECKIT | MENUTOGGLE | CHECKED, 0, (APTR)MID_AUTOIMG },
+    { NM_ITEM,  (STRPTR)"Animate Images",       NULL, CHECKIT | MENUTOGGLE | CHECKED, 0, (APTR)MID_ANIMATE },
     { NM_ITEM,  NM_BARLABEL,                    NULL, 0, 0, NULL },
     { NM_ITEM,  (STRPTR)"Save Options",         NULL, 0, 0, (APTR)MID_SAVEOPTS },
     { NM_TITLE, (STRPTR)"Help",                 NULL, 0, 0, NULL },
@@ -280,6 +281,7 @@ static int page_mode = FETCH_NORMAL;      /* for the current page's images too *
 static void go(const char *typed, BOOL add_history, int mode);
 static void go_history(int delta);
 static void load_images(void);
+static void anim_kick(void);
 static void handle_input(ULONG result, UWORD code);
 
 /* ------------------------------------------------------------------ */
@@ -749,6 +751,8 @@ static struct Menu *make_menus(void)
         }
         nm[n] = *src;
         /* ticks follow the current settings */
+        if ((ULONG)src->nm_UserData == MID_ANIMATE)
+            nm[n].nm_Flags = (UWORD)((src->nm_Flags & ~CHECKED) | (prefs.animate ? CHECKED : 0));
         if ((ULONG)src->nm_UserData == MID_AUTOIMG)
             nm[n].nm_Flags = (UWORD)((src->nm_Flags & ~CHECKED) | (prefs.auto_images ? CHECKED : 0));
         if ((ULONG)src->nm_UserData == MID_SOURCE)
@@ -1117,6 +1121,8 @@ static const char *builtin_page(const char *url)
             "<dt><b>Options &gt; Network Preferences</b><dd>Proxies. Walkabout opens <tt>https://</tt> "
             "pages itself when AmiSSL 6 is installed; a secure proxy, if you set one, is used instead "
             "(handy on machines without AmiSSL)."
+            "<dt><b>Animated pictures</b><dd>Animated GIFs play. Options &gt; Animate Images turns "
+            "this off, to save time on a slower Amiga (from the next page loaded)."
             "<dt><b>Copying text</b><dd>Drag over words with the mouse to select them (or "
             "Edit &gt; Select All), then Edit &gt; Copy (Amiga-C) puts them on the clipboard."
             "<dt><b>Files on this Amiga</b><dd>Drop an icon on the window, or type an address "
@@ -1911,6 +1917,86 @@ static void timer_cleanup(void)
 static ULONG timer_sigmask(void)
 {
     return timer_port ? 1UL << timer_port->mp_SigBit : 0;
+}
+
+/* ---- Animated GIFs: a timer for the next frame due ---- */
+
+static struct MsgPort *anim_port;
+static struct timerequest *anim_req;
+static BOOL anim_open, anim_busy;
+static long anim_wait;                   /* ms the request in flight waits */
+
+static void anim_setup(void)
+{
+    if (!(anim_port = CreateMsgPort()))
+        return;
+    anim_req = (struct timerequest *)CreateIORequest(anim_port, sizeof(struct timerequest));
+    if (anim_req && OpenDevice((CONST_STRPTR)TIMERNAME, UNIT_VBLANK, (struct IORequest *)anim_req, 0) == 0)
+        anim_open = TRUE;
+}
+
+static void anim_stop(void)
+{
+    if (anim_busy) {
+        AbortIO((struct IORequest *)anim_req);
+        WaitIO((struct IORequest *)anim_req);
+        anim_busy = FALSE;
+    }
+}
+
+static void anim_cleanup(void)
+{
+    anim_stop();
+    if (anim_open)
+        CloseDevice((struct IORequest *)anim_req);
+    if (anim_req)
+        DeleteIORequest((struct IORequest *)anim_req);
+    if (anim_port)
+        DeleteMsgPort(anim_port);
+}
+
+static ULONG anim_sigmask(void)
+{
+    return anim_port ? 1UL << anim_port->mp_SigBit : 0;
+}
+
+/* (Re)start the wait for the next frame on this page, if any. */
+static void anim_kick(void)
+{
+    long ms;
+    anim_stop();
+    if (!anim_open || !page_ok || !page.doc || !prefs.animate || show_source)
+        return;
+    ms = page_animate(&page, 0, NULL, 0, NULL);
+    if (ms < 0)
+        return;
+    if (ms < 20)
+        ms = 20;                          /* a 68k has better things to do */
+    anim_wait = ms;
+    anim_req->tr_node.io_Command = TR_ADDREQUEST;
+    anim_req->tr_time.tv_secs = (ULONG)(ms / 1000);
+    anim_req->tr_time.tv_micro = (ULONG)(ms % 1000) * 1000;
+    SendIO((struct IORequest *)anim_req);
+    anim_busy = TRUE;
+}
+
+/* The timer went off: show the frames now due, and wait for the next. */
+static void anim_tick(void)
+{
+    static int changed[64];
+    int n = 0, k;
+    struct IBox box;
+    if (!anim_busy || !CheckIO((struct IORequest *)anim_req))
+        return;
+    WaitIO((struct IORequest *)anim_req);
+    anim_busy = FALSE;
+    if (!prefs.animate || loading)
+        return;
+    page_animate(&page, anim_wait, changed, 64, &n);
+    if (n && win && gadget_box(page_gad, &box))
+        for (k = 0; k < n; k++)
+            page_draw_image(&page, win, &box, changed[k]);
+    anim_kick();
 }
 
 /* After a page has loaded: start its refresh, if it has one. */
@@ -2735,6 +2821,7 @@ static void load_images(void)
     free(urls);
 
     loading = loading_images = FALSE;
+    anim_kick();                          /* animated GIFs start playing */
     snprintf(progress_label, sizeof(progress_label), "Document");
     pulse.frame = 0;
     draw_pulse(FALSE);
@@ -3726,6 +3813,7 @@ static void apply_prefs(const Prefs *np, BOOL save)
     if (!store_prefs(save) && save)
         set_status("Couldn't save the settings to ENVARC:.", NULL);
     set_menu_check(MID_AUTOIMG, prefs.auto_images);
+    set_menu_check(MID_ANIMATE, prefs.animate);
     cache_setup(prefs.mem_cache_kb, prefs.disk_cache_kb, prefs.cache_dir);
     http_use_cookies(&cookie_jar, prefs.cookies);
     if (old.toolbar != prefs.toolbar)
@@ -3799,6 +3887,12 @@ static void handle_menu(UWORD code)
         case MID_HOME:    navigate(prefs.home, TRUE); break;
         case MID_ABOUT:   navigate("about:new", TRUE); break;
         case MID_AUTOIMG: prefs.auto_images = (item->Flags & CHECKED) != 0; break;
+        case MID_ANIMATE:
+            prefs.animate = (item->Flags & CHECKED) != 0;
+            if (prefs.animate)
+                set_status("Animated pictures play on pages loaded from now on.", NULL);
+            anim_kick();                  /* stops them when off */
+            break;
         case MID_PREFS:    open_prefs(PTAB_APPEARANCE); break;
         case MID_NETPREFS: open_prefs(PTAB_NETWORK); break;
         case MID_SAVEOPTS:
@@ -3946,7 +4040,10 @@ static void event_loop(void)
 
     while (!quit_requested) {
         ULONG psig = prefswin_sigmask(), fsig = findwin_sigmask(), tsig = timer_sigmask(), xsig = ports_sigmask();
-        sigs = Wait(sigmask | psig | fsig | tsig | xsig | SIGBREAKF_CTRL_C);
+        ULONG asig = anim_sigmask();
+        sigs = Wait(sigmask | psig | fsig | tsig | xsig | asig | SIGBREAKF_CTRL_C);
+        if (asig && (sigs & asig))
+            anim_tick();
         if (sigs & SIGBREAKF_CTRL_C)
             break;
         if (sigs & xsig) {
@@ -4067,6 +4164,7 @@ int main(int argc, char **argv)
 
     idcmp_hook.h_Entry = (void *)idcmp_hook_func;
     timer_setup();
+    anim_setup();
 
     load_prefs();
     http_use_prefs(&prefs);
@@ -4158,7 +4256,9 @@ int main(int argc, char **argv)
     icons_free();
     findwin_close();
     prefswin_close();
+    anim_stop();
     timer_cleanup();
+    anim_cleanup();
     cache_shutdown();
     free(source);
     for (i = 0; i < nvisited; i++)

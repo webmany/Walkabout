@@ -22,6 +22,7 @@ void prefs_defaults(Prefs *p)
     p->followed_color = 0x551A8B;
     p->always_my_colors = 0;
     p->auto_images = 1;
+    p->animate = 1;
     p->use_css = 1;
     p->http_proxy_port = 8080;
     p->secure_proxy_port = 8080;
@@ -106,6 +107,7 @@ static const Field fields[] = {
     F("followed_color",    T_COLOR, followed_color,    0, NULL),
     F("always_my_colors",  T_BOOL,  always_my_colors,  0, NULL),
     F("auto_images",       T_BOOL,  auto_images,       0, NULL),
+    F("animate",           T_BOOL,  animate,           0, NULL),
     F("style_sheets",      T_BOOL,  use_css,           0, NULL),
     F("http_proxy",        T_STR,   http_proxy,        PREFS_HOST_MAX, NULL),
     F("http_proxy_port",   T_INT,   http_proxy_port,   65535, NULL),

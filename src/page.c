@@ -21,6 +21,11 @@
 #include <proto/intuition.h>
 
 #include "page.h"
+#include "gifanim.h"
+
+extern struct GfxBase *GfxBase;
+
+#define MAX_ANIM_PIXELS  600000L    /* all the frames of one animation, in pixels */
 
 extern struct Library *DiskfontBase;    /* opened in main.c (may be NULL) */
 extern struct Library *DataTypesBase;   /* likewise */
@@ -241,12 +246,138 @@ static void delete_tmp(ULONG n)
     DeleteFile((CONST_STRPTR)name);
 }
 
+/* An animation's frames and pens. */
+static void free_anim(Page *pg, PageImage *pi)
+{
+    int i;
+    struct ColorMap *cm = pg->screen->ViewPort.ColorMap;
+    if (pi->frames) {
+        for (i = 0; i < pi->nframes; i++)
+            if (pi->frames[i])
+                FreeBitMap(pi->frames[i]);
+        free(pi->frames);
+    }
+    if (pi->pens) {
+        for (i = 0; i < pi->npens; i++)
+            ReleasePen(cm, (ULONG)pi->pens[i]);
+        ReleasePen(cm, (ULONG)pi->pens[255]);
+        free(pi->pens);
+    }
+    free(pi->delays);
+    pi->frames = NULL;
+    pi->pens = NULL;
+    pi->delays = NULL;
+    pi->nframes = pi->npens = 0;
+}
+
+/* An animated GIF (already shown still by the datatype): decode every
+   frame and make a bitmap of each, drawn with pens for its colours. Any
+   problem leaves it still. */
+static void make_anim(Page *pg, PageImage *pi, const void *data, long len, ULONG bg)
+{
+    GifAnim g;
+    struct ColorMap *cm = pg->screen->ViewPort.ColorMap;
+    struct BitMap *friend = pg->screen->RastPort.BitMap;
+    struct RastPort rp;
+    UBYTE *buf;
+    ULONG depth;
+    long npix, k;
+    int i;
+
+    if (GfxBase->LibNode.lib_Version < 40 || len < 6 || memcmp(data, "GIF8", 4) != 0)
+        return;
+    if (gifanim_decode(data, len, MAX_ANIM_PIXELS, &g) != 0)
+        return;
+    npix = (long)g.w * g.h;
+    if (g.w != pi->w || g.h != pi->h || !(buf = malloc((size_t)npix))) {
+        gifanim_free(&g);
+        return;
+    }
+    pi->pens = malloc(256 * sizeof(LONG));
+    pi->frames = calloc((size_t)g.nframes, sizeof(struct BitMap *));
+    if (!pi->pens || !pi->frames)
+        goto fail;
+    pi->pens[255] = ObtainBestPen(cm, ((bg >> 16) & 0xFF) * 0x01010101UL, ((bg >> 8) & 0xFF) * 0x01010101UL,
+                                  (bg & 0xFF) * 0x01010101UL, OBP_Precision, PRECISION_IMAGE, TAG_END);
+    for (i = 0; i < g.ncolors; i++) {
+        pi->pens[i] = ObtainBestPen(cm, g.pal[3 * i] * 0x01010101UL, g.pal[3 * i + 1] * 0x01010101UL,
+                                    g.pal[3 * i + 2] * 0x01010101UL, OBP_Precision, PRECISION_IMAGE, TAG_END);
+        pi->npens++;
+    }
+    for (; i < 255; i++)
+        pi->pens[i] = pi->pens[255];
+    depth = GetBitMapAttr(friend, BMA_DEPTH);
+    pi->nframes = g.nframes;
+    for (k = 0; k < g.nframes; k++) {
+        const unsigned char *f = g.frames[k];
+        long p;
+        if (!(pi->frames[k] = AllocBitMap((ULONG)g.w, (ULONG)g.h, depth, BMF_MINPLANES, friend)))
+            goto fail;
+        for (p = 0; p < npix; p++)
+            buf[p] = (UBYTE)pi->pens[f[p]];
+        InitRastPort(&rp);
+        rp.BitMap = pi->frames[k];
+        WriteChunkyPixels(&rp, 0, 0, (ULONG)g.w - 1, (ULONG)g.h - 1, buf, (LONG)g.w);
+    }
+    pi->delays = g.delays;                 /* ours now */
+    g.delays = NULL;
+    pi->cur = 0;
+    pi->left = (long)pi->delays[0] * 10;
+    pi->bm = pi->frames[0];
+    free(buf);
+    gifanim_free(&g);
+    return;
+fail:
+    free(buf);
+    gifanim_free(&g);
+    free_anim(pg, pi);
+}
+
+long page_animate(Page *pg, long elapsed, int *changed, int max, int *nchanged)
+{
+    long next = -1;
+    int i, j;
+    if (nchanged)
+        *nchanged = 0;
+    for (i = 0; i < pg->nimages; i++) {
+        PageImage *pi = &pg->images[i];
+        if (pi->share >= 0 || pi->nframes < 2 || pi->state != IMG_LOADED)
+            continue;
+        if (changed) {
+            pi->left -= elapsed;
+            if (pi->left <= 0) {
+                pi->cur = (pi->cur + 1) % pi->nframes;
+                pi->bm = pi->frames[pi->cur];
+                pi->left += (long)pi->delays[pi->cur] * 10;
+                if (pi->left <= 0)
+                    pi->left = (long)pi->delays[pi->cur] * 10;
+                /* this picture and its copies elsewhere on the page */
+                for (j = 0; j < pg->nimages; j++)
+                    if (j == i || pg->images[j].share == i) {
+                        if (pg->images[j].scaled) {
+                            FreeBitMap(pg->images[j].scaled);
+                            pg->images[j].scaled = NULL;
+                        }
+                        if (*nchanged < max)
+                            changed[(*nchanged)++] = j;
+                    }
+            }
+        }
+        if (next < 0 || pi->left < next)
+            next = pi->left;
+    }
+    return next;
+}
+
 static void free_images(Page *pg)
 {
     int i;
     for (i = 0; i < pg->nimages; i++)
         if (pg->images[i].scaled)
             FreeBitMap(pg->images[i].scaled);
+    for (i = 0; i < pg->nimages; i++)
+        if (pg->images[i].share < 0)
+            free_anim(pg, &pg->images[i]);
     for (i = 0; i < pg->nimages; i++)
         if (pg->images[i].share < 0) {
             if (pg->images[i].dto)
@@ -1393,6 +1524,8 @@ int page_image_decode(Page *pg, int image, const void *data, long len)
     if (pi->h > th)
         pi->h = th;
     pi->state = IMG_LOADED;
+    if (pg->prefs->animate)
+        make_anim(pg, pi, data, len, bg);
     if (size_from_picture(pg, image))
         pg->stale = TRUE;
     return 0;
