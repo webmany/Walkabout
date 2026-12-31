@@ -4,7 +4,7 @@ A web browser for the classic Amiga, written from scratch in C for **AmigaOS 3.2
 aimed at fast 68k machines such as **PiStorm with Emu68**.
 
 Its look follows mid-90s browsers: an icon toolbar, a Location bar, a
-Directory menu and a status bar with a progress meter. In the top-right
+Bookmarks menu and a status bar with a progress meter. In the top-right
 corner, the **pulser** (a gold W against a night sky, with meteors streaking
 behind it) animates while pages load. All the artwork is drawn by Walkabout
 itself.
@@ -98,7 +98,7 @@ Works now:
   first, `%s` is the file). Starts with tracker modules, sounds and
   AmigaGuide (MultiView), LhA archives and PDFs.
 - View > Frame Source
-- Back, Forward, Home, Reload; Directory menu; built-in `about:` pages
+- Back, Forward, Home, Reload; built-in `about:` pages
 - View > Document Source
 - **Character sets**: the server's charset, else `<meta charset>`, else a
   UTF-8/Windows-1252 guess. UTF-8 plus 21 single-byte sets (Windows-1250

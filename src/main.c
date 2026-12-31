@@ -120,21 +120,12 @@ static const struct { ULONG id; int icon; const char *label; BOOL disabled; } to
 };
 #define NTOOLS (sizeof(tools) / sizeof(tools[0]))
 
-/* Directory menu: label and address. */
-static const struct { const char *label; const char *url; } directory[] = {
-    { "What's New?", "about:new" },
-    { "Aminet",      "http://aminet.net/" },
-    { "68k News",    "http://68k.news/" },
-    { "Net Search",  "http://frogfind.com/" },
-    { "Help",        "about:help" },
-};
-#define NDIR (sizeof(directory) / sizeof(directory[0]))
 
 enum {
     MID_OPEN = 1, MID_RELOAD, MID_QUIT, MID_SOURCE, MID_BACK, MID_FORWARD, MID_HOME,
     MID_ABOUT, MID_AUTOIMG, MID_PREFS, MID_NETPREFS, MID_SAVEOPTS, MID_PRINT, MID_FIND, MID_FINDNEXT, MID_ADDBM, MID_VIEWBM,
     MID_SAVEAS, MID_FRAMESOURCE, MID_SENDMAIL, MID_CHOOSEMAIL, MID_NEWWIN, MID_HISTORY, MID_COPY, MID_SELALL,
-    MID_DIR = 100, MID_BM = 200
+    MID_HELPPAGE = 100, MID_WHATSNEW, MID_BM = 200
 };
 
 static struct NewMenu menus[] = {
@@ -171,13 +162,10 @@ static struct NewMenu menus[] = {
     { NM_ITEM,  (STRPTR)"Auto Load Images",     NULL, CHECKIT | MENUTOGGLE | CHECKED, 0, (APTR)MID_AUTOIMG },
     { NM_ITEM,  NM_BARLABEL,                    NULL, 0, 0, NULL },
     { NM_ITEM,  (STRPTR)"Save Options",         NULL, 0, 0, (APTR)MID_SAVEOPTS },
-    { NM_TITLE, (STRPTR)"Directory",            NULL, 0, 0, NULL },
-    { NM_ITEM,  (STRPTR)"What's New?",          NULL, 0, 0, (APTR)(MID_DIR + 0) },
-    { NM_ITEM,  (STRPTR)"Aminet",               NULL, 0, 0, (APTR)(MID_DIR + 1) },
-    { NM_ITEM,  (STRPTR)"68k News",             NULL, 0, 0, (APTR)(MID_DIR + 2) },
-    { NM_ITEM,  (STRPTR)"Net Search",           NULL, 0, 0, (APTR)(MID_DIR + 3) },
-    { NM_ITEM,  (STRPTR)"Help",                 NULL, 0, 0, (APTR)(MID_DIR + 4) },
     { NM_TITLE, (STRPTR)"Help",                 NULL, 0, 0, NULL },
+    { NM_ITEM,  (STRPTR)"Walkabout Help",       NULL, 0, 0, (APTR)MID_HELPPAGE },
+    { NM_ITEM,  (STRPTR)"What's New?",          NULL, 0, 0, (APTR)MID_WHATSNEW },
+    { NM_ITEM,  NM_BARLABEL,                    NULL, 0, 0, NULL },
     { NM_ITEM,  (STRPTR)"About Walkabout...", NULL, 0, 0, (APTR)MID_ABOUT },
     { NM_END,   NULL, NULL, 0, 0, NULL }
 };
@@ -729,7 +717,7 @@ static struct Menu *make_menus(void)
     int n = 0, i;
 
     for (src = menus; src->nm_Type != NM_END; src++) {
-        if (src->nm_Type == NM_TITLE && strcmp((const char *)src->nm_Label, "Directory") == 0) {
+        if (src->nm_Type == NM_TITLE && strcmp((const char *)src->nm_Label, "Help") == 0) {
             static const struct NewMenu head[] = {
                 { NM_TITLE, (STRPTR)"Bookmarks",        NULL, 0, 0, NULL },
                 { NM_ITEM,  (STRPTR)"Add Bookmark",     (STRPTR)"D", 0, 0, (APTR)MID_ADDBM },
@@ -3748,8 +3736,10 @@ static void handle_menu(UWORD code)
             set_status(store_prefs(TRUE) ? "Options saved." : "Couldn't save the options to ENVARC:.", NULL);
             break;
         default:
-            if (id >= MID_DIR && id < MID_DIR + NDIR)
-                navigate(directory[id - MID_DIR].url, TRUE);
+            if (id == MID_HELPPAGE)
+                navigate("about:help", TRUE);
+            else if (id == MID_WHATSNEW)
+                navigate("about:new", TRUE);
             else if (id >= MID_BM && id < MID_BM + (ULONG)bookmarks.n)
                 navigate(bookmarks.items[id - MID_BM].url, TRUE);
             break;
