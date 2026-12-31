@@ -2,8 +2,8 @@
 #define BB_PREFS_H
 
 /* Settings, modelled on Netscape 3's General and Network Preferences.
-   Stored as "key=value" lines in ENV:BoingBrowse.prefs (Use) and
-   ENVARC:BoingBrowse.prefs (Save). Parsing and writing are portable and
+   Stored as "key=value" lines in ENV:Walkabout.prefs (Use) and
+   ENVARC:Walkabout.prefs (Save). Parsing and writing are portable and
    tested on the host. */
 
 enum { TB_PICTURES, TB_TEXT, TB_BOTH };          /* show toolbar as */

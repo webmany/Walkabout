@@ -1,4 +1,4 @@
-/* DTest FILE - try BoingBrowse's datatypes picture decoding on a file and
+/* DTest FILE - try Walkabout's datatypes picture decoding on a file and
    report each step. For diagnosing image problems on a test machine. */
 
 #include <stdio.h>

@@ -195,7 +195,7 @@ int prefs_format(const Prefs *p, char *out, int outlen)
     out[0] = '\0';
 #define ADD(...) do { if (n < outlen) { int w = snprintf(out + n, (size_t)(outlen - n), __VA_ARGS__); \
                       n += w; if (n >= outlen) n = outlen - 1; } } while (0)
-    ADD("# BoingBrowse settings\n");
+    ADD("# Walkabout settings\n");
     for (j = 0; j < NFIELDS; j++) {
         const Field *f = &fields[j];
         const char *base = (const char *)p + f->offset;

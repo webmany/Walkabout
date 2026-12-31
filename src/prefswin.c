@@ -345,7 +345,7 @@ static Object *make_window(struct Screen *scr, int tab)
         return NULL;
 
     return WindowObject,
-        WA_Title, (ULONG)"BoingBrowse Preferences",
+        WA_Title, (ULONG)"Walkabout Preferences",
         WA_PubScreen, (ULONG)scr,
         WA_Activate, TRUE,
         WA_DragBar, TRUE,
@@ -513,7 +513,7 @@ int prefswin_handle(Prefs *out)
                 cache_clear_memory();
                 break;
             case G_CLEARDISK: {
-                struct EasyStruct es = { sizeof(struct EasyStruct), 0, (STRPTR)"BoingBrowse",
+                struct EasyStruct es = { sizeof(struct EasyStruct), 0, (STRPTR)"Walkabout",
                     (STRPTR)"This will remove all the files in\nyour disk cache. Are you sure?",
                     (STRPTR)"Clear|Cancel" };
                 if (EasyRequest(win, &es, NULL, NULL) == 1)

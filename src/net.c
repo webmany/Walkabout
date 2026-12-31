@@ -18,7 +18,7 @@
 #include "url.h"
 #include "prefs.h"
 
-#define USER_AGENT     "BoingBrowse/0.3 (AmigaOS 3.2; 68k)"
+#define USER_AGENT     "Walkabout/0.5 (AmigaOS 3.2; 68k)"
 #define MAX_REDIRECTS  5
 #define MAX_RESPONSE   (16L * 1024 * 1024)
 #define RECV_CHUNK     8192
@@ -339,7 +339,7 @@ static int http_get_inner(const char *url, HttpResponse *resp,
                 snprintf(err, (size_t)errlen, "Secure (https://) pages need AmiSSL, which is coming in a later version. "
                          "Until then, a secure proxy (Options > Preferences > Network) can fetch them.");
             else
-                snprintf(err, (size_t)errlen, "BoingBrowse can't open %s:// addresses.", u.scheme);
+                snprintf(err, (size_t)errlen, "Walkabout can't open %s:// addresses.", u.scheme);
             return -1;
         }
 

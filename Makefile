@@ -1,6 +1,6 @@
-# BoingBrowse - a web browser for AmigaOS 3.2 (aimed at PiStorm/Emu68)
+# Walkabout - a web browser for AmigaOS 3.2 (aimed at PiStorm/Emu68)
 #
-#   make            build BoingBrowse (needs bebbo's amiga-gcc)
+#   make            build Walkabout (needs bebbo's amiga-gcc)
 #   make test       build and run the host-side unit tests (plain gcc)
 #   make clean
 #
@@ -15,15 +15,15 @@ CFLAGS  := $(CPU) -O2 -noixemul -std=gnu99 -Wall -Wextra -Wno-unused-parameter -
 # -u ___stkinit pulls in libnix's stack swap, which honours __stack in main.c
 LDFLAGS := $(CPU) -noixemul -Wl,-u,___stkinit
 
-SRCS := src/main.c src/net.c src/url.c src/text.c src/boing.c src/html.c src/layout.c src/page.c src/icons.c src/prefs.c src/prefswin.c src/cache.c src/print.c
+SRCS := src/main.c src/net.c src/url.c src/text.c src/pulse.c src/pulse_art.c src/html.c src/layout.c src/page.c src/icons.c src/prefs.c src/prefswin.c src/cache.c src/print.c
 OBJS := $(SRCS:src/%.c=build/%.o)
 
 HOSTCC     ?= cc
 HOSTCFLAGS := -std=gnu99 -Wall -Wextra -g -Isrc
 
-all: BoingBrowse
+all: Walkabout
 
-BoingBrowse: $(OBJS)
+Walkabout: $(OBJS)
 	$(CC) $(LDFLAGS) -o $@ $^ -lm
 
 build/%.o: src/%.c src/*.h | build
@@ -44,7 +44,7 @@ test: build
 	./build/test_cache
 
 clean:
-	rm -rf build BoingBrowse
+	rm -rf build Walkabout
 
 .PHONY: all test clean
 
@@ -55,6 +55,12 @@ tools/amiga/Ptr: tools/amiga/ptr.c
 # DTest: checks datatypes picture decoding of a file on the test machine.
 tools/amiga/DTest: tools/amiga/dtest.c
 	$(CC) $(CPU) -O2 -noixemul -Wall -o $@ $<
+
+# Host preview of the pulser artwork: build/pulse.ppm
+pulse-preview:
+	@mkdir -p build
+	$(HOSTCC) -O2 -Wall -Isrc -o build/pulse_preview tools/pulse_preview.c src/pulse_art.c -lm
+	./build/pulse_preview
 
 # SetPrinter: picks the PostScript printer driver on the test machine.
 tools/amiga/SetPrinter: tools/amiga/setprinter.c

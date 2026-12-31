@@ -1,7 +1,7 @@
-/* BoingBrowse - a web browser for AmigaOS 3.2
+/* Walkabout - a web browser for AmigaOS 3.2
  *
  * The window follows the layout of mid-90s browsers: an icon toolbar, a
- * Location bar, a throbber (here a spinning Boing Ball) in the top-right,
+ * Location bar, a pulser (a W with meteors behind it) in the top-right,
  * the page, and a status bar with a progress meter.
  */
 
@@ -50,7 +50,7 @@
 #include "url.h"
 #include "html.h"
 #include "page.h"
-#include "boing.h"
+#include "pulse.h"
 #include "icons.h"
 #include "icons_data.h"
 #include "prefs.h"
@@ -59,7 +59,7 @@
 #include "print.h"
 
 #define VERSION_STR "0.5"
-static const char version_tag[] __attribute__((used)) = "$VER: BoingBrowse " VERSION_STR " (31.12.2026)";
+static const char version_tag[] __attribute__((used)) = "$VER: Walkabout " VERSION_STR " (31.12.2026)";
 
 /* Programs started with Run get the Shell's stack (often only 4 KB).
    libnix's startup code moves us onto a stack at least this big. */
@@ -67,10 +67,10 @@ unsigned long __stack = 65536;
 
 #define URL_MAX     2048
 #define HISTORY_MAX 64
-#define BOING_SIZE  40
+#define PULSE_SIZE  40
 #define LINE_STEP   16       /* pixels per cursor key / scroller arrow */
-#define PREFS_ENV    "ENV:BoingBrowse.prefs"
-#define PREFS_ENVARC "ENVARC:BoingBrowse.prefs"
+#define PREFS_ENV    "ENV:Walkabout.prefs"
+#define PREFS_ENVARC "ENVARC:Walkabout.prefs"
 #define VISITED_MAX  500
 
 /* Libraries we open ourselves. exec, dos, intuition, graphics, layers and
@@ -82,7 +82,7 @@ struct Library *WindowBase, *LayoutBase, *ButtonBase, *StringBase, *SpaceBase,
 enum {
     GID_BACK = 1, GID_FORWARD, GID_HOME, GID_RELOAD, GID_IMAGES, GID_OPEN,
     GID_PRINT, GID_FIND, GID_STOP,
-    GID_URL, GID_BOING, GID_PAGE, GID_SCROLL, GID_STATUS, GID_FUEL
+    GID_URL, GID_PULSE, GID_PAGE, GID_SCROLL, GID_STATUS, GID_FUEL
 };
 
 /* Toolbar: gadget ID, icon, label, starts disabled */
@@ -142,11 +142,11 @@ static struct NewMenu menus[] = {
     { NM_ITEM,  (STRPTR)"Net Search",           NULL, 0, 0, (APTR)(MID_DIR + 3) },
     { NM_ITEM,  (STRPTR)"Help",                 NULL, 0, 0, (APTR)(MID_DIR + 4) },
     { NM_TITLE, (STRPTR)"Help",                 NULL, 0, 0, NULL },
-    { NM_ITEM,  (STRPTR)"About BoingBrowse...", NULL, 0, 0, (APTR)MID_ABOUT },
+    { NM_ITEM,  (STRPTR)"About Walkabout...", NULL, 0, 0, (APTR)MID_ABOUT },
     { NM_END,   NULL, NULL, 0, 0, NULL }
 };
 
-static Object *win_obj, *url_gad, *page_gad, *scroll_gad, *status_gad, *fuel_gad, *boing_gad;
+static Object *win_obj, *url_gad, *page_gad, *scroll_gad, *status_gad, *fuel_gad, *pulse_gad;
 static Object *tool_gad[NTOOLS], *tool_img[NTOOLS];
 static struct Window *win;
 static struct DrawInfo *dri;
@@ -154,8 +154,8 @@ static struct Hook idcmp_hook;
 
 static Page  page;
 static BOOL  page_ok;
-static Boing boing;
-static BOOL  boing_ok;
+static Pulse pulse;
+static BOOL  pulse_ok;
 
 static char *history[HISTORY_MAX];
 static int   hist_count, hist_pos = -1;
@@ -247,21 +247,21 @@ static void set_progress(long level)
 static void set_title(const char *page_title)
 {
     if (page_title && *page_title)
-        snprintf(title_buf, sizeof(title_buf), "BoingBrowse - [%s]", page_title);
+        snprintf(title_buf, sizeof(title_buf), "Walkabout - [%s]", page_title);
     else
-        snprintf(title_buf, sizeof(title_buf), "BoingBrowse");
+        snprintf(title_buf, sizeof(title_buf), "Walkabout");
     SetAttrs(win_obj, WA_Title, title_buf, TAG_END);
 }
 
-static void draw_boing(BOOL step)
+static void draw_pulse(BOOL step)
 {
     struct IBox box;
-    if (!boing_ok || !gadget_box(boing_gad, &box))
+    if (!pulse_ok || !gadget_box(pulse_gad, &box))
         return;
     if (step)
-        boing_step(&boing, win->RPort, box.Left, box.Top, box.Width, box.Height);
+        pulse_step(&pulse, win->RPort, box.Left, box.Top, box.Width, box.Height);
     else
-        boing_draw(&boing, win->RPort, box.Left, box.Top, box.Width, box.Height);
+        pulse_draw(&pulse, win->RPort, box.Left, box.Top, box.Width, box.Height);
 }
 
 static void update_scroller(const struct IBox *box)
@@ -318,10 +318,12 @@ static void update_nav_buttons(void)
 
 static void load_prefs(void)
 {
-    static const char *const files[] = { PREFS_ENV, PREFS_ENVARC };
+    /* The last two: settings saved under the browser's earlier name. */
+    static const char *const files[] = { PREFS_ENV, PREFS_ENVARC,
+                                         "ENV:BoingBrowse.prefs", "ENVARC:BoingBrowse.prefs" };
     int i;
     prefs_defaults(&prefs);
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < 4; i++) {
         BPTR fh = Open((CONST_STRPTR)files[i], MODE_OLDFILE);
         if (fh) {
             static char buf[4096];
@@ -467,8 +469,8 @@ static const char *builtin_page(const char *url)
 {
     if (strcmp(url, "about:home") == 0 || strcmp(url, "about:") == 0)
         return
-            "<title>Welcome to BoingBrowse</title>"
-            "<h1>Welcome to BoingBrowse</h1>"
+            "<title>Welcome to Walkabout</title>"
+            "<h1>Welcome to Walkabout</h1>"
             "<p>A web browser for <b>AmigaOS 3.2</b>, built for PiStorm and Emu68 machines.</p>"
             "<p>This version renders HTML: headings, paragraphs, <b>bold</b>, <i>italic</i>, "
             "<tt>fixed width</tt>, lists, rules, simple tables and links you can click. "
@@ -486,7 +488,7 @@ static const char *builtin_page(const char *url)
     if (strcmp(url, "about:new") == 0)
         return
             "<title>What's New</title>"
-            "<h1>What's New in BoingBrowse</h1>"
+            "<h1>What's New in Walkabout</h1>"
             "<h3>0.5</h3><ul>"
             "<li>A memory and disk cache, as in Netscape: Back and Forward are instant, and pages "
             "and pictures aren't downloaded again unless they changed (Options &gt; General "
@@ -498,7 +500,7 @@ static const char *builtin_page(const char *url)
             "<li>Preferences, like Netscape's: toolbar as pictures, text or both; start page and "
             "home page; underlined links; fonts and sizes; text, background, link and followed-link "
             "colours; always use my colours; auto load images; HTTP and secure proxies"
-            "<li>Settings are kept in ENV:BoingBrowse.prefs (Use) and ENVARC: (Save)"
+            "<li>Settings are kept in ENV:Walkabout.prefs (Use) and ENVARC: (Save)"
             "<li>Helvetica is the default font: much easier to read than Times on Amiga screens"
             "<li>Links you have followed this session show in their own colour"
             "<li><tt>https://</tt> pages through a secure proxy such as WebOne or Squid"
@@ -521,14 +523,14 @@ static const char *builtin_page(const char *url)
             "<li>Windows-1252 pages show their quotes and dashes properly"
             "</ul>"
             "<h3>0.1</h3><ul>"
-            "<li>First version: window, Location bar, toolbar, Boing Ball"
+            "<li>First version: window, Location bar, toolbar, animated logo"
             "<li><tt>http://</tt> loading with redirects, progress meter and Stop"
             "<li>Back, Forward, Home and Reload"
             "</ul>";
     if (strcmp(url, "about:help") == 0)
         return
             "<title>Help</title>"
-            "<h1>BoingBrowse Help</h1>"
+            "<h1>Walkabout Help</h1>"
             "<dl>"
             "<dt><b>Location bar</b><dd>Type an address and press Return."
             "<dt><b>Links</b><dd>Click a link to follow it. While the pointer is over a link "
@@ -547,12 +549,12 @@ static const char *builtin_page(const char *url)
             "<dt><b>Cache</b><dd>Pages and pictures are kept in memory and on disk. Reload checks "
             "with the server for a newer copy; the Cache tab in General Preferences sets the sizes "
             "and clears it."
-            "<dt><b>Options &gt; Network Preferences</b><dd>Proxies. A secure proxy lets BoingBrowse "
+            "<dt><b>Options &gt; Network Preferences</b><dd>Proxies. A secure proxy lets Walkabout "
             "open <tt>https://</tt> pages until AmiSSL support arrives."
             "</dl>"
             "<p>Keys in the page: cursor up and down scroll, Space pages down, "
             "Backspace pages up.</p>"
-            "<p>BoingBrowse needs a running TCP/IP stack such as Roadshow.</p>";
+            "<p>Walkabout needs a running TCP/IP stack such as Roadshow.</p>";
     if (strcmp(url, "about:blank") == 0)
         return "";
     return NULL;
@@ -623,7 +625,7 @@ static BOOL is_text_type(const HttpResponse *resp, char *type, int typelen)
 /* ------------------------------------------------------------------ */
 /* Loading                                                             */
 
-/* While downloading, keep the Boing Ball spinning and watch for Stop. Other
+/* While downloading, keep the pulser moving and watch for Stop. Other
    input is ignored until the page has loaded. */
 /* Handle window input during a long job. The window stays usable:
    scrolling, hovering and resizing work at once; following a link or going
@@ -646,7 +648,7 @@ static int load_progress(void *ud, long got, long total)
     char tmp[80];
 
     (void)ud;
-    draw_boing(TRUE);
+    draw_pulse(TRUE);
 
     if (total > 0) {
         snprintf(tmp, sizeof(tmp), "%s: Received %ld of %ld KB", progress_label, (got + 1023) / 1024, (total + 1023) / 1024);
@@ -663,7 +665,7 @@ static int print_progress(void *ud, long done, long total, int sheet)
 {
     char tmp[80];
     (void)ud;
-    draw_boing(TRUE);
+    draw_pulse(TRUE);
     snprintf(tmp, sizeof(tmp), "Printing sheet %d (%ld%%)...", sheet, done * 100 / total);
     show_status(tmp);
     set_progress(done * 100 / total);
@@ -687,8 +689,8 @@ static void print_document(void)
     rc = print_page(&page, win->WScreen, box.Width, print_progress, NULL, err, sizeof(err));
     loading = FALSE;
     SetAttrs(win_obj, WA_BusyPointer, FALSE, TAG_END);
-    boing.frame = 0;
-    draw_boing(FALSE);
+    pulse.frame = 0;
+    draw_pulse(FALSE);
     if (quit_requested)
         return;
     set_progress(0);
@@ -822,15 +824,15 @@ static void go(const char *typed, BOOL add_history, int mode)
         SetAttrs(win_obj, WA_BusyPointer, TRUE, TAG_END);
         set_status("Connecting to %s...", url);
         set_progress(0);
-        draw_boing(TRUE);
+        draw_pulse(TRUE);
 
         final_url[0] = '\0';
         rc = fetch(url, mode, &resp, final_url, sizeof(final_url), err, sizeof(err), &cached);
 
         loading = FALSE;
         SetAttrs(win_obj, WA_BusyPointer, FALSE, TAG_END);
-        boing.frame = 0;
-        draw_boing(FALSE);
+        pulse.frame = 0;
+        draw_pulse(FALSE);
 
         if (quit_requested) {
             if (rc == 0)
@@ -850,7 +852,7 @@ static void go(const char *typed, BOOL add_history, int mode)
                 show_content(resp.body, resp.body_len, looks_like_html(&resp));
             } else {
                 char msg[200];
-                snprintf(msg, sizeof(msg), "This is a %s file (%ld bytes), which BoingBrowse can't show yet.",
+                snprintf(msg, sizeof(msg), "This is a %s file (%ld bytes), which Walkabout can't show yet.",
                          type, resp.body_len);
                 error_page(msg);
             }
@@ -989,8 +991,8 @@ static void load_images(void)
 
     loading = loading_images = FALSE;
     snprintf(progress_label, sizeof(progress_label), "Document");
-    boing.frame = 0;
-    draw_boing(FALSE);
+    pulse.frame = 0;
+    draw_pulse(FALSE);
     if (!quit_requested) {
         set_status(interrupted || stop_requested ? "Transfer interrupted." : "Document: Done.", NULL);
         set_progress(0);
@@ -1101,7 +1103,7 @@ static void rebuild_toolbar(void)
     }
     DoMethod(win_obj, WM_RETHINK);
     refresh_page();
-    draw_boing(FALSE);
+    draw_pulse(FALSE);
 }
 
 static Object *make_window(struct Screen *scr)
@@ -1134,8 +1136,8 @@ static Object *make_window(struct Screen *scr)
     }
 
     return WindowObject,
-        WA_Title, "BoingBrowse",
-        WA_ScreenTitle, "BoingBrowse " VERSION_STR,
+        WA_Title, "Walkabout",
+        WA_ScreenTitle, "Walkabout " VERSION_STR,
         WA_PubScreen, scr,
         WA_Activate, TRUE,
         WA_DragBar, TRUE,
@@ -1155,7 +1157,7 @@ static Object *make_window(struct Screen *scr)
             LAYOUT_SpaceOuter, TRUE,
             LAYOUT_DeferLayout, TRUE,
 
-            /* Top area: toolbar and Location bar, Boing Ball on the right */
+            /* Top area: toolbar and Location bar, the pulser on the right */
             LAYOUT_AddChild, HLayoutObject,
                 LAYOUT_AddChild, VLayoutObject,
                     LAYOUT_AddChild, toolbar,
@@ -1169,10 +1171,10 @@ static Object *make_window(struct Screen *scr)
                     End,
                     CHILD_Label, LabelObject, LABEL_Text, "_Location:", End,
                 End,
-                LAYOUT_AddChild, boing_gad = SpaceObject,
-                    GA_ID, GID_BOING,
-                    SPACE_MinWidth, BOING_SIZE + 8,
-                    SPACE_MinHeight, BOING_SIZE + 8,
+                LAYOUT_AddChild, pulse_gad = SpaceObject,
+                    GA_ID, GID_PULSE,
+                    SPACE_MinWidth, PULSE_SIZE + 8,
+                    SPACE_MinHeight, PULSE_SIZE + 8,
                 End,
                 CHILD_WeightedWidth, 0,
             End,
@@ -1400,7 +1402,7 @@ static void handle_input(ULONG result, UWORD code)
 
     case WMHI_NEWSIZE:
         refresh_page();
-        draw_boing(FALSE);
+        draw_pulse(FALSE);
         break;
     }
 }
@@ -1439,7 +1441,7 @@ static struct Library *open_class(const char *name, ULONG version)
 {
     struct Library *lib = OpenLibrary((CONST_STRPTR)name, version);
     if (!lib)
-        printf("BoingBrowse needs %s version %lu or newer (part of AmigaOS 3.2).\n", name, (unsigned long)version);
+        printf("Walkabout needs %s version %lu or newer (part of AmigaOS 3.2).\n", name, (unsigned long)version);
     return lib;
 }
 
@@ -1519,7 +1521,7 @@ int main(int argc, char **argv)
         return RETURN_FAIL;
     }
     if (icons_init(scr) != 0) {
-        printf("BoingBrowse could not set up its toolbar icons.\n");
+        printf("Walkabout could not set up its toolbar icons.\n");
         UnlockPubScreen(NULL, scr);
         close_libs();
         return RETURN_FAIL;
@@ -1527,7 +1529,7 @@ int main(int argc, char **argv)
 
     win_obj = make_window(scr);
     if (!win_obj || !(win = (struct Window *)RA_OpenWindow(win_obj))) {
-        printf("BoingBrowse could not open its window.\n");
+        printf("Walkabout could not open its window.\n");
         if (win_obj)
             DisposeObject(win_obj);
         free_tool_images();
@@ -1540,8 +1542,8 @@ int main(int argc, char **argv)
 
     dri = GetScreenDrawInfo(win->WScreen);
     page_ok = page_init(&page, win->WScreen, dri, &prefs) == 0;
-    boing_ok = boing_init(&boing, win->WScreen, BOING_SIZE, dri->dri_Pens[BACKGROUNDPEN]) == 0;
-    draw_boing(FALSE);
+    pulse_ok = pulse_init(&pulse, win->WScreen, PULSE_SIZE) == 0;
+    draw_pulse(FALSE);
 
     go(argc > 1 ? argv[1] : prefs.start == START_BLANK ? "about:blank" : prefs.home, TRUE, FETCH_NORMAL);
     process_pending();
@@ -1550,8 +1552,8 @@ int main(int argc, char **argv)
 
     event_loop();
 
-    if (boing_ok)
-        boing_free(&boing);
+    if (pulse_ok)
+        pulse_free(&pulse);
     if (page_ok)
         page_free(&page);
     if (dri)

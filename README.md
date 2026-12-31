@@ -1,18 +1,19 @@
-# BoingBrowse
+# Walkabout
 
 A web browser for the classic Amiga, written from scratch in C for **AmigaOS 3.2**,
 aimed at fast 68k machines such as **PiStorm with Emu68**.
 
 Its look follows mid-90s browsers: an icon toolbar, a Location bar, a
-Directory menu and a status bar with a progress meter. A spinning
-**Boing Ball** sits in the top-right corner while pages load. All the artwork
-is drawn by BoingBrowse itself.
+Directory menu and a status bar with a progress meter. In the top-right
+corner, the **pulser** (a gold W against a night sky, with meteors streaking
+behind it) animates while pages load. All the artwork is drawn by Walkabout
+itself.
 
-## Status: version 0.4 (early)
+## Status: version 0.5 (early)
 
 Works now:
 - ReAction window with an icon toolbar, Location bar, menus and status bar
-- Boing Ball throbber, drawn from maths (no bitmaps)
+- Animated W-and-meteors pulser, drawn from code (no bitmaps)
 - Plain `http://` loading over `bsdsocket.library`: redirects, progress meter, Stop (or Ctrl-C)
 - **HTML rendering** in Times and Courier: headings, paragraphs, bold, italic,
   underline, lists, definition lists, block quotes, preformatted text, rules,
@@ -28,7 +29,7 @@ Works now:
   underlined links; proportional and fixed fonts and sizes; text, background,
   link and followed-link colours; "always use my colours"; auto load images;
   HTTP proxy, secure proxy and no-proxy list. Use writes
-  `ENV:BoingBrowse.prefs`, Save also `ENVARC:`; Options > Save Options saves
+  `ENV:Walkabout.prefs`, Save also `ENVARC:`; Options > Save Options saves
   menu changes.
 - Helvetica by default (easier to read than Times on Amiga screens)
 - Followed links shown in their own colour
@@ -61,7 +62,7 @@ Planned, roughly in order:
 
 ## Building
 
-BoingBrowse cross-compiles on Linux with
+Walkabout cross-compiles on Linux with
 [bebbo's amiga-gcc](https://codeberg.org/bebbo/amiga-gcc) and the NDK 3.2:
 
 ```bash
@@ -77,9 +78,9 @@ Then, in this folder:
 make
 ```
 
-That produces `BoingBrowse`, an Amiga executable. Copy it to your Amiga (or to a
+That produces `Walkabout`, an Amiga executable. Copy it to your Amiga (or to a
 folder that FS-UAE/WinUAE mounts as a drive) and run it from Workbench or the
-Shell. You can pass an address: `BoingBrowse http://aminet.net/`.
+Shell. You can pass an address: `Walkabout http://aminet.net/`.
 
 The toolchain location can be changed with `make PREFIX=/opt/amiga`.
 
@@ -106,27 +107,27 @@ included in this repository.
    tools/make_testsys.py --adf32 PATH/TO/3.2/ADF --update322 PATH/TO/Update3.2.2 --dest ~/Amiga/BoingTest/System
    ```
 
-2. Start the emulator. This repository appears on the Amiga as `BB:`, so each
+2. Start the emulator. This repository appears on the Amiga as `WA:`, so each
    `make` is instantly available there:
 
    ```bash
-   tools/boingtest.sh
+   tools/walktest.sh
    ```
 
-   Set `BB_KICKSTART` if your Kickstart 3.2.2 A1200 ROM is somewhere other than
+   Set `WA_KICKSTART` if your Kickstart 3.2.2 A1200 ROM is somewhere other than
    `~/Downloads/Amiga/AmigaOS 3.2.2/Update3.2.2/ROMs/A1200.47.111.rom`.
 
 3. Run AmigaDOS commands from Linux over the emulated serial port:
 
    ```bash
-   tools/amiga_shell.py --wait "Run >NIL: BB:BoingBrowse http://68k.news/"
+   tools/amiga_shell.py --wait "Run >NIL: WA:Walkabout http://68k.news/"
    ```
 
 4. Move the Amiga pointer and click, for testing links and buttons. Build it
    with `make tools/amiga/Ptr`, then:
 
    ```bash
-   tools/amiga_shell.py "BB:tools/amiga/Ptr 172 150 CLICK"
+   tools/amiga_shell.py "WA:tools/amiga/Ptr 172 150 CLICK"
    ```
 
    Coordinates are Amiga screen pixels; `RDOWN` and `RUP` press and release
@@ -142,7 +143,7 @@ included in this repository.
    ```
 
    ```bash
-   tools/amiga_shell.py "Run >NIL: BB:BoingBrowse http://127.0.0.1:8088/images.html"
+   tools/amiga_shell.py "Run >NIL: WA:Walkabout http://127.0.0.1:8088/images.html"
    ```
 
    `make tools/amiga/DTest` builds a command that reports each step of
@@ -155,10 +156,10 @@ included in this repository.
    driver (copy `Storage/Printers/PostScript` to `Devs/Printers` first):
 
    ```bash
-   tools/amiga_shell.py "BB:tools/amiga/SetPrinter" "Run >NIL: SYS:Tools/CMD parallel RAM:prt OPT m"
+   tools/amiga_shell.py "WA:tools/amiga/SetPrinter" "Run >NIL: SYS:Tools/CMD parallel RAM:prt OPT m"
    ```
 
-   After printing, copy `RAM:prt.1` to `BB:build/` and render it with
+   After printing, copy `RAM:prt.1` to `WA:build/` and render it with
    Ghostscript (`gs -sDEVICE=png16m -o page%d.png file.ps`, from the `%!PS`
    line on). The 3.2 PostScript driver writes black-and-white pixels as 0
    and 1 in an 8-bit image, which looks all black; put
@@ -171,7 +172,7 @@ needed inside the emulator.
 
 Don't send Right Amiga key combinations to the emulator with xdotool: they
 go out as Super combinations, which WinUAE (Super-Q quits it) or the Linux
-desktop may take for themselves. Use menus through `Ptr` instead. Stop BoingBrowse with `Break` and its process
+desktop may take for themselves. Use menus through `Ptr` instead. Stop Walkabout with `Break` and its process
 number (from `Status`) instead.
 
 ## Source layout
@@ -191,11 +192,11 @@ number (from `Status`) instead.
 | `src/cache.c` | Memory and disk cache, portable and host-tested |
 | `src/print.c` | Printing through printer.device |
 | `src/icons_data.h` | Toolbar pictures, generated by `tools/gen_icons.py` |
-| `src/boing.c` | The Boing Ball throbber |
+| `src/pulse.c` | The animated pulser (artwork in `src/pulse_art.c`, preview with `make pulse-preview`) |
 | `tests/`      | Host-side unit tests |
 | `tools/adf_extract.py`  | Unpack an ADF floppy image on Linux |
 | `tools/make_testsys.py` | Build the AmigaOS 3.2.2 test system folder |
-| `tools/boingtest.sh`    | Start the WinUAE test machine |
+| `tools/walktest.sh`    | Start the WinUAE test machine |
 | `tools/amiga_shell.py`  | Run commands on the test machine's serial Shell |
 | `tools/amiga/ptr.c`     | Move the Amiga pointer and click, for scripted tests |
 | `tools/amiga/dtest.c`   | Check datatypes picture decoding on the test machine |

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build an AmigaOS 3.2.2 system folder for testing BoingBrowse in WinUAE.
+"""Build an AmigaOS 3.2.2 system folder for testing Walkabout in WinUAE.
 
     make_testsys.py --adf32 DIR --update322 DIR --dest DIR
 
@@ -103,10 +103,10 @@ def screenmode_prefs(display_id, width, height, depth):
 
 
 USER_STARTUP = """\
-; BoingBrowse test machine additions (written by make_testsys.py)
-; BB: is the BoingBrowse repository, mounted by WinUAE as a drive.
+; Walkabout test machine additions (written by make_testsys.py)
+; WA: is the Walkabout repository, mounted by WinUAE as a drive.
 FailAt 21
-Path BB: ADD
+Path WA: ADD
 ; A Shell on the serial port, so the host can drive this machine over TCP
 Run >NIL: NewShell AUX: FROM S:AUX-Startup
 """
@@ -114,7 +114,7 @@ Run >NIL: NewShell AUX: FROM S:AUX-Startup
 AUX_STARTUP = """\
 ; Startup for the serial-port Shell
 Prompt "AUX %N> "
-Echo "BoingBrowse test machine ready"
+Echo "Walkabout test machine ready"
 """
 
 

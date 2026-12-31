@@ -1,27 +1,27 @@
 #!/bin/sh
-# Start the BoingBrowse test machine in WinUAE (native Linux port).
+# Start the Walkabout test machine in WinUAE (native Linux port).
 #
-#   tools/boingtest.sh            start it (window)
-#   tools/boingtest.sh --config   only write the config and print its path
+#   tools/walktest.sh            start it (window)
+#   tools/walktest.sh --config   only write the config and print its path
 #
 # The machine: A1200 (AGA) with a 68040 + FPU, 2 MB chip, 128 MB fast RAM,
 # Kickstart 3.2.2, the System folder from make_testsys.py as DH0:, this
-# repository as BoingBrowse: (BB:), WinUAE's bsdsocket emulation for
-# networking, the serial port on TCP 127.0.0.1:$BB_SERIAL_PORT for a Shell,
+# repository as Walkabout: (WA:), WinUAE's bsdsocket emulation for
+# networking, the serial port on TCP 127.0.0.1:$WA_SERIAL_PORT for a Shell,
 # and the parallel port (printer) writing to $BASE/printer.out.
 
 set -e
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-BASE=${BB_TEST_DIR:-$HOME/Amiga/BoingTest}
-ROM=${BB_KICKSTART:-$HOME/Downloads/Amiga/AmigaOS 3.2.2/Update3.2.2/ROMs/A1200.47.111.rom}
-PORT=${BB_SERIAL_PORT:-2323}
-CONF=$BASE/boingtest.uae
+BASE=${WA_TEST_DIR:-$HOME/Amiga/BoingTest}
+ROM=${WA_KICKSTART:-$HOME/Downloads/Amiga/AmigaOS 3.2.2/Update3.2.2/ROMs/A1200.47.111.rom}
+PORT=${WA_SERIAL_PORT:-2323}
+CONF=$BASE/walktest.uae
 
 [ -d "$BASE/System" ] || { echo "No $BASE/System; run tools/make_testsys.py first." >&2; exit 1; }
-[ -f "$ROM" ] || { echo "Kickstart ROM not found: $ROM (set BB_KICKSTART)" >&2; exit 1; }
+[ -f "$ROM" ] || { echo "Kickstart ROM not found: $ROM (set WA_KICKSTART)" >&2; exit 1; }
 
 cat > "$CONF" <<EOF
-config_description=BoingBrowse test machine (A1200, 68040, AmigaOS 3.2.2)
+config_description=Walkabout test machine (A1200, 68040, AmigaOS 3.2.2)
 use_gui=no
 kickstart_rom_file=$ROM
 chipset=aga
@@ -39,7 +39,7 @@ cachesize=16384
 nr_floppies=1
 floppy0type=0
 filesystem2=rw,DH0:System:$BASE/System,1
-filesystem2=rw,BB:BoingBrowse:$HERE,-128
+filesystem2=rw,WA:Walkabout:$HERE,-128
 bsdsocket_emu=true
 unix.serial_port=TCP://127.0.0.1:$PORT
 unix.parallel_port=$BASE/printer.out

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run AmigaDOS commands on the test machine's serial Shell (AUX:).
 
-    amiga_shell.py "version" "list BB:"     run commands, print their output
+    amiga_shell.py "version" "list WA:"     run commands, print their output
     amiga_shell.py --wait                   wait until the Shell answers
 
 The machine's S:User-Startup starts "NewShell AUX:" with the prompt

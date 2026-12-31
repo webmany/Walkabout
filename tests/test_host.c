@@ -1,4 +1,4 @@
-/* Host-side tests for the portable parts of BoingBrowse. Run with: make test */
+/* Host-side tests for the portable parts of Walkabout. Run with: make test */
 
 #include <stdio.h>
 #include <string.h>

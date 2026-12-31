@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate BoingBrowse's toolbar icons (src/icons_data.h).
+"""Generate Walkabout's toolbar icons (src/icons_data.h).
 
 The icons are drawn here from simple shapes (original artwork, in the
 spirit of mid-90s browser toolbars), outlined in black automatically, and

@@ -218,7 +218,7 @@ static BOOL  memory_ok = TRUE;     /* until a datatype refuses DTST_MEMORY */
 
 static void tmp_name(char *buf, int len, ULONG n)
 {
-    snprintf(buf, (size_t)len, "T:BoingBrowse.%lu.%lu", (unsigned long)(ULONG)FindTask(NULL) & 0xFFFFFF,
+    snprintf(buf, (size_t)len, "T:Walkabout.%lu.%lu", (unsigned long)(ULONG)FindTask(NULL) & 0xFFFFFF,
              (unsigned long)n);
 }
 
