@@ -129,11 +129,13 @@ static const struct { const char *label; const char *url; } directory[] = {
 enum {
     MID_OPEN = 1, MID_RELOAD, MID_QUIT, MID_SOURCE, MID_BACK, MID_FORWARD, MID_HOME,
     MID_ABOUT, MID_AUTOIMG, MID_PREFS, MID_NETPREFS, MID_SAVEOPTS, MID_PRINT, MID_FIND, MID_FINDNEXT, MID_ADDBM, MID_VIEWBM,
-    MID_SAVEAS, MID_FRAMESOURCE, MID_SENDMAIL, MID_CHOOSEMAIL, MID_DIR = 100, MID_BM = 200
+    MID_SAVEAS, MID_FRAMESOURCE, MID_SENDMAIL, MID_CHOOSEMAIL, MID_NEWWIN, MID_HISTORY,
+    MID_DIR = 100, MID_BM = 200
 };
 
 static struct NewMenu menus[] = {
     { NM_TITLE, (STRPTR)"File",                 NULL, 0, 0, NULL },
+    { NM_ITEM,  (STRPTR)"New Window",           (STRPTR)"N", 0, 0, (APTR)MID_NEWWIN },
     { NM_ITEM,  (STRPTR)"Open Location...",     (STRPTR)"L", 0, 0, (APTR)MID_OPEN },
     { NM_ITEM,  (STRPTR)"Save As...",           (STRPTR)"S", 0, 0, (APTR)MID_SAVEAS },
     { NM_ITEM,  (STRPTR)"Send Mail...",         NULL, 0, 0, (APTR)MID_SENDMAIL },
@@ -152,6 +154,8 @@ static struct NewMenu menus[] = {
     { NM_ITEM,  (STRPTR)"Back",                 (STRPTR)"[", 0, 0, (APTR)MID_BACK },
     { NM_ITEM,  (STRPTR)"Forward",              (STRPTR)"]", 0, 0, (APTR)MID_FORWARD },
     { NM_ITEM,  (STRPTR)"Home",                 (STRPTR)"H", 0, 0, (APTR)MID_HOME },
+    { NM_ITEM,  NM_BARLABEL,                    NULL, 0, 0, NULL },
+    { NM_ITEM,  (STRPTR)"History...",           (STRPTR)"Y", 0, 0, (APTR)MID_HISTORY },
     { NM_TITLE, (STRPTR)"Options",              NULL, 0, 0, NULL },
     { NM_ITEM,  (STRPTR)"General Preferences...", NULL, 0, 0, (APTR)MID_PREFS },
     { NM_ITEM,  (STRPTR)"Network Preferences...", NULL, 0, 0, (APTR)MID_NETPREFS },
@@ -909,6 +913,36 @@ static const char *login_page(const char *url, const char *www_auth)
     return page;
 }
 
+/* Go > History: this window's pages, newest first, the current one marked. */
+static const char *history_page(void)
+{
+    static char *page;
+    static long cap;
+    long n = 0;
+    int i;
+    char safe[URL_MAX * 2];
+    long need = 600 + (long)hist_count * (URL_MAX * 4 + 80);
+    if (need > cap) {
+        char *np = realloc(page, (size_t)need);
+        if (!np)
+            return "<p>Not enough memory to show the history.</p>";
+        page = np;
+        cap = need;
+    }
+    n += sprintf(page + n, "<html><head><title>History</title></head><body><h2>History</h2>"
+                           "<p>The pages visited in this window, newest first. Back and Forward "
+                           "move through this list.</p><ol>");
+    for (i = hist_count - 1; i >= 0; i--) {
+        if (strncmp(history[i], "about:history", 13) == 0)
+            continue;
+        html_safe(history[i], safe, sizeof(safe));
+        n += sprintf(page + n, "<li>%s<a href=\"%s\">%s</a>%s", i == hist_pos ? "<b>" : "", safe, safe,
+                     i == hist_pos ? "</b> (you were here)" : "");
+    }
+    sprintf(page + n, "</ol>%s</body></html>", hist_count ? "" : "<p>None yet.</p>");
+    return page;
+}
+
 static const char *builtin_page(const char *url)
 {
     if (strcmp(url, "about:home") == 0 || strcmp(url, "about:") == 0)
@@ -1085,6 +1119,8 @@ static const char *builtin_page(const char *url)
             "<dt><b>Options &gt; Network Preferences</b><dd>Proxies. Walkabout opens <tt>https://</tt> "
             "pages itself when AmiSSL 6 is installed; a secure proxy, if you set one, is used instead "
             "(handy on machines without AmiSSL)."
+            "<dt><b>File &gt; New Window</b><dd>Another Walkabout window on the same page; each "
+            "window has its own Back and Forward. <b>Go &gt; History</b> lists this window's pages."
             "<dt><b>Sending files</b><dd>A form with a Choose File... button can send a file: "
             "click it, pick the file, then send the form."
             "<dt><b>Password pages</b><dd>A site that asks for a name and password (HTTP "
@@ -1105,6 +1141,8 @@ static const char *builtin_page(const char *url)
         return bookmarks_page(url);
     if (strcmp(url, "about:blank") == 0)
         return "";
+    if (strcmp(url, "about:history") == 0)
+        return history_page();
     return NULL;
 }
 
@@ -2218,6 +2256,22 @@ static BOOL choose_mail_program(void)
 }
 
 /* Start a command in the background, with no window. */
+static char program_path[512];              /* this program, for New Window */
+
+/* File > New Window: another Walkabout, on this page. */
+static void new_window(void)
+{
+    char cmd[URL_MAX + 600];
+    const char *u = current_url[0] && !page_is_error ? current_url : prefs.home;
+    if (!program_path[0] || strchr(u, '"')) {
+        set_status("A new window couldn't be opened.", NULL);
+        return;
+    }
+    snprintf(cmd, sizeof(cmd), "\"%s\" \"%s\"", program_path, strncmp(u, "about:", 6) == 0 ? prefs.home : u);
+    if (!run_async(cmd))
+        set_status("A new window couldn't be opened.", NULL);
+}
+
 static BOOL run_async(const char *cmd)
 {
     BPTR nil = Open((CONST_STRPTR)"NIL:", MODE_NEWFILE);
@@ -3395,6 +3449,8 @@ static void handle_menu(UWORD code)
         case MID_OPEN:    activate_location(); break;
         case MID_SAVEAS:  save_page(); break;
         case MID_SENDMAIL: send_mail(); break;
+        case MID_NEWWIN:  new_window(); break;
+        case MID_HISTORY: navigate("about:history", TRUE); break;
         case MID_CHOOSEMAIL: choose_mail_program(); break;
         case MID_PRINT:   print_document(); break;
         case MID_FIND:    open_find(); break;
@@ -3664,6 +3720,20 @@ int main(int argc, char **argv)
     if (!open_libs()) {
         close_libs();
         return RETURN_FAIL;
+    }
+    {
+        /* where this program is, so File > New Window can start it again */
+        char name[256];
+        name[0] = '\0';
+        if (argc > 0)
+            GetProgramName((STRPTR)name, sizeof(name));
+        else if (argv && ((struct WBStartup *)argv)->sm_NumArgs > 0)
+            snprintf(name, sizeof(name), "%s", (const char *)((struct WBStartup *)argv)->sm_ArgList[0].wa_Name);
+        if (name[0] && NameFromLock(GetProgramDir(), (STRPTR)program_path, sizeof(program_path)) &&
+            !AddPart((STRPTR)program_path, FilePart((STRPTR)name), sizeof(program_path)))
+            program_path[0] = '\0';
+        if (!name[0])
+            program_path[0] = '\0';
     }
 
     idcmp_hook.h_Entry = (void *)idcmp_hook_func;
