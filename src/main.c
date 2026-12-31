@@ -44,6 +44,7 @@
 #include <proto/label.h>
 
 #include <reaction/reaction_macros.h>
+#include <clib/alib_protos.h>
 
 #include "net.h"
 #include "url.h"
@@ -53,7 +54,7 @@
 #include "icons.h"
 #include "icons_data.h"
 
-#define VERSION_STR "0.2"
+#define VERSION_STR "0.3"
 static const char version_tag[] __attribute__((used)) = "$VER: BoingBrowse " VERSION_STR " (31.12.2026)";
 
 /* Programs started with Run get the Shell's stack (often only 4 KB).
@@ -69,7 +70,8 @@ unsigned long __stack = 65536;
 /* Libraries we open ourselves. exec, dos, intuition, graphics, layers and
    utility are opened automatically by libnix. */
 struct Library *WindowBase, *LayoutBase, *ButtonBase, *StringBase, *SpaceBase,
-               *ScrollerBase, *FuelGaugeBase, *LabelBase, *SocketBase, *DiskfontBase;
+               *ScrollerBase, *FuelGaugeBase, *LabelBase, *SocketBase, *DiskfontBase,
+               *DataTypesBase;
 
 enum {
     GID_BACK = 1, GID_FORWARD, GID_HOME, GID_RELOAD, GID_IMAGES, GID_OPEN,
@@ -103,7 +105,7 @@ static const struct { const char *label; const char *url; } directory[] = {
 
 enum {
     MID_OPEN = 1, MID_RELOAD, MID_QUIT, MID_SOURCE, MID_BACK, MID_FORWARD, MID_HOME,
-    MID_ABOUT, MID_DIR = 100
+    MID_ABOUT, MID_AUTOIMG, MID_TOOLTEXT, MID_DIR = 100
 };
 
 static struct NewMenu menus[] = {
@@ -118,6 +120,9 @@ static struct NewMenu menus[] = {
     { NM_ITEM,  (STRPTR)"Back",                 (STRPTR)"[", 0, 0, (APTR)MID_BACK },
     { NM_ITEM,  (STRPTR)"Forward",              (STRPTR)"]", 0, 0, (APTR)MID_FORWARD },
     { NM_ITEM,  (STRPTR)"Home",                 (STRPTR)"H", 0, 0, (APTR)MID_HOME },
+    { NM_TITLE, (STRPTR)"Options",              NULL, 0, 0, NULL },
+    { NM_ITEM,  (STRPTR)"Show Toolbar Text",    NULL, CHECKIT | MENUTOGGLE, 0, (APTR)MID_TOOLTEXT },
+    { NM_ITEM,  (STRPTR)"Auto Load Images",     NULL, CHECKIT | MENUTOGGLE | CHECKED, 0, (APTR)MID_AUTOIMG },
     { NM_TITLE, (STRPTR)"Directory",            NULL, 0, 0, NULL },
     { NM_ITEM,  (STRPTR)"What's New?",          NULL, 0, 0, (APTR)(MID_DIR + 0) },
     { NM_ITEM,  (STRPTR)"Aminet",               NULL, 0, 0, (APTR)(MID_DIR + 1) },
@@ -157,6 +162,21 @@ static int   pressed_link = -1;
 static char  title_buf[300];
 
 static BOOL  loading, stop_requested, quit_requested;
+static BOOL  loading_images;
+static BOOL  auto_images = TRUE;          /* Options > Auto Load Images */
+static BOOL  toolbar_text = FALSE;        /* Options > Show Toolbar Text */
+static struct TextFont *label_font;       /* screen font, for toolbar labels */
+static char  progress_label[40] = "Document";
+
+/* Navigation asked for while something is loading: loading stops, then this
+   happens. */
+enum { NAV_NONE, NAV_URL, NAV_HISTORY, NAV_REBUILD };
+static struct { int kind; int delta; BOOL add_history; char url[URL_MAX]; } pending;
+
+static void go(const char *typed, BOOL add_history);
+static void go_history(int delta);
+static void load_images(void);
+static void handle_input(ULONG result, UWORD code);
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
@@ -264,21 +284,27 @@ static void update_nav_buttons(void)
     SetGadgetAttrs((struct Gadget *)tool(GID_BACK), win, NULL, GA_Disabled, hist_pos <= 0, TAG_END);
     SetGadgetAttrs((struct Gadget *)tool(GID_FORWARD), win, NULL, GA_Disabled, hist_pos >= hist_count - 1, TAG_END);
     SetGadgetAttrs((struct Gadget *)tool(GID_STOP), win, NULL, GA_Disabled, !loading, TAG_END);
+    {
+        int i, missing = 0;
+        for (i = 0; i < page_image_count(&page); i++)
+            if (page_image_state(&page, i) != IMG_LOADED)
+                missing++;
+        SetGadgetAttrs((struct Gadget *)tool(GID_IMAGES), win, NULL,
+                       GA_Disabled, loading || !missing || !SocketBase || !DataTypesBase, TAG_END);
+    }
 }
 
-/* Resolve a link on the current page to an absolute address. */
-static BOOL resolve_link(int link, char *out, int outlen)
+/* Resolve an address found on the current page to an absolute one. */
+static BOOL resolve_href(const char *href, char *out, int outlen)
 {
-    const char *href, *base;
+    const char *base;
     Url b, u;
 
-    if (!page.doc || !(href = doc_link(page.doc, link)))
-        return FALSE;
     if (strncmp(href, "about:", 6) == 0) {
         snprintf(out, (size_t)outlen, "%s", href);
         return TRUE;
     }
-    base = doc_base(page.doc);
+    base = page.doc ? doc_base(page.doc) : NULL;
     if ((base && url_parse(base, &b) == 0) ||
         (strncmp(current_url, "about:", 6) != 0 && url_parse(current_url, &b) == 0)) {
         if (url_resolve(&b, href, &u) != 0)
@@ -286,11 +312,43 @@ static BOOL resolve_link(int link, char *out, int outlen)
         url_format(&u, out, outlen);
         return TRUE;
     }
-    /* No usable base (an about: page): absolute links only. */
+    /* No usable base (an about: page): absolute addresses only. */
     if (!strstr(href, "://") || url_parse(href, &u) != 0)
         return FALSE;
     url_format(&u, out, outlen);
     return TRUE;
+}
+
+static BOOL resolve_link(int link, char *out, int outlen)
+{
+    const char *href;
+    if (!page.doc || !(href = doc_link(page.doc, link)))
+        return FALSE;
+    return resolve_href(href, out, outlen);
+}
+
+/* Go somewhere now, or (while loading) stop loading and go there after. */
+static void navigate(const char *url, BOOL add_history)
+{
+    if (loading) {
+        pending.kind = NAV_URL;
+        pending.add_history = add_history;
+        snprintf(pending.url, sizeof(pending.url), "%s", url);
+        stop_requested = TRUE;
+    } else {
+        go(url, add_history);
+    }
+}
+
+static void navigate_history(int delta)
+{
+    if (loading) {
+        pending.kind = NAV_HISTORY;
+        pending.delta = delta;
+        stop_requested = TRUE;
+    } else {
+        go_history(delta);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -305,7 +363,7 @@ static const char *builtin_page(const char *url)
             "<p>A web browser for <b>AmigaOS 3.2</b>, built for PiStorm and Emu68 machines.</p>"
             "<p>This version renders HTML: headings, paragraphs, <b>bold</b>, <i>italic</i>, "
             "<tt>fixed width</tt>, lists, rules, simple tables and links you can click. "
-            "Images and secure <tt>https://</tt> pages (through AmiSSL) are on the way.</p>"
+            "Pictures load after the text. Secure <tt>https://</tt> pages (through AmiSSL) are on the way.</p>"
             "<p>Type an address in the Location bar and press Return, or try one of these "
             "sites made for vintage computers:</p>"
             "<ul>"
@@ -319,6 +377,14 @@ static const char *builtin_page(const char *url)
         return
             "<title>What's New</title>"
             "<h1>What's New in BoingBrowse</h1>"
+            "<h3>0.3</h3><ul>"
+            "<li>Pictures: GIF, JPEG, PNG and anything else your datatypes understand, "
+            "loaded after the page text, with transparency and scaling"
+            "<li>Links on pictures get a border; missing pictures show their description"
+            "<li>The window stays usable while loading: scroll, or click a link to go there at once"
+            "<li>Options menu: Show Toolbar Text (off by default) and Auto Load Images; "
+            "the Images button loads pictures by hand"
+            "</ul>"
             "<h3>0.2</h3><ul>"
             "<li>HTML rendering with Times and Courier fonts: headings, paragraphs, bold, "
             "italic, underline, lists, definition lists, block quotes, preformatted text, "
@@ -345,7 +411,10 @@ static const char *builtin_page(const char *url)
             "<dt><b>Home</b><dd>Return to the start page."
             "<dt><b>Reload</b><dd>Load the current page again."
             "<dt><b>Stop</b><dd>Cancel a page that is loading (Ctrl-C also works)."
+            "<dt><b>Images</b><dd>Load the page's pictures, if Options &gt; Auto Load Images is off "
+            "or some failed."
             "<dt><b>View &gt; Document Source</b><dd>Show the HTML of the page."
+            "<dt><b>Options &gt; Show Toolbar Text</b><dd>Put labels under the toolbar icons."
             "</dl>"
             "<p>Keys in the page: cursor up and down scroll, Space pages down, "
             "Backspace pages up.</p>"
@@ -431,25 +500,17 @@ static int load_progress(void *ud, long got, long total)
     draw_boing(TRUE);
 
     if (total > 0) {
-        snprintf(tmp, sizeof(tmp), "Document: Received %ld of %ld KB", (got + 1023) / 1024, (total + 1023) / 1024);
+        snprintf(tmp, sizeof(tmp), "%s: Received %ld of %ld KB", progress_label, (got + 1023) / 1024, (total + 1023) / 1024);
         set_progress(got >= total ? 100 : got * 100 / total);
     } else {
-        snprintf(tmp, sizeof(tmp), "Document: Received %ld KB", (got + 1023) / 1024);
+        snprintf(tmp, sizeof(tmp), "%s: Received %ld KB", progress_label, (got + 1023) / 1024);
     }
     show_status(tmp);
 
-    while ((result = RA_HandleInput(win_obj, &code)) != WMHI_LASTMSG) {
-        switch (result & WMHI_CLASSMASK) {
-        case WMHI_CLOSEWINDOW:
-            quit_requested = TRUE;
-            stop_requested = TRUE;
-            break;
-        case WMHI_GADGETUP:
-            if ((result & WMHI_GADGETMASK) == GID_STOP)
-                stop_requested = TRUE;
-            break;
-        }
-    }
+    /* The window stays usable: scrolling, hovering and resizing work at
+       once; following a link or going Back stops loading first. */
+    while ((result = RA_HandleInput(win_obj, &code)) != WMHI_LASTMSG)
+        handle_input(result, code);
     if (SetSignal(0, 0) & SIGBREAKF_CTRL_C) {
         SetSignal(0, SIGBREAKF_CTRL_C);
         stop_requested = TRUE;
@@ -572,6 +633,8 @@ static void go(const char *typed, BOOL add_history)
     if (add_history)
         history_push(current_url);
     update_nav_buttons();
+    if (auto_images)
+        load_images();
 }
 
 static void go_history(int delta)
@@ -588,14 +651,133 @@ static void go_location_bar(void)
     STRPTR text = NULL;
     GetAttr(STRINGA_TextVal, url_gad, (ULONG *)&text);
     if (text)
-        go((const char *)text, TRUE);
+        navigate((const char *)text, TRUE);
 }
 
 static void follow_link(int link)
 {
     char url[URL_MAX];
     if (resolve_link(link, url, sizeof(url)))
-        go(url, TRUE);
+        navigate(url, TRUE);
+}
+
+/* ------------------------------------------------------------------ */
+/* Images: fetched one after another once the page text is showing     */
+
+static void load_images(void)
+{
+    static char url[URL_MAX], final_url[URL_MAX], err[300];
+    int n = page_image_count(&page), total = page_images_pending(&page);
+    int done = 0, i, j;
+    BOOL interrupted = FALSE;
+    char **urls;
+    struct IBox box;
+
+    if (!total || !SocketBase || !DataTypesBase || loading)
+        return;
+    urls = calloc((size_t)n, sizeof(char *));
+    if (!urls)
+        return;
+
+    loading = loading_images = TRUE;
+    stop_requested = FALSE;
+    update_nav_buttons();
+
+    for (i = 0; i < n && !stop_requested && !quit_requested; i++) {
+        const char *src;
+
+        if (page_image_state(&page, i) != IMG_PENDING)
+            continue;
+        done++;
+        src = doc_image_src(page.doc, i);
+        if (!src || !resolve_href(src, url, sizeof(url)) || strncmp(url, "http://", 7) != 0) {
+            page_image_failed(&page, i);      /* https and data: aren't supported yet */
+            continue;
+        }
+        urls[i] = strdup(url);
+        for (j = 0; j < i; j++)
+            if (urls[j] && strcmp(urls[j], url) == 0)
+                break;
+
+        if (j < i) {
+            /* The same picture again (spacers, bullets): reuse it. */
+            if (page_image_state(&page, j) == IMG_LOADED)
+                page_image_share(&page, i, j);
+            else
+                page_image_failed(&page, i);
+        } else {
+            HttpResponse resp;
+            int rc;
+
+            snprintf(progress_label, sizeof(progress_label), "Image %d of %d", done, total);
+            show_status(progress_label);
+            rc = http_get(url, &resp, final_url, sizeof(final_url), err, sizeof(err),
+                          load_progress, NULL);
+            if (rc == 0) {
+                if (resp.status < 400 && resp.body_len > 0)
+                    page_image_decode(&page, i, resp.body, resp.body_len);
+                else
+                    page_image_failed(&page, i);
+                http_free(&resp);
+            } else if (rc > 0) {
+                interrupted = TRUE;           /* stays pending for the Images button */
+                break;
+            } else {
+                page_image_failed(&page, i);
+            }
+        }
+
+        if (page.stale)
+            refresh_page();                   /* its size changed the layout */
+        else if (page_image_state(&page, i) == IMG_LOADED && gadget_box(page_gad, &box))
+            page_draw_image(&page, win, &box, i);
+        set_progress((long)done * 100 / total);
+    }
+
+    for (i = 0; i < n; i++)
+        free(urls[i]);
+    free(urls);
+
+    loading = loading_images = FALSE;
+    snprintf(progress_label, sizeof(progress_label), "Document");
+    boing.frame = 0;
+    draw_boing(FALSE);
+    if (!quit_requested) {
+        set_status(interrupted || stop_requested ? "Transfer interrupted." : "Document: Done.", NULL);
+        set_progress(0);
+        update_nav_buttons();
+    }
+}
+
+/* Rebuild the page from the saved source (View > Document Source). */
+static void rebuild(void)
+{
+    build_page();
+    update_nav_buttons();
+    if (auto_images && !show_source)
+        load_images();
+}
+
+/* Run navigation that was asked for while loading. */
+static void process_pending(void)
+{
+    static char url[URL_MAX];
+    while (pending.kind != NAV_NONE && !quit_requested) {
+        int kind = pending.kind;
+        pending.kind = NAV_NONE;
+        switch (kind) {
+        case NAV_URL:
+            snprintf(url, sizeof(url), "%s", pending.url);
+            go(url, pending.add_history);
+            break;
+        case NAV_HISTORY:
+            go_history(pending.delta);
+            break;
+        case NAV_REBUILD:
+            rebuild();
+            break;
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -644,11 +826,45 @@ static ULONG idcmp_hook_func(struct Hook *hook __asm("a0"),
 /* ------------------------------------------------------------------ */
 /* Window                                                              */
 
+/* A toolbar picture, with or without its label. */
+static Object *make_tool_image(unsigned i)
+{
+    return NewObject(icons_class(), NULL,
+                     ICONA_Which, tools[i].icon,
+                     ICONA_Label, toolbar_text ? tools[i].label : NULL,
+                     ICONA_Font, label_font,
+                     TAG_END);
+}
+
+/* Options > Show Toolbar Text: swap the pictures and let the window
+   work out its new layout. */
+static void set_toolbar_text(BOOL on)
+{
+    unsigned i;
+    if (on == toolbar_text)
+        return;
+    toolbar_text = on;
+    for (i = 0; i < NTOOLS; i++) {
+        Object *img = make_tool_image(i), *old = tool_img[i];
+        if (!img)
+            continue;
+        SetGadgetAttrs((struct Gadget *)tool_gad[i], win, NULL, BUTTON_RenderImage, img, TAG_END);
+        tool_img[i] = img;
+        if (old)
+            DisposeObject(old);
+    }
+    DoMethod(win_obj, WM_RETHINK);
+    refresh_page();
+    draw_boing(FALSE);
+}
+
 static Object *make_window(struct Screen *scr)
 {
     Object *toolbar;
     unsigned i;
     LONG width = 680, height = 470;
+
+    label_font = scr->RastPort.Font;
 
     /* Fit the Workbench screen (e.g. 640x256 PAL or 640x512 interlaced). */
     if (width > scr->Width)
@@ -661,11 +877,7 @@ static Object *make_window(struct Screen *scr)
         LAYOUT_SpaceInner, FALSE,
     End;
     for (i = 0; toolbar && i < NTOOLS; i++) {
-        tool_img[i] = NewObject(icons_class(), NULL,
-                                ICONA_Which, tools[i].icon,
-                                ICONA_Label, tools[i].label,
-                                ICONA_Font, scr->RastPort.Font,
-                                TAG_END);
+        tool_img[i] = make_tool_image(i);
         tool_gad[i] = ButtonObject,
             GA_ID, tools[i].id,
             GA_RelVerify, TRUE,
@@ -806,22 +1018,97 @@ static void handle_menu(UWORD code)
         id = (ULONG)GTMENUITEM_USERDATA(item);
         switch (id) {
         case MID_OPEN:    activate_location(); break;
-        case MID_RELOAD:  go(current_url, FALSE); break;
-        case MID_QUIT:    quit_requested = TRUE; break;
+        case MID_RELOAD:  navigate(current_url, FALSE); break;
+        case MID_QUIT:    quit_requested = TRUE; stop_requested = TRUE; break;
         case MID_SOURCE:
             show_source = (item->Flags & CHECKED) != 0;
-            build_page();
+            if (loading_images) {
+                pending.kind = NAV_REBUILD;   /* stop the images first */
+                stop_requested = TRUE;
+            } else if (!loading) {
+                rebuild();
+            }                                 /* (a page still loading will use the new setting) */
             break;
-        case MID_BACK:    go_history(-1); break;
-        case MID_FORWARD: go_history(1); break;
-        case MID_HOME:    go(HOME_URL, TRUE); break;
-        case MID_ABOUT:   go("about:new", TRUE); break;
+        case MID_BACK:    navigate_history(-1); break;
+        case MID_FORWARD: navigate_history(1); break;
+        case MID_HOME:    navigate(HOME_URL, TRUE); break;
+        case MID_ABOUT:   navigate("about:new", TRUE); break;
+        case MID_AUTOIMG: auto_images = (item->Flags & CHECKED) != 0; break;
+        case MID_TOOLTEXT:
+            set_toolbar_text((item->Flags & CHECKED) != 0);
+            break;
         default:
             if (id >= MID_DIR && id < MID_DIR + NDIR)
-                go(directory[id - MID_DIR].url, TRUE);
+                navigate(directory[id - MID_DIR].url, TRUE);
             break;
         }
         code = item->NextSelect;
+    }
+}
+
+/* One input event, from the main loop or while loading. */
+static void handle_input(ULONG result, UWORD code)
+{
+    switch (result & WMHI_CLASSMASK) {
+    case WMHI_CLOSEWINDOW:
+        quit_requested = TRUE;
+        stop_requested = TRUE;
+        break;
+
+    case WMHI_GADGETUP:
+        switch (result & WMHI_GADGETMASK) {
+        case GID_URL:
+            if (code != 9 && code != 0x5F)       /* not Tab or Help */
+                go_location_bar();
+            break;
+        case GID_BACK:    navigate_history(-1); break;
+        case GID_FORWARD: navigate_history(1); break;
+        case GID_HOME:    navigate(HOME_URL, TRUE); break;
+        case GID_RELOAD:  navigate(current_url, FALSE); break;
+        case GID_OPEN:    activate_location(); break;
+        case GID_STOP:    stop_requested = TRUE; break;
+        case GID_IMAGES:
+            if (!loading) {
+                page_images_reset_failed(&page);
+                load_images();
+            }
+            break;
+        case GID_SCROLL: {
+            ULONG top = 0;
+            GetAttr(SCROLLER_Top, scroll_gad, &top);
+            scroll_page((long)top, FALSE);
+            break;
+        }
+        }
+        break;
+
+    case WMHI_MOUSEMOVE:
+        mouse_moved();
+        break;
+
+    case WMHI_MOUSEBUTTONS:
+        if (code == SELECTDOWN) {
+            pressed_link = link_under_pointer();
+        } else if (code == SELECTUP) {
+            int link = link_under_pointer();
+            if (link >= 0 && link == pressed_link)
+                follow_link(link);
+            pressed_link = -1;
+        }
+        break;
+
+    case WMHI_MENUPICK:
+        handle_menu(code);
+        break;
+
+    case WMHI_RAWKEY:
+        handle_key(code & WMHI_KEYMASK);
+        break;
+
+    case WMHI_NEWSIZE:
+        refresh_page();
+        draw_boing(FALSE);
+        break;
     }
 }
 
@@ -838,59 +1125,8 @@ static void event_loop(void)
             break;
 
         while (!quit_requested && (result = RA_HandleInput(win_obj, &code)) != WMHI_LASTMSG) {
-            switch (result & WMHI_CLASSMASK) {
-            case WMHI_CLOSEWINDOW:
-                quit_requested = TRUE;
-                break;
-
-            case WMHI_GADGETUP:
-                switch (result & WMHI_GADGETMASK) {
-                case GID_URL:
-                    if (code != 9 && code != 0x5F)   /* not Tab or Help */
-                        go_location_bar();
-                    break;
-                case GID_BACK:    go_history(-1); break;
-                case GID_FORWARD: go_history(1); break;
-                case GID_HOME:    go(HOME_URL, TRUE); break;
-                case GID_RELOAD:  go(current_url, FALSE); break;
-                case GID_OPEN:    activate_location(); break;
-                case GID_SCROLL: {
-                    ULONG top = 0;
-                    GetAttr(SCROLLER_Top, scroll_gad, &top);
-                    scroll_page((long)top, FALSE);
-                    break;
-                }
-                }
-                break;
-
-            case WMHI_MOUSEMOVE:
-                mouse_moved();
-                break;
-
-            case WMHI_MOUSEBUTTONS:
-                if (code == SELECTDOWN) {
-                    pressed_link = link_under_pointer();
-                } else if (code == SELECTUP) {
-                    int link = link_under_pointer();
-                    if (link >= 0 && link == pressed_link)
-                        follow_link(link);
-                    pressed_link = -1;
-                }
-                break;
-
-            case WMHI_MENUPICK:
-                handle_menu(code);
-                break;
-
-            case WMHI_RAWKEY:
-                handle_key(code & WMHI_KEYMASK);
-                break;
-
-            case WMHI_NEWSIZE:
-                refresh_page();
-                draw_boing(FALSE);
-                break;
-            }
+            handle_input(result, code);
+            process_pending();
         }
     }
 }
@@ -918,6 +1154,7 @@ static BOOL open_libs(void)
     /* Optional: without diskfont the screen font is used for everything;
        without a TCP/IP stack only the built-in pages work. */
     DiskfontBase = OpenLibrary((CONST_STRPTR)"diskfont.library", 39);
+    DataTypesBase = OpenLibrary((CONST_STRPTR)"datatypes.library", 39);   /* images */
     SocketBase = OpenLibrary((CONST_STRPTR)"bsdsocket.library", 4);
     return TRUE;
 }
@@ -925,6 +1162,7 @@ static BOOL open_libs(void)
 static void close_libs(void)
 {
     if (SocketBase)    CloseLibrary(SocketBase);
+    if (DataTypesBase) CloseLibrary(DataTypesBase);
     if (DiskfontBase)  CloseLibrary(DiskfontBase);
     if (LabelBase)     CloseLibrary(LabelBase);
     if (FuelGaugeBase) CloseLibrary(FuelGaugeBase);
@@ -989,6 +1227,7 @@ int main(int argc, char **argv)
     draw_boing(FALSE);
 
     go(argc > 1 ? argv[1] : HOME_URL, TRUE);
+    process_pending();
     if (!SocketBase)
         set_status("No TCP/IP stack found. Only built-in pages will work.", NULL);
 

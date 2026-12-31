@@ -47,3 +47,7 @@ clean:
 # Ptr: moves the Amiga pointer and clicks, for scripted tests in WinUAE.
 tools/amiga/Ptr: tools/amiga/ptr.c
 	$(CC) $(CPU) -O2 -noixemul -Wall -o $@ $<
+
+# DTest: checks datatypes picture decoding of a file on the test machine.
+tools/amiga/DTest: tools/amiga/dtest.c
+	$(CC) $(CPU) -O2 -noixemul -Wall -o $@ $<

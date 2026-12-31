@@ -1,3 +1,5 @@
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <exec/types.h>
@@ -5,15 +7,26 @@
 #include <graphics/regions.h>
 #include <graphics/view.h>
 #include <libraries/diskfont.h>
+#include <datatypes/datatypes.h>
+#include <datatypes/datatypesclass.h>
+#include <datatypes/pictureclass.h>
 
 #include <proto/exec.h>
 #include <proto/graphics.h>
 #include <proto/layers.h>
 #include <proto/diskfont.h>
+#include <proto/datatypes.h>
+#include <proto/dos.h>
+#include <clib/alib_protos.h>
+#include <proto/intuition.h>
 
 #include "page.h"
 
 extern struct Library *DiskfontBase;    /* opened in main.c (may be NULL) */
+extern struct Library *DataTypesBase;   /* likewise */
+
+/* Biggest picture we are willing to keep, in pixels (about 3 MB at 8 bits). */
+#define MAX_IMAGE_PIXELS (1600L * 1200L)
 
 /* Netscape 3's defaults were a Times-like proportional font and a Courier-like
    fixed one; both come with AmigaOS. Index: [fixed][size class]. */
@@ -67,6 +80,27 @@ static void measure_metrics(void *ctx, int slot, int *ascent, int *descent)
     struct TextFont *f = pg->fonts[slot];
     *ascent = f->tf_Baseline;
     *descent = f->tf_YSize - f->tf_Baseline;
+}
+
+static PageImage *shown_image(const Page *pg, int image)
+{
+    PageImage *pi;
+    if (image < 0 || image >= pg->nimages)
+        return NULL;
+    pi = &pg->images[image];
+    if (pi->share >= 0)
+        pi = &pg->images[pi->share];
+    return pi->state == IMG_LOADED && pi->bm ? pi : NULL;
+}
+
+static int measure_image(void *ctx, int image, int *w, int *h)
+{
+    PageImage *pi = shown_image((Page *)ctx, image);
+    if (!pi)
+        return 0;
+    *w = pi->w;
+    *h = pi->h;
+    return 1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -143,13 +177,66 @@ int page_init(Page *pg, struct Screen *scr, struct DrawInfo *dri)
     }
     pg->measurer.text_width = measure_width;
     pg->measurer.metrics = measure_metrics;
+    pg->measurer.image_size = measure_image;
     pg->measurer.ctx = pg;
     return 0;
+}
+
+/* Most 3.x picture datatypes can't read from memory, so pictures go
+   through files in T: (normally RAM:T). The datatype may keep its file
+   open, so each file lives as long as its picture. */
+static ULONG tmp_counter;
+static BOOL  memory_ok = TRUE;     /* until a datatype refuses DTST_MEMORY */
+
+static void tmp_name(char *buf, int len, ULONG n)
+{
+    snprintf(buf, (size_t)len, "T:BoingBrowse.%lu.%lu", (unsigned long)(ULONG)FindTask(NULL) & 0xFFFFFF,
+             (unsigned long)n);
+}
+
+static void delete_tmp(ULONG n)
+{
+    char name[48];
+    if (!n)
+        return;
+    tmp_name(name, sizeof(name), n);
+    DeleteFile((CONST_STRPTR)name);
+}
+
+static void free_images(Page *pg)
+{
+    int i;
+    for (i = 0; i < pg->nimages; i++)
+        if (pg->images[i].scaled)
+            FreeBitMap(pg->images[i].scaled);
+    for (i = 0; i < pg->nimages; i++)
+        if (pg->images[i].share < 0) {
+            if (pg->images[i].dto)
+                DisposeDTObject(pg->images[i].dto);
+            delete_tmp(pg->images[i].tmpfile);
+        }
+    free(pg->images);
+    pg->images = NULL;
+    pg->nimages = 0;
+}
+
+static void alloc_images(Page *pg)
+{
+    int i, n = pg->doc ? (int)pg->doc->nimages : 0;
+    if (n <= 0)
+        return;
+    pg->images = calloc((size_t)n, sizeof(PageImage));
+    if (!pg->images)
+        return;
+    pg->nimages = n;
+    for (i = 0; i < n; i++)
+        pg->images[i].share = -1;
 }
 
 void page_free(Page *pg)
 {
     int i;
+    free_images(pg);
     release_pens(pg);
     doc_free(pg->doc);
     pg->doc = NULL;
@@ -162,9 +249,11 @@ void page_free(Page *pg)
 
 void page_set_doc(Page *pg, Doc *doc)
 {
+    free_images(pg);
     release_pens(pg);
     doc_free(pg->doc);
     pg->doc = doc;
+    alloc_images(pg);
     pg->top = 0;
     pg->stale = TRUE;
 }
@@ -237,7 +326,100 @@ static void draw_bullet(struct RastPort *rp, int x, int baseline, int w, int asc
     }
 }
 
-void page_draw(Page *pg, struct Window *win, const struct IBox *box)
+/* Frame of b pixels around a w x h area at (x, y). */
+static void draw_border(struct RastPort *rp, int x, int y, int w, int h, int b, LONG pen)
+{
+    if (b <= 0)
+        return;
+    SetAPen(rp, pen);
+    RectFill(rp, x - b, y - b, x + w + b - 1, y - 1);
+    RectFill(rp, x - b, y + h, x + w + b - 1, y + h + b - 1);
+    RectFill(rp, x - b, y, x - 1, y + h - 1);
+    RectFill(rp, x + w, y, x + w + b - 1, y + h - 1);
+}
+
+/* The picture for this place at w x h: the decoded one, or a scaled copy
+   (the 3.x picture datatypes can't scale, so graphics.library does it). */
+static struct BitMap *picture_at(Page *pg, int image, PageImage *pic, int w, int h)
+{
+    PageImage *here = &pg->images[image];
+    struct BitScaleArgs bsa;
+    struct BitMap *bm;
+
+    if (pic->w == w && pic->h == h)
+        return pic->bm;
+    if (here->scaled && here->sw == w && here->sh == h)
+        return here->scaled;
+    if (here->scaled) {
+        FreeBitMap(here->scaled);
+        here->scaled = NULL;
+    }
+    if ((long)w * h > MAX_IMAGE_PIXELS || w > 4096 || h > 4096)
+        return NULL;
+    bm = AllocBitMap((ULONG)w, (ULONG)h, GetBitMapAttr(pic->bm, BMA_DEPTH), BMF_CLEAR, pic->bm);
+    if (!bm)
+        return NULL;
+    memset(&bsa, 0, sizeof(bsa));
+    bsa.bsa_SrcWidth = (UWORD)pic->w;
+    bsa.bsa_SrcHeight = (UWORD)pic->h;
+    bsa.bsa_XSrcFactor = (UWORD)pic->w;
+    bsa.bsa_YSrcFactor = (UWORD)pic->h;
+    bsa.bsa_XDestFactor = (UWORD)w;
+    bsa.bsa_YDestFactor = (UWORD)h;
+    bsa.bsa_SrcBitMap = pic->bm;
+    bsa.bsa_DestBitMap = bm;
+    BitMapScale(&bsa);
+    here->scaled = bm;
+    here->sw = w;
+    here->sh = h;
+    return bm;
+}
+
+/* A sized image: the picture if loaded, else a sunken frame with the alt text. */
+static void draw_picture(Page *pg, struct RastPort *rp, const DocItem *it, int x, int baseline,
+                         int w, int h, int b, LONG border_pen, LONG text_pen, LONG bg)
+{
+    PageImage *pi = shown_image(pg, it->image);
+    int px = x + b, py = baseline - h - b;
+
+    draw_border(rp, px, py, w, h, b, border_pen);
+    if (pi) {
+        struct BitMap *bm = picture_at(pg, it->image, pi, w, h);
+        int dw, dh;
+        if (!bm)
+            bm = pi->bm;                 /* couldn't scale: show it as it is */
+        dw = bm == pi->bm ? (pi->w < w ? pi->w : w) : w;
+        dh = bm == pi->bm ? (pi->h < h ? pi->h : h) : h;
+        BltBitMapRastPort(bm, 0, 0, rp, px, py, dw, dh, 0xC0);
+        if (dw < w || dh < h) {          /* picture smaller than its box */
+            SetAPen(rp, bg);
+            if (dw < w) RectFill(rp, px + dw, py, px + w - 1, py + h - 1);
+            if (dh < h) RectFill(rp, px, py + dh, px + dw - 1, py + h - 1);
+        }
+        return;
+    }
+    SetAPen(rp, bg);
+    RectFill(rp, px, py, px + w - 1, py + h - 1);
+    if (w >= 4 && h >= 4) {
+        SetAPen(rp, pg->dri->dri_Pens[SHADOWPEN]);
+        Move(rp, px, py + h - 1); Draw(rp, px, py); Draw(rp, px + w - 1, py);
+        SetAPen(rp, pg->dri->dri_Pens[SHINEPEN]);
+        Draw(rp, px + w - 1, py + h - 1); Draw(rp, px + 1, py + h - 1);
+    }
+    if (it->len && w > 8) {
+        struct TextExtent te;
+        struct TextFont *tf = rp->Font;
+        ULONG fit = TextFit(rp, (STRPTR)doc_text(pg->doc, it), (UWORD)(it->len > 255 ? 255 : it->len),
+                            &te, NULL, 1, (UWORD)(w - 6), (UWORD)(h - 2));
+        if (fit && tf->tf_YSize + 4 <= h) {
+            SetAPen(rp, text_pen);
+            Move(rp, px + 3, py + 2 + tf->tf_Baseline);
+            Text(rp, (STRPTR)doc_text(pg->doc, it), (UWORD)fit);
+        }
+    }
+}
+
+static void draw_page(Page *pg, struct Window *win, const struct IBox *box, int only_image)
 {
     struct RastPort *rp = win->RPort;
     struct TextFont *saved_font = rp->Font;
@@ -267,8 +449,10 @@ void page_draw(Page *pg, struct Window *win, const struct IBox *box)
     shine = pg->dri->dri_Pens[SHINEPEN];
     shadow = pg->dri->dri_Pens[SHADOWPEN];
 
-    SetAPen(rp, bg);
-    RectFill(rp, r.MinX, r.MinY, r.MaxX, r.MaxY);
+    if (only_image < 0) {
+        SetAPen(rp, bg);
+        RectFill(rp, r.MinX, r.MinY, r.MaxX, r.MaxY);
+    }
 
     if (doc) {
         SetDrMd(rp, JAM1);
@@ -282,10 +466,33 @@ void page_draw(Page *pg, struct Window *win, const struct IBox *box)
             int slot = layout_font_slot(it);
             int style = it->style & ~ST_UNDERLINE;     /* underlines drawn by hand */
             BOOL underline = (it->style & ST_UNDERLINE) || it->link >= 0;
-            LONG pen = it->color != COLOR_DEFAULT ? pen_for(pg, it->color)
-                     : it->link >= 0 ? link_pen : text_pen;
+            LONG pen;
+            int iw, ih, ib;
+
+            if (only_image >= 0) {
+                PageImage *pi;
+                if (it->type != IT_IMAGE)
+                    continue;
+                pi = &pg->images[it->image];
+                if (it->image != only_image && pi->share != only_image)
+                    continue;
+            }
+            pen = it->color != COLOR_DEFAULT ? pen_for(pg, it->color)
+                : it->link >= 0 ? link_pen : text_pen;
 
             switch (it->type) {
+            case IT_IMAGE:
+                if (slot != cur_slot || style != cur_style) {
+                    set_font(rp, pg, slot, style);
+                    cur_slot = slot;
+                    cur_style = style;
+                }
+                if (layout_image_box(doc, &pg->measurer, it, &iw, &ih, &ib)) {
+                    draw_picture(pg, rp, it, x, baseline, iw, ih, ib, pen, text_pen, bg);
+                    break;
+                }
+                /* size unknown: a framed alt-text box, like a form control */
+                /* fall through */
             case IT_TEXT:
             case IT_BOX:
                 if (slot != cur_slot || style != cur_style) {
@@ -294,7 +501,7 @@ void page_draw(Page *pg, struct Window *win, const struct IBox *box)
                     cur_style = style;
                 }
                 SetAPen(rp, pen);
-                if (it->type == IT_BOX) {
+                if (it->type != IT_TEXT) {
                     struct TextFont *tf = pg->fonts[slot];
                     int y0 = baseline - tf->tf_Baseline - 1;
                     int y1 = baseline + (tf->tf_YSize - tf->tf_Baseline) + 1;
@@ -360,4 +567,193 @@ void page_draw(Page *pg, struct Window *win, const struct IBox *box)
 
     InstallClipRegion(win->WLayer, old);
     DisposeRegion(region);
+}
+
+void page_draw(Page *pg, struct Window *win, const struct IBox *box)
+{
+    draw_page(pg, win, box, -1);
+}
+
+void page_draw_image(Page *pg, struct Window *win, const struct IBox *box, int image)
+{
+    if (pg->doc && image >= 0 && image < pg->nimages)
+        draw_page(pg, win, box, image);
+}
+
+/* ------------------------------------------------------------------ */
+/* Images                                                              */
+
+int page_image_count(const Page *pg)
+{
+    return pg->nimages;
+}
+
+int page_image_state(const Page *pg, int image)
+{
+    if (image < 0 || image >= pg->nimages)
+        return IMG_FAILED;
+    return pg->images[image].state;
+}
+
+int page_images_pending(const Page *pg)
+{
+    int i, n = 0;
+    for (i = 0; i < pg->nimages; i++)
+        if (pg->images[i].state == IMG_PENDING)
+            n++;
+    return n;
+}
+
+void page_images_reset_failed(Page *pg)
+{
+    int i;
+    for (i = 0; i < pg->nimages; i++)
+        if (pg->images[i].state == IMG_FAILED)
+            pg->images[i].state = IMG_PENDING;
+}
+
+/* Does the HTML leave the image's size to the picture itself? */
+static BOOL size_from_picture(const Page *pg, int image)
+{
+    const DocImage *im = &pg->doc->images[image];
+    return im->width <= 0 || im->height <= 0;
+}
+
+void page_image_failed(Page *pg, int image)
+{
+    if (image >= 0 && image < pg->nimages)
+        pg->images[image].state = IMG_FAILED;
+}
+
+void page_image_share(Page *pg, int image, int from)
+{
+    if (image < 0 || image >= pg->nimages || from < 0 || from >= pg->nimages || image == from)
+        return;
+    if (pg->images[from].share >= 0)
+        from = pg->images[from].share;
+    if (pg->images[from].state != IMG_LOADED)
+        return;
+    pg->images[image].share = (short)from;
+    pg->images[image].state = IMG_LOADED;
+    if (size_from_picture(pg, image))
+        pg->stale = TRUE;
+}
+
+int page_image_decode(Page *pg, int image, const void *data, long len)
+{
+    PageImage *pi;
+    Object *o;
+    struct BitMapHeader *bmh = NULL;
+    ULONG *cregs = NULL, ncolors = 0;
+    struct BitMap *bm = NULL;
+    int tw, th;
+    ULONG bg;
+
+    if (image < 0 || image >= pg->nimages || !DataTypesBase || len <= 0)
+        goto fail;
+    pi = &pg->images[image];
+
+    o = NULL;
+    if (memory_ok) {
+        o = NewDTObject(NULL,
+                        DTA_SourceType, DTST_MEMORY,
+                        DTA_SourceAddress, (ULONG)data,
+                        DTA_SourceSize, (ULONG)len,
+                        DTA_GroupID, GID_PICTURE,
+                        PDTA_Remap, TRUE,
+                        PDTA_Screen, (ULONG)pg->screen,
+                        PDTA_DestMode, PMODE_V43,
+                        PDTA_UseFriendBitMap, TRUE,
+                        PDTA_FreeSourceBitMap, TRUE,
+                        OBP_Precision, PRECISION_IMAGE,
+                        TAG_END);
+        if (!o)
+            memory_ok = FALSE;
+    }
+    if (!o) {
+        char name[48];
+        BPTR fh;
+        LONG wrote;
+
+        pi->tmpfile = ++tmp_counter;
+        tmp_name(name, sizeof(name), pi->tmpfile);
+        fh = Open((CONST_STRPTR)name, MODE_NEWFILE);
+        if (!fh)
+            goto fail;
+        wrote = Write(fh, (APTR)data, len);
+        Close(fh);
+        if (wrote == len)
+            o = NewDTObject((APTR)name,
+                            DTA_SourceType, DTST_FILE,
+                            DTA_GroupID, GID_PICTURE,
+                            PDTA_Remap, TRUE,
+                            PDTA_Screen, (ULONG)pg->screen,
+                            PDTA_DestMode, PMODE_V43,
+                            PDTA_UseFriendBitMap, TRUE,
+                            PDTA_FreeSourceBitMap, TRUE,
+                            OBP_Precision, PRECISION_IMAGE,
+                            TAG_END);
+        if (!o)
+            goto fail;
+    }
+
+    GetDTAttrs(o, PDTA_BitMapHeader, (ULONG)&bmh,
+                  PDTA_CRegs, (ULONG)&cregs,
+                  PDTA_NumColors, (ULONG)&ncolors,
+                  TAG_END);
+    if (!bmh || bmh->bmh_Width == 0 || bmh->bmh_Height == 0) {
+        DisposeDTObject(o);
+        goto fail;
+    }
+
+    tw = bmh->bmh_Width;
+    th = bmh->bmh_Height;
+    if ((long)tw * th > MAX_IMAGE_PIXELS) {
+        DisposeDTObject(o);
+        goto fail;
+    }
+
+    /* A transparent colour becomes the page background: we have no
+       background pictures yet, so this looks the same as a real mask. */
+    bg = pg->doc->bgcolor != COLOR_DEFAULT ? pg->doc->bgcolor : DEFAULT_BG;
+    if (bmh->bmh_Masking == mskHasTransparentColor && cregs && bmh->bmh_Transparent < ncolors) {
+        ULONG *c = cregs + 3 * bmh->bmh_Transparent;
+        c[0] = ((bg >> 16) & 0xFF) * 0x01010101UL;
+        c[1] = ((bg >> 8) & 0xFF) * 0x01010101UL;
+        c[2] = (bg & 0xFF) * 0x01010101UL;
+    }
+
+    if (!DoMethod(o, DTM_PROCLAYOUT, 0UL, 1UL)) {
+        DisposeDTObject(o);
+        goto fail;
+    }
+    GetDTAttrs(o, PDTA_DestBitMap, (ULONG)&bm, TAG_END);
+    if (!bm)
+        GetDTAttrs(o, PDTA_BitMap, (ULONG)&bm, TAG_END);
+    if (!bm) {
+        DisposeDTObject(o);
+        goto fail;
+    }
+
+    pi->dto = o;
+    pi->bm = bm;
+    pi->w = (int)GetBitMapAttr(bm, BMA_WIDTH);
+    pi->h = (int)GetBitMapAttr(bm, BMA_HEIGHT);
+    /* The bitmap may be wider than the picture (row alignment). */
+    if (pi->w > tw)
+        pi->w = tw;
+    if (pi->h > th)
+        pi->h = th;
+    pi->state = IMG_LOADED;
+    if (size_from_picture(pg, image))
+        pg->stale = TRUE;
+    return 0;
+
+fail:
+    if (image >= 0 && image < pg->nimages) {
+        delete_tmp(pg->images[image].tmpfile);
+        pg->images[image].tmpfile = 0;
+    }
+    page_image_failed(pg, image);
+    return -1;
 }

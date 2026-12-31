@@ -30,6 +30,10 @@ static const char *flat(const Doc *d)
         case IT_BOX:
             n += snprintf(buf + n, sizeof(buf) - (size_t)n, "%s[%s]", it->space ? " " : "", doc_text(d, it));
             break;
+        case IT_IMAGE:
+            n += snprintf(buf + n, sizeof(buf) - (size_t)n, "%s{%s%s%s}", it->space ? " " : "",
+                          doc_text(d, it), it->len ? " " : "", doc_image_src(d, it->image));
+            break;
         case IT_BREAK:  n += snprintf(buf + n, sizeof(buf) - (size_t)n, "|"); break;
         case IT_BLOCK:  n += snprintf(buf + n, sizeof(buf) - (size_t)n, "/"); break;
         case IT_HR:     n += snprintf(buf + n, sizeof(buf) - (size_t)n, "="); break;
@@ -71,7 +75,92 @@ static void fake_metrics(void *ctx, int slot, int *a, int *d)
     *d = 3;
 }
 
-static const Measurer fake = { fake_width, fake_metrics, NULL };
+static const Measurer fake = { fake_width, fake_metrics, NULL, NULL };
+
+/* Fake decoder: image 0 is "loaded" at 100x50, the rest are not. */
+static int fake_image(void *ctx, int image, int *w, int *h)
+{
+    (void)ctx;
+    if (image != 0)
+        return 0;
+    *w = 100;
+    *h = 50;
+    return 1;
+}
+
+static const Measurer fake_img = { fake_width, fake_metrics, fake_image, NULL };
+
+static void test_images(void)
+{
+    Layout lo;
+    Doc *d;
+    const char *h;
+
+    memset(&lo, 0, sizeof(lo));
+
+    /* attributes parsed; percentages ignored */
+    h = "<img src=a.gif width=40 height=\"30\" border=0><img src=b.gif width=50% height=7>";
+    d = doc_from_html(h, (long)strlen(h));
+    CHECK(d->nimages == 2);
+    if (d->nimages == 2) {
+        CHECK(d->images[0].width == 40 && d->images[0].height == 30 && d->images[0].border == 0);
+        CHECK(d->images[1].width == 0 && d->images[1].height == 7 && d->images[1].border == -1);
+    }
+    doc_free(d);
+
+    /* sized by attributes, not loaded: a 40x30 picture alone on its line */
+    h = "<img src=a.gif width=40 height=30>";
+    d = doc_from_html(h, (long)strlen(h));
+    CHECK(layout_run(&lo, d, &fake, 300) == 0);
+    CHECK(lo.nfrags == 1);
+    if (lo.nfrags == 1) {
+        CHECK(lo.frags[0].w == 40);
+        CHECK(lo.frags[0].height == 31);
+        CHECK(lo.frags[0].baseline == 30);
+    }
+    doc_free(d);
+
+    /* unknown size: alt box ("Logo" = 32 px + frame), or a small box */
+    h = "<img src=a.gif alt=Logo> <img src=b.gif>";
+    d = doc_from_html(h, (long)strlen(h));
+    layout_run(&lo, d, &fake, 300);
+    CHECK(lo.nfrags == 2);
+    if (lo.nfrags == 2) {
+        CHECK(lo.frags[0].w == 32 + 2 * BOX_PAD + 2);
+        CHECK(lo.frags[1].w == IMAGE_PLACEHOLDER_W + 2 * BOX_PAD + 2);
+    }
+    doc_free(d);
+
+    /* decoded size used when the HTML gives none; one side scales the other */
+    h = "<img src=a.gif> <img src=b.gif width=10 height=10>";
+    d = doc_from_html(h, (long)strlen(h));
+    layout_run(&lo, d, &fake_img, 300);
+    CHECK(lo.nfrags == 2 && lo.frags[0].w == 100 && lo.frags[0].height == 51);
+    doc_free(d);
+    h = "<img src=a.gif width=50>";
+    d = doc_from_html(h, (long)strlen(h));
+    layout_run(&lo, d, &fake_img, 300);
+    CHECK(lo.nfrags == 1 && lo.frags[0].w == 50 && lo.frags[0].height == 26);
+    doc_free(d);
+
+    /* a linked image gets a 2 px border unless border= says otherwise;
+       text beside it shares its baseline */
+    h = "<a href=x><img src=b.gif width=40 height=30></a> hi <a href=y><img src=c.gif width=8 height=8 border=0></a>";
+    d = doc_from_html(h, (long)strlen(h));
+    layout_run(&lo, d, &fake, 300);
+    CHECK(lo.nfrags == 3);
+    if (lo.nfrags == 3) {
+        CHECK(lo.frags[0].w == 44);
+        CHECK(lo.frags[0].baseline == 34);
+        CHECK(lo.frags[1].baseline == 34);
+        CHECK(lo.frags[0].height == 34 + 3 + 1);
+        CHECK(lo.frags[2].w == 8);
+        CHECK(layout_hit(&lo, lo.frags[0].x + 5, lo.frags[0].top + 5) == 0);
+    }
+    doc_free(d);
+
+    layout_free(&lo);
+}
 
 static void test_parser(void)
 {
@@ -103,7 +192,9 @@ static void test_parser(void)
     CHECK_STR(parse_flat("<ol start=3><li>x<li>y</ol>"), "*3. x/*4. y/");
     CHECK_STR(parse_flat("a<hr>b"), "a/=/b");
     CHECK_STR(parse_flat("<pre>\n  x\ty\n z</pre>"), "  x     y| z/");   /* no gap at the top */
-    CHECK_STR(parse_flat("<img src=a.gif alt=\"Logo\"> <img src=s.gif alt=\"\"> <img src=b.gif>"), "[Logo] [Image]");
+    CHECK_STR(parse_flat("<img src=a.gif alt=\"Logo\"> <img src=s.gif alt=\"\"> <img src=b.gif>"),
+              "{Logo a.gif} {s.gif} {b.gif}");
+    CHECK_STR(parse_flat("<img alt=\"No source\"> <img> x"), "[No source] [Image] x");
     CHECK_STR(parse_flat("<input type=hidden name=q><input type=submit value=Go>"), "[Go]");
     CHECK_STR(parse_flat("<input name=q size=5>"), "[     ]");
 
@@ -229,6 +320,7 @@ static void test_layout(void)
 
 int main(void)
 {
+    test_images();
     test_parser();
     test_layout();
     printf("html/layout: %d checks, %d failed\n", checks, failures);

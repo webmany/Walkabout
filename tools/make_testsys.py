@@ -209,11 +209,12 @@ def main():
     with open(ci_path(sys_dir, "S/AUX-Startup"), "w") as f:
         f.write(AUX_STARTUP)
 
-    # Workbench on PAL high-res interlaced 640x512, 16 colours.
+    # Workbench on PAL high-res interlaced 640x512, 256 colours (AGA), so web
+    # pictures can be shown in reasonable colour.
     envarc_sys = ci_path(sys_dir, "Prefs/Env-Archive/Sys")
     os.makedirs(envarc_sys, exist_ok=True)
     with open(os.path.join(envarc_sys, "screenmode.prefs"), "wb") as f:
-        f.write(screenmode_prefs(0x00029004, 640, 512, 4))
+        f.write(screenmode_prefs(0x00029004, 640, 512, 8))
 
     shutil.rmtree(work)
     print(f"Done: {sys_dir}")

@@ -2,6 +2,8 @@
  *
  *   Ptr X Y            move the pointer to (X, Y) on the front screen
  *   Ptr X Y CLICK      move there and click the left button
+ *   Ptr X Y RDOWN      move there and press the right (menu) button
+ *   Ptr X Y RUP        move there and release it (picks a menu item)
  *
  * Events go through input.device, so programs see them exactly like
  * real mouse input.
@@ -51,7 +53,7 @@ int main(int argc, char **argv)
     int rc = RETURN_FAIL;
 
     if (argc < 3) {
-        printf("Usage: Ptr X Y [CLICK]\n");
+        printf("Usage: Ptr X Y [CLICK|RDOWN|RUP]\n");
         return RETURN_ERROR;
     }
     if (!(port = CreateMsgPort()))
@@ -70,11 +72,18 @@ int main(int argc, char **argv)
             ev.ie_EventAddress = &pp;
             send(io, &ev);
 
-            if (argc > 3 && (argv[3][0] == 'c' || argv[3][0] == 'C')) {
+            if (argc > 3) {
+                char a = argv[3][0] | 0x20, b = argv[3][1] | 0x20;
                 Delay(5);
-                button(io, IECODE_LBUTTON);
-                Delay(5);
-                button(io, IECODE_LBUTTON | IECODE_UP_PREFIX);
+                if (a == 'c') {
+                    button(io, IECODE_LBUTTON);
+                    Delay(5);
+                    button(io, IECODE_LBUTTON | IECODE_UP_PREFIX);
+                } else if (a == 'r' && b == 'd') {
+                    button(io, IECODE_RBUTTON);
+                } else if (a == 'r' && b == 'u') {
+                    button(io, IECODE_RBUTTON | IECODE_UP_PREFIX);
+                }
             }
             CloseDevice((struct IORequest *)io);
             rc = RETURN_OK;

@@ -13,6 +13,8 @@ typedef struct {
     int  (*text_width)(void *ctx, int slot, int style, const char *s, int len);
     /* Ascent (baseline and above) and descent (below) of a font slot. */
     void (*metrics)(void *ctx, int slot, int *ascent, int *descent);
+    /* Size of a decoded image; 0 if not loaded (yet). May be NULL. */
+    int  (*image_size)(void *ctx, int image, int *w, int *h);
     void *ctx;
 } Measurer;
 
@@ -36,6 +38,14 @@ typedef struct {
 #define BOX_PAD        3   /* padding inside IT_BOX frames */
 
 int  layout_font_slot(const DocItem *it);
+
+/* Picture size of an IT_IMAGE item: from the HTML attributes, completed by
+   the decoded size. Returns 0 if the size is unknown, in which case the
+   image is shown as a framed alt-text box. *border gets the border width. */
+int  layout_image_box(const Doc *doc, const Measurer *m, const DocItem *it,
+                      int *w, int *h, int *border);
+
+#define IMAGE_PLACEHOLDER_W 16   /* alt box width when there is no alt text */
 
 /* Lay out doc for the given width. Returns 0 on success. */
 int  layout_run(Layout *lo, const Doc *doc, const Measurer *m, int width);

@@ -3,6 +3,7 @@
 
 #include <exec/types.h>
 #include <intuition/intuition.h>
+#include <intuition/classusr.h>
 #include <intuition/screens.h>
 #include <graphics/rastport.h>
 #include <graphics/text.h>
@@ -14,6 +15,19 @@
    colour pens, and draws the visible part into the window. */
 
 #define PAGE_MAX_PENS 32
+
+enum { IMG_PENDING, IMG_LOADED, IMG_FAILED };
+
+typedef struct {
+    UBYTE  state;            /* IMG_ */
+    short  share;            /* index of the image whose picture we show, or -1 */
+    Object *dto;             /* datatype object (owns bitmap and pens) */
+    struct BitMap *bm;
+    int    w, h;             /* size of bm */
+    ULONG  tmpfile;          /* number of its T: file, 0 if none */
+    struct BitMap *scaled;   /* this place's copy at another size, or NULL */
+    int    sw, sh;           /* size of scaled */
+} PageImage;
 
 typedef struct {
     struct Screen   *screen;
@@ -31,6 +45,9 @@ typedef struct {
 
     struct { ULONG rgb; LONG pen; } pens[PAGE_MAX_PENS];
     int      npens;
+
+    PageImage *images;                     /* one per doc->images entry */
+    int      nimages;
 } Page;
 
 int   page_init(Page *pg, struct Screen *scr, struct DrawInfo *dri);
@@ -43,6 +60,9 @@ void  page_set_doc(Page *pg, Doc *doc);
 void  page_layout(Page *pg, int width);
 
 void  page_draw(Page *pg, struct Window *win, const struct IBox *box);
+/* Redraw only the places showing this image (after it has loaded, when
+   the layout did not change). */
+void  page_draw_image(Page *pg, struct Window *win, const struct IBox *box, int image);
 
 /* Clamp and set the scroll position. TRUE if it changed. */
 BOOL  page_scroll_to(Page *pg, long top, int view_height);
@@ -51,5 +71,18 @@ long  page_height(const Page *pg);
 
 /* Link under a window point inside box, or -1. */
 int   page_link_at(const Page *pg, const struct IBox *box, int mx, int my);
+
+/* Images. Decoding needs datatypes.library (DataTypesBase may be NULL). */
+int   page_image_count(const Page *pg);
+int   page_image_state(const Page *pg, int image);
+int   page_images_pending(const Page *pg);    /* how many not loaded yet */
+/* Decode a downloaded picture. Returns 0 on success. On success or failure
+   the page may need a new layout (page_layout notices). */
+int   page_image_decode(Page *pg, int image, const void *data, long len);
+void  page_image_failed(Page *pg, int image);
+/* Show image 'from' (already loaded) for 'image' too: same address. */
+void  page_image_share(Page *pg, int image, int from);
+/* Mark every image as not loaded again (for the Images button). */
+void  page_images_reset_failed(Page *pg);
 
 #endif

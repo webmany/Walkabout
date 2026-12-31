@@ -206,6 +206,69 @@ static void add_box(Parser *p, const char *text)
     p->at_line_start = 0;
 }
 
+static int get_attr(const char *a, int alen, const char *want, char *out, int outlen);
+static void collapse_spaces(char *s);
+
+/* A size attribute in pixels; percentages and junk give 0. */
+static int pixel_attr(const char *a, int alen, const char *name)
+{
+    char v[16];
+    int n = 0;
+    const char *q;
+    if (!get_attr(a, alen, name, v, sizeof(v)))
+        return 0;
+    for (q = v; *q == ' '; q++)
+        ;
+    while (*q >= '0' && *q <= '9' && n < 10000)
+        n = n * 10 + (*q++ - '0');
+    if (*q == '%' || n > 4096)
+        return 0;
+    return n;
+}
+
+static void add_image(Parser *p, const char *a, int alen)
+{
+    Doc *d = p->doc;
+    char src[URL_MAX_ATTR], alt[256], v[16];
+    DocItem *it;
+    DocImage *im;
+    int has_alt = get_attr(a, alen, "alt", alt, sizeof(alt));
+
+    if (has_alt)
+        collapse_spaces(alt);
+    if (!get_attr(a, alen, "src", src, sizeof(src)) || !src[0] || d->nimages >= DOC_MAX_IMAGES) {
+        /* Nothing to load: show the alt text as before. */
+        if (!has_alt)
+            add_box(p, "Image");
+        else if (alt[0])
+            add_box(p, alt);
+        return;
+    }
+    if (d->nimages == d->images_cap) {
+        long ncap = d->images_cap ? d->images_cap * 2 : 16;
+        DocImage *ni = realloc(d->images, (size_t)ncap * sizeof(DocImage));
+        if (!ni) {
+            p->failed = 1;
+            return;
+        }
+        d->images = ni;
+        d->images_cap = ncap;
+    }
+    flush_word(p);
+    it = add_item(p, IT_IMAGE, has_alt ? alt : NULL, has_alt ? (long)strlen(alt) : 0);
+    if (!it)
+        return;
+    it->space = (unsigned char)(p->pending_space && !p->at_line_start);
+    it->image = (short)d->nimages;
+    im = &d->images[d->nimages++];
+    im->src = pool_add(p, src, (long)strlen(src));
+    im->width = (short)pixel_attr(a, alen, "width");
+    im->height = (short)pixel_attr(a, alen, "height");
+    im->border = get_attr(a, alen, "border", v, sizeof(v)) ? (short)pixel_attr(a, alen, "border") : -1;
+    p->pending_space = 0;
+    p->at_line_start = 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* Entities                                                            */
 
@@ -762,13 +825,7 @@ static const char *handle_tag(Parser *p, const char *name, int closing,
 
     /* Replaced elements */
     } else if (name_is(name, "img") && !closing) {
-        if (get_attr(a, alen, "alt", v, sizeof(v))) {
-            collapse_spaces(v);
-            if (v[0])
-                add_box(p, v);
-        } else {
-            add_box(p, "Image");
-        }
+        add_image(p, a, alen);
     } else if (name_is(name, "input") && !closing) {
         input_box(p, a, alen);
 
@@ -956,6 +1013,7 @@ void doc_free(Doc *doc)
     free(doc->items);
     free(doc->pool);
     free(doc->links);
+    free(doc->images);
     free(doc);
 }
 
@@ -969,6 +1027,13 @@ const char *doc_link(const Doc *doc, int link)
     if (link < 0 || link >= doc->nlinks)
         return NULL;
     return doc->pool + doc->links[link];
+}
+
+const char *doc_image_src(const Doc *doc, int image)
+{
+    if (image < 0 || image >= doc->nimages)
+        return NULL;
+    return doc->pool + doc->images[image].src;
 }
 
 const char *doc_base(const Doc *doc)

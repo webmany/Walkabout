@@ -3,3 +3,5 @@ build/
 *.o
 *.uaem
 tools/amiga/Ptr
+tools/amiga/DTest
+__pycache__/

@@ -12,7 +12,8 @@ enum {
     IT_BLOCK,     /* block boundary; 'space' = gap in half lines */
     IT_HR,        /* horizontal rule */
     IT_BULLET,    /* list marker: text "3." for <ol>, empty for <ul> */
-    IT_BOX        /* image or form control placeholder, drawn framed */
+    IT_BOX,       /* form control (or image without src), drawn framed */
+    IT_IMAGE      /* <img>: 'image' indexes doc->images; text is the alt text */
 };
 
 /* style bits */
@@ -37,9 +38,18 @@ typedef struct {
     unsigned char space;    /* TEXT/BOX: a space comes before it;
                                BLOCK: gap in half lines; BULLET: list depth */
     short link;             /* index into the link table, or -1 */
+    short image;            /* IT_IMAGE: index into doc->images */
     unsigned long color;    /* 0xRRGGBB or COLOR_DEFAULT */
     long text, len;         /* text in the pool */
 } DocItem;
+
+typedef struct {
+    long  src;              /* pool offset of the src attribute */
+    short width, height;    /* from the HTML, 0 if not given */
+    short border;           /* border= in pixels, or -1 if not given */
+} DocImage;
+
+#define DOC_MAX_IMAGES 1000
 
 typedef struct {
     DocItem *items;
@@ -48,6 +58,8 @@ typedef struct {
     long pool_len, pool_cap;
     long *links;            /* pool offsets of NUL-terminated hrefs */
     long nlinks, links_cap;
+    DocImage *images;
+    long nimages, images_cap;
     long base;              /* pool offset of <base href>, or -1 */
     char title[128];
     unsigned long bgcolor, text_color, link_color;   /* or COLOR_DEFAULT */
@@ -64,6 +76,7 @@ void doc_free(Doc *doc);
 const char *doc_text(const Doc *doc, const DocItem *it);
 const char *doc_link(const Doc *doc, int link);
 const char *doc_base(const Doc *doc);   /* NULL if none */
+const char *doc_image_src(const Doc *doc, int image);
 
 /* Parse "#rrggbb", "rrggbb" or a colour name. COLOR_DEFAULT if unknown. */
 unsigned long html_parse_color(const char *s);

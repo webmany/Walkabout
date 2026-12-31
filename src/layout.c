@@ -8,6 +8,32 @@ int layout_font_slot(const DocItem *it)
     return ((it->style & ST_FIXED) ? SZ_COUNT : 0) + it->size;
 }
 
+int layout_image_box(const Doc *doc, const Measurer *m, const DocItem *it,
+                     int *w, int *h, int *border)
+{
+    const DocImage *im = &doc->images[it->image];
+    int W = im->width, H = im->height, nw = 0, nh = 0;
+
+    *border = im->border >= 0 ? im->border : (it->link >= 0 ? 2 : 0);
+    if (*border > 20)
+        *border = 20;
+    if (m->image_size && m->image_size(m->ctx, it->image, &nw, &nh) && nw > 0 && nh > 0) {
+        if (!W && !H) {
+            W = nw;
+            H = nh;
+        } else if (!W) {
+            W = (int)((long)nw * H / nh);
+        } else if (!H) {
+            H = (int)((long)nh * W / nw);
+        }
+    }
+    if (W <= 0 || H <= 0)
+        return 0;
+    *w = W;
+    *h = H;
+    return 1;
+}
+
 typedef struct {
     Layout *lo;
     const Doc *doc;
@@ -109,7 +135,18 @@ static void finish_line(State *s)
 
 static int item_width(State *s, const DocItem *it)
 {
-    int w = s->m->text_width(s->m->ctx, layout_font_slot(it), it->style,
+    int w;
+    if (it->type == IT_IMAGE) {
+        int iw, ih, b;
+        if (layout_image_box(s->doc, s->m, it, &iw, &ih, &b))
+            return iw + 2 * b;
+        w = s->m->text_width(s->m->ctx, layout_font_slot(it), it->style,
+                             doc_text(s->doc, it), (int)it->len);
+        if (w < IMAGE_PLACEHOLDER_W)
+            w = IMAGE_PLACEHOLDER_W;
+        return w + 2 * BOX_PAD + 2;
+    }
+    w = s->m->text_width(s->m->ctx, layout_font_slot(it), it->style,
                              doc_text(s->doc, it), (int)it->len);
     if (it->type == IT_BOX)
         w += 2 * BOX_PAD + 2;
@@ -129,7 +166,8 @@ static long place_group(State *s, long i)
         gw += item_width(s, &doc->items[j]);
         j++;
     } while (j < doc->nitems &&
-             (doc->items[j].type == IT_TEXT || doc->items[j].type == IT_BOX) &&
+             (doc->items[j].type == IT_TEXT || doc->items[j].type == IT_BOX ||
+              doc->items[j].type == IT_IMAGE) &&
              doc->items[j].space == 0);
 
     if (s->line_open && s->line_words && first->space)
@@ -147,9 +185,22 @@ static long place_group(State *s, long i)
         int w = item_width(s, it);
         if (add_frag(s, k, s->x, w) != 0)
             return doc->nitems;
-        use_font(s, layout_font_slot(it));
-        if (it->type == IT_BOX && s->desc < BOX_PAD)
-            s->desc = BOX_PAD;          /* room for the frame */
+        if (it->type == IT_IMAGE) {
+            int iw, ih, b;
+            if (layout_image_box(doc, s->m, it, &iw, &ih, &b)) {
+                /* Sits on the baseline; no font needed for a line of images. */
+                if (ih + 2 * b > s->asc)
+                    s->asc = ih + 2 * b;
+            } else {
+                use_font(s, layout_font_slot(it));
+                if (s->desc < BOX_PAD)
+                    s->desc = BOX_PAD;
+            }
+        } else {
+            use_font(s, layout_font_slot(it));
+            if (it->type == IT_BOX && s->desc < BOX_PAD)
+                s->desc = BOX_PAD;      /* room for the frame */
+        }
         s->x += w;
         s->line_words++;
     }
@@ -182,6 +233,7 @@ int layout_run(Layout *lo, const Doc *doc, const Measurer *m, int width)
         switch (it->type) {
         case IT_TEXT:
         case IT_BOX:
+        case IT_IMAGE:
             i = place_group(&s, i);
             continue;
 
