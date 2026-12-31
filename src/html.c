@@ -21,6 +21,7 @@ typedef struct {
     char tag[16];
     char id[32];
     char classes[96];
+    char attrs[160];             /* its attributes as written (cut short), for [attr] selectors */
     unsigned char in_hidden;     /* it, or one around it, is not shown */
     unsigned char own_hidden;    /* it made the page hidden from here */
     unsigned char skip;          /* its tags aren't acted on (display: inline on a block) */
@@ -1731,6 +1732,7 @@ static void style_for(Parser *p, const char *tag, const char *a, int alen, Elem 
     char v[8];
 
     e->id[0] = e->classes[0] = '\0';
+    snprintf(e->attrs, sizeof(e->attrs), "%.*s", alen < (int)sizeof(e->attrs) - 1 ? alen : (int)sizeof(e->attrs) - 1, a);
     has_style = p->view_width > 0 && get_attr(a, alen, "style", style, sizeof(style));
     if (!p->css && !has_style) {
         css_style_init(st);
@@ -1741,10 +1743,14 @@ static void style_for(Parser *p, const char *tag, const char *a, int alen, Elem 
             chain[n].tag = p->elems[i].tag;
             chain[n].id = p->elems[i].id[0] ? p->elems[i].id : NULL;
             chain[n].classes = p->elems[i].classes[0] ? p->elems[i].classes : NULL;
+            chain[n].attrs = p->elems[i].attrs;
+            chain[n].attrs_len = (int)strlen(p->elems[i].attrs);
         }
         chain[n].tag = tag;
         chain[n].id = e->id[0] ? e->id : NULL;
         chain[n].classes = e->classes[0] ? e->classes : NULL;
+        chain[n].attrs = a;
+        chain[n].attrs_len = alen;
         css_compute(p->css, chain, n + 1, has_style ? style : NULL, st);
     }
     if (get_attr(a, alen, "hidden", v, sizeof(v)))

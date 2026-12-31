@@ -8,6 +8,7 @@
 
 #define MAX_COMPOUNDS 8
 #define MAX_CLASSES   4
+#define MAX_ATTRS     3
 #define HASH_SIZE     1024
 #define MAX_MATCHES   512
 #define IMPORTANT     100000000L
@@ -18,6 +19,11 @@ typedef struct {
     unsigned char ncls;
     unsigned char comb;         /* how the compound to its left relates: 1 ancestor, 2 parent */
     unsigned char root;         /* :root */
+    unsigned char nattr;
+    struct {
+        long name, value;       /* pool offsets; value -1 for [name] */
+        char op;                /* 0 (present), '=', '~', '^', '$', '*', '|' */
+    } attr[MAX_ATTRS];
 } Compound;
 
 typedef struct {
@@ -602,7 +608,7 @@ static int add_selector(CssSheet *sh, const char *s, const char *e, int decl, lo
         }
         if (s >= e)
             return 0;
-        if (*s == '+' || *s == '~' || *s == '[' || *s == '|')
+        if (*s == '+' || *s == '~' || *s == '|')
             return 0;
         if (n == MAX_COMPOUNDS)
             return 0;
@@ -611,6 +617,7 @@ static int add_selector(CssSheet *sh, const char *s, const char *e, int decl, lo
         cp->ncls = 0;
         cp->comb = 0;
         cp->root = 0;
+        cp->nattr = 0;
         if (n > 0)
             c[n - 1].comb = (unsigned char)(comb ? comb : 1);
         comb = 0;
@@ -625,8 +632,59 @@ static int add_selector(CssSheet *sh, const char *s, const char *e, int decl, lo
             any = 1;
         }
         while (s < e && (*s == '.' || *s == '#' || *s == ':' || *s == '[')) {
-            if (*s == '[')
-                return 0;
+            if (*s == '[') {
+                /* [name], [name=value], [name~=value]... */
+                const char *t, *ns, *ne, *v = NULL, *ve = NULL;
+                char op = 0;
+                if (cp->nattr == MAX_ATTRS)
+                    return 0;
+                ns = skip_ws(s + 1, e);
+                ne = ident_end(ns, e);
+                if (ne == ns)
+                    return 0;
+                t = skip_ws(ne, e);
+                if (t < e && *t == '=') {
+                    op = '=';
+                    t++;
+                } else if (t + 1 < e && t[1] == '=' && (*t == '~' || *t == '^' || *t == '$' ||
+                                                      *t == '*' || *t == '|')) {
+                    op = *t;
+                    t += 2;
+                } else if (t >= e || *t != ']') {
+                    return 0;
+                }
+                if (op) {
+                    t = skip_ws(t, e);
+                    if (t < e && (*t == '"' || *t == '\'')) {
+                        char q = *t++;
+                        v = t;
+                        while (t < e && *t != q)
+                            t++;
+                        if (t >= e)
+                            return 0;
+                        ve = t++;
+                    } else {
+                        v = t;
+                        t = ident_end(t, e);
+                        ve = t;
+                        if (v == ve)
+                            return 0;
+                    }
+                    t = skip_ws(t, e);
+                    if (t < e && (*t == 'i' || *t == 'I' || *t == 's' || *t == 'S'))
+                        t = skip_ws(t + 1, e);   /* case flag: values compared as written */
+                }
+                if (t >= e || *t != ']')
+                    return 0;
+                cp->attr[cp->nattr].name = pool_add(sh, ns, (int)(ne - ns), 1);
+                cp->attr[cp->nattr].value = op ? pool_add(sh, v, (int)(ve - v), 0) : -1;
+                cp->attr[cp->nattr].op = op;
+                cp->nattr++;
+                classes++;
+                s = t + 1;
+                any = 1;
+                continue;
+            }
             if (*s == '.' || *s == '#') {
                 char k = *s++;
                 const char *t = ident_end(s, e);
@@ -889,9 +947,102 @@ static int has_class(const char *classes, const char *name)
     return 0;
 }
 
+/* The value of attribute 'name' in an element's attribute text: 1 and
+   the value in buf (empty for a bare name), or 0 if it isn't there. */
+static int elem_attr(const CssElem *el, const char *name, char *buf, int size)
+{
+    const char *s = el->attrs, *e;
+    size_t nl = strlen(name);
+    if (!s)
+        return 0;
+    e = s + el->attrs_len;
+    while (s < e) {
+        const char *ns, *ne, *v = s, *ve = s;
+        while (s < e && (is_space((unsigned char)*s) || *s == '/'))
+            s++;
+        ns = s;
+        while (s < e && !is_space((unsigned char)*s) && *s != '=' && *s != '/' && *s != '>')
+            s++;
+        ne = s;
+        if (ne == ns) {
+            s++;
+            continue;
+        }
+        while (s < e && is_space((unsigned char)*s))
+            s++;
+        if (s < e && *s == '=') {
+            s++;
+            while (s < e && is_space((unsigned char)*s))
+                s++;
+            if (s < e && (*s == '"' || *s == '\'')) {
+                char q = *s++;
+                v = s;
+                while (s < e && *s != q)
+                    s++;
+                ve = s;
+                if (s < e)
+                    s++;
+            } else {
+                v = s;
+                while (s < e && !is_space((unsigned char)*s) && *s != '>')
+                    s++;
+                ve = s;
+            }
+        }
+        if ((size_t)(ne - ns) == nl && ci_eq_n(ns, name, (int)nl)) {
+            int n = (int)(ve - v) < size - 1 ? (int)(ve - v) : size - 1;
+            memcpy(buf, v, (size_t)n);
+            buf[n] = '\0';
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int attr_matches(const CssElem *el, const char *name, char op, const char *want)
+{
+    static char v[512];
+    size_t vl, wl;
+    if (!elem_attr(el, name, v, sizeof(v)))
+        return 0;
+    if (!op)
+        return 1;
+    vl = strlen(v);
+    wl = strlen(want);
+    switch (op) {
+    case '=': return strcmp(v, want) == 0;
+    case '^': return wl > 0 && strncmp(v, want, wl) == 0;
+    case '$': return wl > 0 && vl >= wl && strcmp(v + vl - wl, want) == 0;
+    case '*': return wl > 0 && strstr(v, want) != NULL;
+    case '|': return strcmp(v, want) == 0 || (strncmp(v, want, wl) == 0 && v[wl] == '-');
+    case '~': {
+        const char *p = v;
+        if (!wl)
+            return 0;
+        while (*p) {
+            const char *q;
+            while (*p && is_space((unsigned char)*p))
+                p++;
+            q = p;
+            while (*q && !is_space((unsigned char)*q))
+                q++;
+            if ((size_t)(q - p) == wl && strncmp(p, want, wl) == 0)
+                return 1;
+            p = q;
+        }
+        return 0;
+    }
+    }
+    return 0;
+}
+
 static int match_compound(const CssSheet *sh, const Compound *c, const CssElem *el)
 {
     int i;
+    for (i = 0; i < c->nattr; i++)
+        if (!attr_matches(el, sh->pool + c->attr[i].name, c->attr[i].op,
+                          c->attr[i].value >= 0 ? sh->pool + c->attr[i].value : ""))
+            return 0;
     if (c->tag >= 0 && strcmp(sh->pool + c->tag, el->tag) != 0)
         return 0;
     if (c->id >= 0 && (!el->id || strcmp(sh->pool + c->id, el->id) != 0))

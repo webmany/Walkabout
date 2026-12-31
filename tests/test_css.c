@@ -12,19 +12,29 @@ static int failures, checks;
 
 static CssStyle style_of(const CssSheet *sh, const char *spec, const char *inline_style)
 {
-    /* spec: "tag#id.cls.cls tag.cls ..." outermost first */
-    static char buf[8][3][64];
+    /* spec: "tag#id.cls.cls[attributes] tag.cls ..." outermost first */
+    static char buf[8][3][64], attrs[8][128];
     CssElem chain[8];
     CssStyle st;
     int n = 0;
     const char *p = spec;
     while (*p && n < 8) {
         char word[128], *w = word, *id, *cls;
+        attrs[n][0] = 0;
         while (*p == ' ')
             p++;
-        while (*p && *p != ' ')
+        while (*p && *p != ' ' && *p != '[')
             *w++ = *p++;
         *w = 0;
+        if (*p == '[') {
+            char *t = attrs[n];
+            p++;
+            while (*p && *p != ']')
+                *t++ = *p++;
+            *t = 0;
+            if (*p)
+                p++;
+        }
         cls = strchr(word, '.');
         id = strchr(word, '#');
         if (cls) *cls++ = 0;
@@ -38,6 +48,8 @@ static CssStyle style_of(const CssSheet *sh, const char *spec, const char *inlin
         chain[n].tag = buf[n][0];
         chain[n].id = id ? buf[n][1] : NULL;
         chain[n].classes = cls ? buf[n][2] : NULL;
+        chain[n].attrs = attrs[n][0] ? attrs[n] : NULL;
+        chain[n].attrs_len = (int)strlen(attrs[n]);
         n++;
     }
     css_compute(sh, chain, n, inline_style, &st);
@@ -165,6 +177,53 @@ int main(void)
             style_of(sh, "a b", "color:");
             css_free(sh);
         }
+    }
+    /* attribute selectors */
+    {
+        CssSheet *sh;
+        const char *css = "figure[typeof~='mw:File/Thumb']{float:right}"
+                          "[hidden]{display:none}"
+                          "a[href^=\"http\"]{font-weight:bold}"
+                          "a[href$='.pdf']{font-style:italic}"
+                          "div[lang|=en] p{text-align:center}"
+                          "input[type=submit]{color:red}"
+                          "span[title*=amiga]{text-decoration:underline}"
+                          "p[class=x] {color:blue}"
+                          "[data-x=\"a]b\"]{color:#123456}";
+        CssStyle st;
+        sh = css_parse(css, (long)strlen(css), 640);
+        CHECK(sh && css_rule_count(sh) == 9);
+        st = style_of(sh, "figure[typeof=\"mw:File/Thumb mw:Error\" class=x]", NULL);
+        CHECK(st.floating == CSS_FLOAT_RIGHT);
+        st = style_of(sh, "figure[typeof=\"mw:File/Frameless\"]", NULL);
+        CHECK(st.floating == CSS_UNSET);
+        st = style_of(sh, "figure", NULL);
+        CHECK(st.floating == CSS_UNSET);
+        st = style_of(sh, "span[hidden]", NULL);
+        CHECK(st.display == CSS_DISPLAY_NONE);
+        st = style_of(sh, "span[nothidden=1]", NULL);
+        CHECK(st.display == CSS_UNSET);
+        st = style_of(sh, "a[href=https://aminet.net/]", NULL);
+        CHECK(st.bold == 1);
+        st = style_of(sh, "a[href=/local/file.pdf]", NULL);
+        CHECK(st.bold == CSS_UNSET && st.italic == 1);
+        st = style_of(sh, "div[lang=en-CA] p", NULL);
+        CHECK(st.align == 1);
+        st = style_of(sh, "div[lang=english] p", NULL);
+        CHECK(st.align == CSS_UNSET);
+        st = style_of(sh, "input[TYPE='submit']", NULL);       /* names in any case */
+        CHECK(st.color == 0xFF0000);
+        st = style_of(sh, "span[title='my amiga 500']", NULL);
+        CHECK(st.underline == 1);
+        st = style_of(sh, "p.x[class=x]", NULL);
+        CHECK(st.color == 0x0000FF);
+        st = style_of(sh, "p[data-x=\"a]", NULL);               /* cut short: no crash */
+        CHECK(st.color == CSS_NO_COLOR);
+        css_free(sh);
+        /* broken ones are skipped, the rest of the sheet still works */
+        sh = css_parse("b[x=]{color:red} i{color:#00ff00} u[=y]{color:red}", 50, 640);
+        CHECK(sh && css_rule_count(sh) == 1);
+        css_free(sh);
     }
     printf("css: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

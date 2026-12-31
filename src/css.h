@@ -8,9 +8,10 @@
    attribute over all).
 
    Selectors: type, .class, #id, *, combined (p.note), descendant and
-   child (>) combinators, :link/:visited (treated as matching) and :root.
+   child (>) combinators, :link/:visited (treated as matching), :root and
+   attributes ([a], [a=v], [a~=v], [a^=v], [a$=v], [a*=v], [a|=v]).
    Rules needing what can't be known while reading a page in one pass
-   (:hover, :first-child, siblings, [attributes], ::before...) are skipped.
+   (:hover, :first-child, siblings, ::before...) are skipped.
    @media is evaluated for a screen of a given width; @supports blocks are
    read; @font-face, @keyframes and the like are skipped.
 
@@ -51,6 +52,8 @@ typedef struct {
     const char *tag;            /* lower case */
     const char *id;             /* or NULL */
     const char *classes;        /* space-separated, or NULL */
+    const char *attrs;          /* its attributes as written in the tag, or NULL */
+    int attrs_len;
 } CssElem;
 
 typedef struct CssSheet CssSheet;

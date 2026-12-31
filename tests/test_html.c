@@ -484,6 +484,18 @@ static void test_floats(void)
     CHECK(g >= 0 && lo.frags[g].x >= LAYOUT_MARGIN + 8 + 8 && lo.frags[g].top == LAYOUT_MARGIN / 2);
     doc_free(d);
 
+    /* Wikipedia's pictures: a figure floated by an attribute selector */
+    h = "<style>figure[typeof~='mw:File/Thumb']{float:right}</style>"
+        "<figure typeof=\"mw:File/Thumb\"><img src=a.gif width=100 height=50><figcaption>cap</figcaption></figure>"
+        "<p>text";
+    d = doc_from_html(h, (long)strlen(h));
+    layout_run(&lo, d, &fake, 300);
+    f = image_frag(&lo, d, 0);
+    g = frag_of(&lo, d, "text");
+    CHECK(f >= 0 && g >= 0 && lo.frags[f].x >= 300 - LAYOUT_MARGIN - 100 && lo.frags[g].x == LAYOUT_MARGIN &&
+          lo.frags[g].top < lo.frags[f].top + 50);
+    doc_free(d);
+
     /* <table align=right>: text beside it */
     h = "<table align=right><tr><td>cell</td></tr></table>beside";
     d = doc_from_html(h, (long)strlen(h));
