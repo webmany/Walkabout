@@ -63,6 +63,7 @@ void layout_control_size(const Doc *doc, const Measurer *m, const DocItem *it,
     case FC_SUBMIT:
     case FC_RESET:
     case FC_BUTTON:
+    case FC_FILE:
         *w = m->text_width(m->ctx, slot, it->style, doc_text(doc, it), (int)it->len) + 2 * BOX_PAD + 10;
         break;
     case FC_SELECT:

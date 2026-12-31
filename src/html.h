@@ -29,11 +29,12 @@ enum {
 
 /* Form controls */
 enum { FC_TEXT, FC_PASSWORD, FC_HIDDEN, FC_CHECKBOX, FC_RADIO, FC_SUBMIT, FC_RESET,
-       FC_BUTTON, FC_TEXTAREA, FC_SELECT };
+       FC_BUTTON, FC_TEXTAREA, FC_SELECT, FC_FILE };
 
 typedef struct {
     long action;            /* pool offset, or -1 for the page's own address */
     unsigned char post;     /* method=post */
+    unsigned char multipart; /* enctype=multipart/form-data (file uploads) */
     long target;            /* target= (pool offset), or -1 */
 } DocForm;
 

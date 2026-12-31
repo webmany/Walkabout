@@ -271,6 +271,8 @@ enum { FETCH_NORMAL, FETCH_HISTORY, FETCH_RELOAD, FETCH_POST };
 
 static BOOL  page_utf8 = TRUE;          /* forms send text as UTF-8 */
 static char *post_data;                 /* body of the POST being sent */
+static long post_data_len = -1;         /* its length if not a C string (multipart) */
+static BOOL post_multipart;
 static int page_mode = FETCH_NORMAL;      /* for the current page's images too */
 
 static void go(const char *typed, BOOL add_history, int mode);
@@ -1083,6 +1085,8 @@ static const char *builtin_page(const char *url)
             "<dt><b>Options &gt; Network Preferences</b><dd>Proxies. Walkabout opens <tt>https://</tt> "
             "pages itself when AmiSSL 6 is installed; a secure proxy, if you set one, is used instead "
             "(handy on machines without AmiSSL)."
+            "<dt><b>Sending files</b><dd>A form with a Choose File... button can send a file: "
+            "click it, pick the file, then send the form."
             "<dt><b>Password pages</b><dd>A site that asks for a name and password (HTTP "
             "authentication) shows a login page. Walkabout keeps what you type until you quit and "
             "sends it only to that site."
@@ -1746,8 +1750,10 @@ static int fetch(const char *url, int mode, HttpResponse *resp,
     int rc;
 
     *cached = FALSE;
-    if (mode == FETCH_POST)
-        http_set_post(post_data, post_data ? (long)strlen(post_data) : 0);
+    if (mode == FETCH_POST) {
+        http_set_post(post_data, !post_data ? 0 : post_data_len >= 0 ? post_data_len : (long)strlen(post_data));
+        http_set_post_type(post_multipart ? forms_multipart_type() : NULL);
+    }
     if (e) {
         BOOL check = mode == FETCH_RELOAD ||
                      (mode == FETCH_NORMAL && (prefs.verify == VERIFY_EVERY ||
@@ -2918,10 +2924,25 @@ static void submit_form(int form, int submitter)
 
     if (!doc || form < 0 || form >= doc->nforms)
         return;                         /* a control outside any form */
-    data = forms_encode(&page.forms, doc, form, submitter, page_utf8);
-    if (!data) {
-        set_status("Not enough memory to send the form.", NULL);
-        return;
+    {
+        static char ferr[300];
+        long dlen = -1;
+        BOOL multi = doc->forms[form].post && doc->forms[form].multipart;
+        if (multi) {
+            set_status("Reading the files to send...", NULL);
+            data = forms_encode_multipart(&page.forms, doc, form, submitter, page_utf8, &dlen, ferr, sizeof(ferr));
+        } else {
+            data = forms_encode(&page.forms, doc, form, submitter, page_utf8);
+            snprintf(ferr, sizeof(ferr), "Not enough memory to send the form.");
+        }
+        if (!data) {
+            set_status("%s", ferr);
+            return;
+        }
+        if (doc->forms[form].post) {
+            post_data_len = dlen;
+            post_multipart = multi;
+        }
     }
     href = doc_str(doc, doc->forms[form].action);
     if (!href[0])
@@ -3166,6 +3187,26 @@ static BOOL control_press(void)
             page.forms.f[ci].selected = (short)chosen;
         if (chosen >= 0 || c->multiple)
             redraw_control(ci);
+        break;
+    }
+    case FC_FILE: {
+        /* choose the file to send */
+        static char drawer[256], path[512];
+        struct FileRequester *fr;
+        set_focus(-1);
+        fr = AllocAslRequestTags(ASL_FileRequest, ASLFR_Window, (ULONG)win, ASLFR_SleepWindow, TRUE,
+                                 ASLFR_TitleText, (ULONG)"Choose a file to send",
+                                 ASLFR_InitialDrawer, (ULONG)drawer, ASLFR_RejectIcons, TRUE, TAG_END);
+        if (fr) {
+            if (AslRequestTags(fr, TAG_END) && fr->fr_File && fr->fr_File[0]) {
+                snprintf(drawer, sizeof(drawer), "%s", (const char *)fr->fr_Drawer);
+                snprintf(path, sizeof(path), "%s", (const char *)fr->fr_Drawer);
+                if (AddPart((STRPTR)path, fr->fr_File, sizeof(path)))
+                    forms_set_file(&page.forms, ci, path);
+                redraw_control(ci);
+            }
+            FreeAslRequest(fr);
+        }
         break;
     }
     default:                            /* buttons act when let go over them */

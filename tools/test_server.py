@@ -14,6 +14,9 @@ enough to watch (and Stop) the download; with inline=1 it is a slow
 text page instead. /map?x,y shows where an ismap
 picture was clicked.
 
+POST /upload lists the parts of a multipart/form-data upload
+(tests/pages/upload.html), with each file's size and MD5.
+
 /private needs the name amiga and password boing (Basic authentication).
 
 /chunked?file=F sends a page with chunked transfer encoding. Replies are
@@ -207,8 +210,39 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def upload(self):
+        """multipart/form-data: list the parts, with sizes and MD5s of files."""
+        import hashlib
+        ctype = self.headers.get('Content-Type', '')
+        n = int(self.headers.get('Content-Length') or 0)
+        data = self.rfile.read(n) if n else b''
+        rows = []
+        if 'boundary=' in ctype:
+            b = b'--' + ctype.split('boundary=', 1)[1].strip().encode()
+            for part in data.split(b)[1:]:
+                if part.startswith(b'--'):
+                    break
+                head, _, body = part[2:].partition(b'\r\n\r\n')
+                body = body[:-2] if body.endswith(b'\r\n') else body
+                head = head.decode('utf-8', 'replace')
+                if 'filename=' in head:
+                    desc = '%d bytes, MD5 %s' % (len(body), hashlib.md5(body).hexdigest())
+                else:
+                    desc = repr(body.decode('utf-8', 'replace'))
+                rows.append('<li><tt>%s</tt><br>%s' % (html.escape(head), html.escape(desc)))
+        page = ('<html><head><title>Upload received</title></head><body><h2>Upload received</h2>'
+                '<p>Content-Type: <tt>%s</tt>, %d bytes</p><ul>%s</ul></body></html>'
+                % (html.escape(ctype), len(data), ''.join(rows))).encode('utf-8')
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(page)))
+        self.end_headers()
+        self.wfile.write(page)
+
     def do_POST(self):
         path = self.path.partition('?')[0]
+        if path == '/upload':
+            return self.upload()          # reads the (binary) body itself
         n = int(self.headers.get('Content-Length') or 0)
         data = self.rfile.read(n).decode('utf-8', 'replace') if n else ''
         if path == '/echo':

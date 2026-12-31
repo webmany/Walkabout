@@ -798,9 +798,20 @@ static void draw_control(Page *pg, struct RastPort *rp, const DocItem *it, int x
     case FC_SUBMIT:
     case FC_RESET:
     case FC_BUTTON:
+    case FC_FILE:
     case FC_SELECT: {
         const char *t = doc_text(doc, it);
         int tl = (int)it->len, tx;
+        if (c->type == FC_FILE && fs && fs->value && fs->value[0]) {
+            /* the chosen file's name, as much as fits */
+            const char *nm = fs->value + strlen(fs->value);
+            while (nm > fs->value && nm[-1] != '/' && nm[-1] != ':')
+                nm--;
+            t = nm;
+            tl = (int)strlen(nm);
+            if (tl > (int)it->len)
+                tl = (int)it->len;
+        }
         SetAPen(rp, face);
         RectFill(rp, x0 + 1, y0 + 1, x1 - 1, y1 - 1);
         raised(rp, x0, y0, x1, y1, shine, shadow);

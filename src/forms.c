@@ -27,6 +27,13 @@ static int has_text(int type)
     return type == FC_TEXT || type == FC_PASSWORD || type == FC_HIDDEN || type == FC_TEXTAREA;
 }
 
+int forms_set_file(FormState *fs, int control, const char *path)
+{
+    if (control < 0 || control >= fs->n)
+        return -1;
+    return set_value(&fs->f[control], path ? path : "");
+}
+
 static int init_one(FieldState *f, const DocControl *c, const Doc *doc)
 {
     f->checked = c->checked;
@@ -40,6 +47,8 @@ static int init_one(FieldState *f, const DocControl *c, const Doc *doc)
     }
     if (has_text(c->type))
         return set_value(f, doc_str(doc, c->value));
+    if (c->type == FC_FILE)
+        return set_value(f, "");
     return 0;
 }
 
@@ -328,7 +337,144 @@ static void put_pair(Out *o, const char *name, const char *suffix, const char *v
     put_enc(o, value);
 }
 
+/* ---- multipart/form-data ---- */
+
+static const char *boundary_of(void)
+{
+    return "----WalkaboutFormBoundary7MA4YWxkTrZu0gW";
+}
+
+/* Text as sent in a part: CR LF line breaks, UTF-8 if asked. */
+static void put_text(Out *o, const char *s)
+{
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        char t[2];
+        if (c == '\n') {
+            put_raw(o, "\r\n", 2);
+        } else if (c >= 0x80 && o->utf8) {
+            t[0] = (char)(0xC0 | (c >> 6));
+            t[1] = (char)(0x80 | (c & 0x3F));
+            put_raw(o, t, 2);
+        } else {
+            t[0] = (char)c;
+            put_raw(o, t, 1);
+        }
+    }
+}
+
+/* A name as it goes in a part header: quotes and line breaks escaped. */
+static void put_header_name(Out *o, const char *s)
+{
+    for (; *s; s++) {
+        if (*s == '"')
+            put_raw(o, "%22", 3);
+        else if (*s == '\n')
+            put_raw(o, "%0A", 3);
+        else if (*s == '\r')
+            put_raw(o, "%0D", 3);
+        else
+            put_text(o, (char[2]){ *s, 0 });
+    }
+}
+
+static void part_start(Out *o, const char *name, const char *suffix)
+{
+    put_raw(o, "--", 2);
+    put_raw(o, boundary_of(), (long)strlen(boundary_of()));
+    put_raw(o, "\r\nContent-Disposition: form-data; name=\"", 40);
+    put_header_name(o, name);
+    if (suffix)
+        put_raw(o, suffix, (long)strlen(suffix));
+    put_raw(o, "\"", 1);
+}
+
+static void put_part(Out *o, const char *name, const char *suffix, const char *value)
+{
+    part_start(o, name, suffix);
+    put_raw(o, "\r\n\r\n", 4);
+    put_text(o, value);
+    put_raw(o, "\r\n", 2);
+}
+
+static const char *guess_type(const char *file)
+{
+    static const char *types[][2] = {
+        { ".txt", "text/plain" }, { ".html", "text/html" }, { ".htm", "text/html" },
+        { ".jpg", "image/jpeg" }, { ".jpeg", "image/jpeg" }, { ".png", "image/png" },
+        { ".gif", "image/gif" }, { ".lha", "application/x-lha" }, { ".zip", "application/zip" },
+        { ".pdf", "application/pdf" }, { ".iff", "image/x-ilbm" }, { ".mod", "audio/x-mod" },
+    };
+    size_t n = strlen(file), k;
+    for (k = 0; k < sizeof(types) / sizeof(types[0]); k++) {
+        size_t e = strlen(types[k][0]), i;
+        if (n <= e)
+            continue;
+        for (i = 0; i < e; i++) {
+            char c = file[n - e + i];
+            if (c >= 'A' && c <= 'Z')
+                c += 32;
+            if (c != types[k][0][i])
+                break;
+        }
+        if (i == e)
+            return types[k][1];
+    }
+    return "application/octet-stream";
+}
+
+/* A file part: 0, or -1 if the file couldn't be read. An empty path sends
+   an empty part, as browsers do when no file was chosen. */
+static int put_file(Out *o, const char *name, const char *path)
+{
+    const char *base = path + strlen(path);
+    FILE *fp = NULL;
+    while (base > path && base[-1] != '/' && base[-1] != ':')
+        base--;
+    if (path[0] && !(fp = fopen(path, "rb")))
+        return -1;
+    part_start(o, name, NULL);
+    put_raw(o, "; filename=\"", 12);
+    put_header_name(o, base);
+    put_raw(o, "\"\r\nContent-Type: ", 17);
+    put_raw(o, guess_type(base), (long)strlen(guess_type(base)));
+    put_raw(o, "\r\n\r\n", 4);
+    if (fp) {
+        char chunk[4096];
+        size_t got;
+        while ((got = fread(chunk, 1, sizeof(chunk), fp)) > 0)
+            put_raw(o, chunk, (long)got);
+        fclose(fp);
+    }
+    put_raw(o, "\r\n", 2);
+    return 0;
+}
+
+const char *forms_multipart_type(void)
+{
+    static char t[100];
+    snprintf(t, sizeof(t), "multipart/form-data; boundary=%s", boundary_of());
+    return t;
+}
+
+static char *encode(const FormState *fs, const Doc *doc, int form, int submitter, int utf8, int multipart,
+                    long *outlen, char *err, int errlen);
+
 char *forms_encode(const FormState *fs, const Doc *doc, int form, int submitter, int utf8)
+{
+    return encode(fs, doc, form, submitter, utf8, 0, NULL, NULL, 0);
+}
+
+char *forms_encode_multipart(const FormState *fs, const Doc *doc, int form, int submitter, int utf8,
+                             long *len, char *err, int errlen)
+{
+    return encode(fs, doc, form, submitter, utf8, 1, len, err, errlen);
+}
+
+#define PAIR(n, sfx, v) (multipart ? put_part(&o, n, sfx, v) : put_pair(&o, n, sfx, v))
+
+static char *encode(const FormState *fs, const Doc *doc, int form, int submitter, int utf8, int multipart,
+                    long *outlen, char *err, int errlen)
 {
     Out o;
     int i;
@@ -343,20 +489,34 @@ char *forms_encode(const FormState *fs, const Doc *doc, int form, int submitter,
             continue;
         switch (c->type) {
         case FC_TEXT: case FC_PASSWORD: case FC_HIDDEN: case FC_TEXTAREA:
-            put_pair(&o, name, NULL, f->value ? f->value : "");
+            PAIR(name, NULL, f->value ? f->value : "");
+            break;
+        case FC_FILE:
+            if (!multipart) {
+                /* without multipart only the file's name can be sent */
+                const char *v = f->value ? f->value : "", *b = v + strlen(v);
+                while (b > v && b[-1] != '/' && b[-1] != ':')
+                    b--;
+                put_pair(&o, name, NULL, b);
+            } else if (put_file(&o, name, f->value ? f->value : "") != 0) {
+                if (err)
+                    snprintf(err, (size_t)errlen, "%s couldn't be read.", f->value);
+                free(o.buf);
+                return NULL;
+            }
             break;
         case FC_CHECKBOX: case FC_RADIO:
             if (f->checked)
-                put_pair(&o, name, NULL, doc_str(doc, c->value));
+                PAIR(name, NULL, doc_str(doc, c->value));
             break;
         case FC_SELECT:
             if (f->opts) {
                 int k;
                 for (k = 0; k < c->nopts; k++)
                     if (f->opts[k])
-                        put_pair(&o, name, NULL, doc_str(doc, doc->options[c->opt_first + k].value));
+                        PAIR(name, NULL, doc_str(doc, doc->options[c->opt_first + k].value));
             } else if (c->nopts > 0 && f->selected >= 0 && f->selected < c->nopts)
-                put_pair(&o, name, NULL, doc_str(doc, doc->options[c->opt_first + f->selected].value));
+                PAIR(name, NULL, doc_str(doc, doc->options[c->opt_first + f->selected].value));
             break;
         case FC_SUBMIT:
             if (i != submitter)
@@ -364,19 +524,28 @@ char *forms_encode(const FormState *fs, const Doc *doc, int form, int submitter,
             if (c->image) {
                 char n[16];
                 snprintf(n, sizeof(n), "%d", f->click_x);
-                put_pair(&o, name, ".x", n);
+                PAIR(name, ".x", n);
                 snprintf(n, sizeof(n), "%d", f->click_y);
-                put_pair(&o, name, ".y", n);
+                PAIR(name, ".y", n);
             } else {
-                put_pair(&o, name, NULL, doc_str(doc, c->value));
+                PAIR(name, NULL, doc_str(doc, c->value));
             }
             break;
         }
     }
+    if (multipart) {
+        put_raw(&o, "--", 2);
+        put_raw(&o, boundary_of(), (long)strlen(boundary_of()));
+        put_raw(&o, "--\r\n", 4);
+    }
     if (o.failed) {
         free(o.buf);
+        if (err)
+            snprintf(err, (size_t)errlen, "Not enough memory to send the form.");
         return NULL;
     }
+    if (outlen)
+        *outlen = o.len;
     return o.buf;
 }
 

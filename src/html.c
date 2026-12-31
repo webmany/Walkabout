@@ -1091,6 +1091,7 @@ static void start_form(Parser *p, const char *a, int alen)
         return;
     f->action = get_attr(a, alen, "action", v, sizeof(v)) && v[0] ? pool_add(p, v, (long)strlen(v)) : -1;
     f->post = get_attr(a, alen, "method", v, sizeof(v)) && ci_eq(v, "post");
+    f->multipart = get_attr(a, alen, "enctype", v, sizeof(v)) && ci_eq(v, "multipart/form-data");
     f->target = get_attr(a, alen, "target", v, sizeof(v)) && v[0] ? pool_add(p, v, (long)strlen(v)) : -1;
     p->form = (int)d->nforms++;
 }
@@ -1145,6 +1146,7 @@ static void input_box(Parser *p, const char *a, int alen)
     else if (ci_eq(type, "submit") || ci_eq(type, "image")) t = FC_SUBMIT;
     else if (ci_eq(type, "reset")) t = FC_RESET;
     else if (ci_eq(type, "button")) t = FC_BUTTON;
+    else if (ci_eq(type, "file")) t = FC_FILE;
     else t = FC_TEXT;                       /* text, and newer kinds: search, email... */
 
     ci = new_control(p, t, a, alen, &c);
@@ -1181,6 +1183,11 @@ static void input_box(Parser *p, const char *a, int alen)
         break;
     case FC_BUTTON:
         label = val[0] ? val : " ";
+        break;
+    case FC_FILE:
+        /* a button showing the chosen file's name; room for about 24 letters */
+        val[0] = '\0';
+        label = "Choose File...          ";
         break;
     }
     c->value = pool_add(p, val, (long)strlen(val));

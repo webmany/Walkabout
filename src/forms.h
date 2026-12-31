@@ -59,6 +59,17 @@ int   forms_key(FormState *fs, const Doc *doc, int key);
    UTF-8 if utf8 is set, else Latin-1. malloc'd; NULL if out of memory. */
 char *forms_encode(const FormState *fs, const Doc *doc, int form, int submitter, int utf8);
 
+/* The same as multipart/form-data, for forms with enctype= that (file
+   uploads): chosen files are read in whole. *len gets the length (the
+   data may hold NUL bytes). NULL with err set if a file can't be read or
+   memory runs out. Send it with forms_multipart_type() as Content-Type. */
+char *forms_encode_multipart(const FormState *fs, const Doc *doc, int form, int submitter, int utf8,
+                             long *len, char *err, int errlen);
+const char *forms_multipart_type(void);
+
+/* Choose the file a file control sends ("" for none). 0, or -1. */
+int   forms_set_file(FormState *fs, int control, const char *path);
+
 /* Where the form goes: base is the address of the page, out gets the
    address to load (for GET with the data after a '?'). Returns 1 for
    POST (data goes in the body), 0 for GET. */

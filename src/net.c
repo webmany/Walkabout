@@ -172,11 +172,18 @@ void http_free(HttpResponse *resp)
 
 static const char *post_body;
 static long post_len;
+static char post_type[120];
+
+void http_set_post_type(const char *type)
+{
+    snprintf(post_type, sizeof(post_type), "%s", type ? type : "");
+}
 
 static const char *post_headers(long len)
 {
-    static char h[96];
-    snprintf(h, sizeof(h), "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: %ld\r\n", len);
+    static char h[200];
+    snprintf(h, sizeof(h), "Content-Type: %s\r\nContent-Length: %ld\r\n",
+             post_type[0] ? post_type : "application/x-www-form-urlencoded", len);
     return h;
 }
 

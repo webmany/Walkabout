@@ -60,6 +60,9 @@ void http_set_validators(const char *last_modified, const char *etag);
    A 301/302/303 redirect after it is followed with a GET, as browsers do. */
 void http_set_post(const char *body, long len);
 
+/* The Content-Type of the next POST body (NULL: form-urlencoded). */
+void http_set_post_type(const char *type);
+
 /* Offer the next http_get's reply to 'sink' (see HttpSink). */
 void http_set_sink(HttpSink *sink);
 
