@@ -25,6 +25,16 @@ void tls_end(Tls *t);
 /* "TLSv1.3, AES(256)" for the page info, or "" */
 const char *tls_cipher(Tls *t);
 
+/* Did the last tls_start fail on the certificate? If so, which host. */
+int  tls_cert_problem(char *host, int len);
+
+/* Open this host's pages even though its certificate failed (until quit). */
+void tls_allow(const char *host);
+
+/* The user said no to this host's certificate: don't ask again (until quit). */
+void tls_decline(const char *host);
+int  tls_declined(const char *host);
+
 /* At exit. */
 void tls_cleanup(void);
 

@@ -337,7 +337,9 @@ static char page_security[80];             /* the page's TLS connection, if any 
 /* "Done", saying so when the page came over a checked secure connection. */
 static void done_status(void)
 {
-    if (page_security[0] && strncmp(current_url, "https://", 8) == 0)
+    if (page_security[0] && strncmp(current_url, "https://", 8) == 0 && strstr(page_security, "NOT trusted"))
+        set_status("Document: Done. Certificate NOT trusted: the connection may not be private.", NULL);
+    else if (page_security[0] && strncmp(current_url, "https://", 8) == 0)
         set_status("Document: Done. Secure connection (%s).", page_security);
     else
         set_status("Document: Done.", NULL);
@@ -497,6 +499,7 @@ static BOOL ci_starts(const char *s, const char *w);
 static void set_menu_check(ULONG id, BOOL on);
 static void set_menu_enabled(ULONG id, BOOL on);
 static void done_status(void);
+static LONG ask(const char *text, const char *gadgets);
 static void apply_prefs(const Prefs *np, BOOL save);
 
 static void mark_visited_links(void)
@@ -998,7 +1001,10 @@ static const char *builtin_page(const char *url)
             "<dt><b>Secure pages</b><dd>With AmiSSL, Walkabout checks each secure site's certificate "
             "against AmiSSL's list of authorities and the site's name. If the check fails (an expired, "
             "self-signed or wrong certificate) the page isn't opened, and the error page says why. "
-            "When a page came over a secure connection, the status line says so."
+            "When a page came over a secure connection, the status line says so. For a site "
+            "you trust whose certificate fails (an old home server, say), you can choose Open "
+            "Anyway; the status line then warns that the certificate isn't trusted. Walkabout "
+            "remembers the choice until you quit."
             "</dl>"
             "<p>Keys in the page: cursor up and down scroll, Space pages down, "
             "Backspace pages up.</p>"
@@ -1671,8 +1677,41 @@ static int fetch(const char *url, int mode, HttpResponse *resp,
     }
 
     rc = http_get(url, resp, final_url, final_len, err, errlen, load_progress, NULL);
-    if (rc != 0)
-        return rc;
+    if (rc != 0) {
+        /* a certificate that failed: the user may open the site anyway */
+        char host[128];
+        if (tls_cert_problem(host, sizeof(host)) && !tls_declined(host)) {
+            static char q[700];
+            char wrapped[400];
+            {
+                /* wrap the reason at about 60 characters, so the requester fits */
+                int i = 0, o = 0, col = 0, lastsp = -1;
+                for (; err[i] && o < (int)sizeof(wrapped) - 1; i++) {
+                    wrapped[o] = err[i];
+                    if (err[i] == ' ')
+                        lastsp = o;
+                    o++;
+                    if (++col > 60 && lastsp >= 0) {
+                        wrapped[lastsp] = '\n';
+                        col = o - lastsp - 1;
+                        lastsp = -1;
+                    }
+                }
+                wrapped[o] = '\0';
+            }
+            snprintf(q, sizeof(q), "%s\n\nOpen %s anyway? Only do this for a site you trust:\n"
+                     "someone may be listening in or pretending to be it.\n"
+                     "Walkabout remembers your answer until you quit.", wrapped, host);
+            if (ask(q, "Open Anyway|Cancel") == 1) {
+                tls_allow(host);
+                rc = http_get(url, resp, final_url, final_len, err, errlen, load_progress, NULL);
+            } else {
+                tls_decline(host);
+            }
+        }
+        if (rc != 0)
+            return rc;
+    }
     if (resp->status == 304) {
         /* Not modified: the cached copy is still good. */
         e = cache_lookup(url);

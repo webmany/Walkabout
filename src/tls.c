@@ -5,6 +5,49 @@
 
 #include "tls.h"
 
+/* Hosts whose failed certificates the user accepted or refused this session. */
+#define CHOICES 16
+static char allowed[CHOICES][128], declined[CHOICES][128];
+static int nallowed, ndeclined, cert_failed;
+static char failed_host[128];
+
+static int listed(char list[][128], int n, const char *host)
+{
+    int i;
+    for (i = 0; i < n; i++)
+        if (strcmp(list[i], host) == 0)
+            return 1;
+    return 0;
+}
+
+int tls_cert_problem(char *host, int len)
+{
+    if (cert_failed)
+        snprintf(host, (size_t)len, "%s", failed_host);
+    return cert_failed;
+}
+
+void tls_allow(const char *host)
+{
+    if (!listed(allowed, nallowed, host))
+        snprintf(allowed[nallowed++ % CHOICES], 128, "%s", host);
+    if (nallowed > CHOICES)
+        nallowed = CHOICES;
+}
+
+void tls_decline(const char *host)
+{
+    if (!listed(declined, ndeclined, host))
+        snprintf(declined[ndeclined++ % CHOICES], 128, "%s", host);
+    if (ndeclined > CHOICES)
+        ndeclined = CHOICES;
+}
+
+int tls_declined(const char *host)
+{
+    return listed(declined, ndeclined, host);
+}
+
 #ifdef NO_AMISSL
 
 int tls_available(char *err, int errlen)
@@ -142,6 +185,7 @@ Tls *tls_start(long sock, const char *host, char *err, int errlen)
     long v;
     int rc;
 
+    cert_failed = 0;
     if (!tls_available(err, errlen))
         return NULL;
     if (!(t = AllocVec(sizeof(*t), MEMF_CLEAR))) {
@@ -154,6 +198,8 @@ Tls *tls_start(long sock, const char *host, char *err, int errlen)
         return NULL;
     }
     SSL_set_fd(t->ssl, (int)sock);
+    if (listed(allowed, nallowed, host))
+        SSL_set_verify(t->ssl, SSL_VERIFY_NONE, NULL);     /* the user said open it anyway */
     if (is_ip(host)) {
         X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(t->ssl), host);
     } else {
@@ -166,6 +212,8 @@ Tls *tls_start(long sock, const char *host, char *err, int errlen)
         v = SSL_get_verify_result(t->ssl);
         if (v != X509_V_OK) {
             cert_problem(v, host, err, errlen);
+            cert_failed = 1;
+            snprintf(failed_host, sizeof(failed_host), "%s", host);
         } else {
             unsigned long e = ERR_get_error();
             char detail[120];
@@ -181,8 +229,9 @@ Tls *tls_start(long sock, const char *host, char *err, int errlen)
     }
     {
         const SSL_CIPHER *c = SSL_get_current_cipher(t->ssl);
-        snprintf(t->cipher, sizeof(t->cipher), "%s, %s", SSL_get_version(t->ssl),
-                 c ? SSL_CIPHER_get_encryption((SSL_CIPHER *)c) : "?");
+        snprintf(t->cipher, sizeof(t->cipher), "%s, %s%s", SSL_get_version(t->ssl),
+                 c ? SSL_CIPHER_get_encryption((SSL_CIPHER *)c) : "?",
+                 listed(allowed, nallowed, host) ? "; certificate NOT trusted" : "");
     }
     return t;
 }
