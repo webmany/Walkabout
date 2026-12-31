@@ -27,10 +27,24 @@ static int utf8_seq(const unsigned char *s, long avail, unsigned long *cp)
     return n;
 }
 
-/* A few common characters outside Latin-1 that have a sensible substitute. */
-static unsigned char latin1_for(unsigned long cp)
+/* Windows-1252 puts printable characters (smart quotes, dashes, euro) where
+   Latin-1 has control codes. */
+unsigned long text_cp1252(unsigned long c)
 {
-    if (cp < 0x100)
+    static const unsigned short map[32] = {
+        0x20AC, '?', 0x201A, 'f', 0x201E, 0x2026, '+', '+', '^', '%', 'S', '<', 0x152, '?', 'Z', '?',
+        '?', 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, '~', 0x2122, 's', '>', 0x153, '?', 'z', 'Y'
+    };
+    if (c >= 0x80 && c < 0xA0)
+        return map[c - 0x80];
+    return c;
+}
+
+/* Latin-1 for a code point; a few common characters outside Latin-1 get a
+   look-alike substitute. */
+unsigned char text_latin1_for(unsigned long cp)
+{
+    if (cp < 0x80 || (cp >= 0xA0 && cp < 0x100))
         return (unsigned char)cp;
     switch (cp) {
     case 0x2018: case 0x2019: case 0x201A: case 0x2032: return '\'';
@@ -40,7 +54,8 @@ static unsigned char latin1_for(unsigned long cp)
     case 0x2026: return '.';            /* ellipsis (one dot; keeps length) */
     case 0x20AC: return 'E';            /* euro */
     case 0x2122: return 'T';
-    case 0x00A0: return ' ';
+    case 0x152: return 'O';             /* OE ligature */
+    case 0x153: return 'o';
     default: return '?';
     }
 }
@@ -65,6 +80,11 @@ long text_normalize(char *buf, long len)
             in++;
             continue;
         }
+        if (c == '\t') {
+            s[out++] = c;
+            in++;
+            continue;
+        }
         if (c < 0x20 || c == 0x7F) {
             s[out++] = ' ';
             in++;
@@ -80,15 +100,15 @@ long text_normalize(char *buf, long len)
             unsigned long cp;
             int n = utf8_seq(s + in, len - in, &cp);
             if (n) {
-                unsigned char l = latin1_for(cp);
-                s[out++] = (l >= 0x80 && l < 0xA0) ? '?' : l;
+                s[out++] = text_latin1_for(cp);
                 in += n;
                 continue;
             }
         }
 
-        /* Not UTF-8: treat as Latin-1. 0x80-0x9F are C1 controls there. */
-        s[out++] = (c < 0xA0) ? '?' : c;
+        /* Not UTF-8: treat as Latin-1, reading 0x80-0x9F (C1 controls in
+           Latin-1) as Windows-1252, which is what such pages mean. */
+        s[out++] = (c < 0xA0) ? text_latin1_for(text_cp1252(c)) : c;
         in++;
     }
     s[out] = '\0';

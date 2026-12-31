@@ -10,11 +10,12 @@ PREFIX  ?= $(HOME)/opt/amiga
 CC      := $(PREFIX)/bin/m68k-amigaos-gcc
 CPU     ?= -m68040
 
-CFLAGS  := $(CPU) -O2 -noixemul -std=gnu99 -Wall -Wextra -Wno-unused-parameter -Isrc
+# -Wno-pointer-sign: the NDK's ReAction macros mix STRPTR and char *
+CFLAGS  := $(CPU) -O2 -noixemul -std=gnu99 -Wall -Wextra -Wno-unused-parameter -Wno-pointer-sign -Isrc
 # -u ___stkinit pulls in libnix's stack swap, which honours __stack in main.c
 LDFLAGS := $(CPU) -noixemul -Wl,-u,___stkinit
 
-SRCS := src/main.c src/net.c src/url.c src/view.c src/text.c src/boing.c
+SRCS := src/main.c src/net.c src/url.c src/text.c src/boing.c src/html.c src/layout.c src/page.c src/icons.c
 OBJS := $(SRCS:src/%.c=build/%.o)
 
 HOSTCC     ?= cc
@@ -31,12 +32,18 @@ build/%.o: src/%.c src/*.h | build
 build:
 	mkdir -p build
 
-# Portable parts (URL parsing, text cleanup) are tested on the host.
+# Portable parts (URLs, text clean-up, HTML parsing, layout) are tested on the host.
 test: build
 	$(HOSTCC) $(HOSTCFLAGS) -o build/test_host tests/test_host.c src/url.c src/text.c
+	$(HOSTCC) $(HOSTCFLAGS) -o build/test_html tests/test_html.c src/html.c src/layout.c src/text.c
 	./build/test_host
+	./build/test_html
 
 clean:
 	rm -rf build BoingBrowse
 
 .PHONY: all test clean
+
+# Ptr: moves the Amiga pointer and clicks, for scripted tests in WinUAE.
+tools/amiga/Ptr: tools/amiga/ptr.c
+	$(CC) $(CPU) -O2 -noixemul -Wall -o $@ $<

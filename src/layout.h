@@ -1,0 +1,50 @@
+#ifndef BB_LAYOUT_H
+#define BB_LAYOUT_H
+
+#include "html.h"
+
+/* Positions a Doc's items for a given width. Text is measured through
+   callbacks, so this runs (and is tested) on the host as well. */
+
+#define FONT_SLOTS (2 * SZ_COUNT)          /* proportional and fixed, each size */
+
+typedef struct {
+    /* Width in pixels of text in the given font slot and style bits. */
+    int  (*text_width)(void *ctx, int slot, int style, const char *s, int len);
+    /* Ascent (baseline and above) and descent (below) of a font slot. */
+    void (*metrics)(void *ctx, int slot, int *ascent, int *descent);
+    void *ctx;
+} Measurer;
+
+typedef struct {
+    long  item;          /* index into doc->items */
+    int   x, w;          /* left edge and width, in page coordinates */
+    long  top;           /* top of the line it is on */
+    int   height;        /* height of that line */
+    int   baseline;      /* baseline offset from top */
+} Frag;
+
+typedef struct {
+    Frag *frags;
+    long  nfrags, cap;
+    long  height;        /* total page height in pixels */
+    int   width;         /* width it was laid out for */
+} Layout;
+
+#define LAYOUT_MARGIN  8
+#define LAYOUT_INDENT  28
+#define BOX_PAD        3   /* padding inside IT_BOX frames */
+
+int  layout_font_slot(const DocItem *it);
+
+/* Lay out doc for the given width. Returns 0 on success. */
+int  layout_run(Layout *lo, const Doc *doc, const Measurer *m, int width);
+void layout_free(Layout *lo);
+
+/* Index of the first frag whose line ends below y (binary search). */
+long layout_first_visible(const Layout *lo, long y);
+
+/* The frag at page point (x, y), or -1. */
+long layout_hit(const Layout *lo, int x, long y);
+
+#endif

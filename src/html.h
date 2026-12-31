@@ -1,0 +1,71 @@
+#ifndef BB_HTML_H
+#define BB_HTML_H
+
+/* The HTML parser turns a page into a flat list of items: words, line
+   breaks, block boundaries, rules, list bullets and boxes (images and form
+   controls), each carrying its style. The layout engine positions them.
+   Nothing here depends on AmigaOS, so it is tested on the host. */
+
+enum {
+    IT_TEXT,      /* a word (or a whole line inside <pre>) */
+    IT_BREAK,     /* <br> or a newline in <pre> */
+    IT_BLOCK,     /* block boundary; 'space' = gap in half lines */
+    IT_HR,        /* horizontal rule */
+    IT_BULLET,    /* list marker: text "3." for <ol>, empty for <ul> */
+    IT_BOX        /* image or form control placeholder, drawn framed */
+};
+
+/* style bits */
+#define ST_BOLD      1
+#define ST_ITALIC    2
+#define ST_UNDERLINE 4
+#define ST_FIXED     8
+
+/* size classes (which font size to use) */
+enum { SZ_NORMAL, SZ_H1, SZ_H2, SZ_H3, SZ_SMALL, SZ_COUNT };
+
+enum { AL_LEFT, AL_CENTER, AL_RIGHT };
+
+#define COLOR_DEFAULT 0xFFFFFFFFUL
+
+typedef struct {
+    unsigned char type;
+    unsigned char style;    /* ST_ bits */
+    unsigned char size;     /* SZ_ */
+    unsigned char align;    /* AL_ */
+    unsigned char indent;   /* nesting level */
+    unsigned char space;    /* TEXT/BOX: a space comes before it;
+                               BLOCK: gap in half lines; BULLET: list depth */
+    short link;             /* index into the link table, or -1 */
+    unsigned long color;    /* 0xRRGGBB or COLOR_DEFAULT */
+    long text, len;         /* text in the pool */
+} DocItem;
+
+typedef struct {
+    DocItem *items;
+    long nitems, items_cap;
+    char *pool;             /* item text and link targets */
+    long pool_len, pool_cap;
+    long *links;            /* pool offsets of NUL-terminated hrefs */
+    long nlinks, links_cap;
+    long base;              /* pool offset of <base href>, or -1 */
+    char title[128];
+    unsigned long bgcolor, text_color, link_color;   /* or COLOR_DEFAULT */
+} Doc;
+
+/* Parse HTML (any encoding the text module understands). NULL if out of memory. */
+Doc *doc_from_html(const char *src, long len);
+
+/* Show plain text (text/plain pages, View Source) in the fixed font. */
+Doc *doc_from_text(const char *src, long len);
+
+void doc_free(Doc *doc);
+
+const char *doc_text(const Doc *doc, const DocItem *it);
+const char *doc_link(const Doc *doc, int link);
+const char *doc_base(const Doc *doc);   /* NULL if none */
+
+/* Parse "#rrggbb", "rrggbb" or a colour name. COLOR_DEFAULT if unknown. */
+unsigned long html_parse_color(const char *s);
+
+#endif

@@ -1,0 +1,977 @@
+/* A forgiving HTML parser: tag soup in, a flat list of styled items out. */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+
+#include "html.h"
+#include "text.h"
+
+#define MAX_NEST  16
+#define WORD_MAX  512
+#define URL_MAX_ATTR 1024
+
+/* Case-insensitive compare (libnix may lack strcasecmp). */
+static int ci_eq(const char *a, const char *b)
+{
+    while (*a && tolower((unsigned char)*a) == tolower((unsigned char)*b)) {
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static int ci_prefix(const char *s, const char *prefix, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n; i++)
+        if (tolower((unsigned char)s[i]) != tolower((unsigned char)prefix[i]))
+            return 0;
+    return 1;
+}
+
+typedef struct {
+    Doc *doc;
+    int bold, italic, underline, fixed, pre, small, big;
+    int heading;                 /* 0 or 1..6 */
+    int link;                    /* current link index or -1 */
+    unsigned long colors[MAX_NEST];
+    int ncolors;
+    int aligns[MAX_NEST];
+    int naligns;
+    int para_align;              /* -1 if the paragraph has no align= */
+    int indent, dd;
+    struct { int ordered, counter; } lists[MAX_NEST];
+    int nlists;
+    int pending_space;           /* whitespace seen since the last word */
+    int at_line_start;           /* nothing on the line yet */
+    int pre_skip_nl;             /* drop a newline right after <pre> */
+    int column;                  /* column inside <pre>, for tabs */
+    char word[WORD_MAX];
+    int wlen;
+    int failed;                  /* out of memory */
+} Parser;
+
+/* ------------------------------------------------------------------ */
+/* Doc building                                                        */
+
+static long pool_add(Parser *p, const char *s, long n)
+{
+    Doc *d = p->doc;
+    long at;
+    if (d->pool_len + n + 1 > d->pool_cap) {
+        long ncap = d->pool_cap ? d->pool_cap : 4096;
+        char *np;
+        while (d->pool_len + n + 1 > ncap)
+            ncap *= 2;
+        np = realloc(d->pool, (size_t)ncap);
+        if (!np) {
+            p->failed = 1;
+            return 0;
+        }
+        d->pool = np;
+        d->pool_cap = ncap;
+    }
+    at = d->pool_len;
+    memcpy(d->pool + at, s, (size_t)n);
+    d->pool[at + n] = '\0';
+    d->pool_len += n + 1;
+    return at;
+}
+
+static int cur_align(Parser *p)
+{
+    if (p->para_align >= 0)
+        return p->para_align;
+    return p->naligns ? p->aligns[p->naligns - 1] : AL_LEFT;
+}
+
+static int cur_size(Parser *p)
+{
+    switch (p->heading) {
+    case 1: return SZ_H1;
+    case 2: return SZ_H2;
+    case 3: return SZ_H3;
+    case 4: return SZ_NORMAL;
+    case 5: case 6: return SZ_SMALL;
+    }
+    if (p->big) return SZ_H3;
+    if (p->small) return SZ_SMALL;
+    return SZ_NORMAL;
+}
+
+static DocItem *add_item(Parser *p, int type, const char *text, long len)
+{
+    Doc *d = p->doc;
+    DocItem *it;
+    int indent;
+
+    if (p->failed)
+        return NULL;
+    if (d->nitems == d->items_cap) {
+        long ncap = d->items_cap ? d->items_cap * 2 : 1024;
+        DocItem *ni = realloc(d->items, (size_t)ncap * sizeof(DocItem));
+        if (!ni) {
+            p->failed = 1;
+            return NULL;
+        }
+        d->items = ni;
+        d->items_cap = ncap;
+    }
+    it = &d->items[d->nitems++];
+    memset(it, 0, sizeof(*it));
+    it->type = (unsigned char)type;
+    it->style = (unsigned char)((p->bold || (p->heading && p->heading <= 6) ? ST_BOLD : 0) |
+                                (p->italic ? ST_ITALIC : 0) |
+                                (p->underline ? ST_UNDERLINE : 0) |
+                                (p->fixed || p->pre ? ST_FIXED : 0));
+    it->size = (unsigned char)cur_size(p);
+    it->align = (unsigned char)cur_align(p);
+    indent = p->indent + p->dd;
+    it->indent = (unsigned char)(indent > 40 ? 40 : indent);
+    it->link = (short)p->link;
+    it->color = p->ncolors ? p->colors[p->ncolors - 1] : COLOR_DEFAULT;
+    it->text = text ? pool_add(p, text, len) : 0;
+    it->len = text ? len : 0;
+    return it;
+}
+
+/* Emit the word being collected. */
+static void flush_word(Parser *p)
+{
+    DocItem *it;
+    if (p->wlen == 0)
+        return;
+    it = add_item(p, IT_TEXT, p->word, p->wlen);
+    if (it)
+        it->space = (unsigned char)(p->pending_space && !p->at_line_start);
+    p->wlen = 0;
+    p->pending_space = 0;
+    p->at_line_start = 0;
+}
+
+static void add_char(Parser *p, char c)
+{
+    if (p->wlen == WORD_MAX - 1) {
+        /* Very long word: emit what we have; the rest follows with no space,
+           so the layout keeps the pieces together. */
+        int saved = p->pending_space;
+        flush_word(p);
+        p->pending_space = 0;
+        (void)saved;
+    }
+    p->word[p->wlen++] = c;
+    p->column++;
+}
+
+static void block(Parser *p, int gap)
+{
+    Doc *d = p->doc;
+    flush_word(p);
+    p->pending_space = 0;
+    p->at_line_start = 1;
+    if (d->nitems && d->items[d->nitems - 1].type == IT_BLOCK) {
+        DocItem *last = &d->items[d->nitems - 1];
+        if (gap > last->space)
+            last->space = (unsigned char)gap;
+        return;
+    }
+    if (d->nitems == 0)
+        return;                     /* nothing above: no gap needed */
+    {
+        DocItem *it = add_item(p, IT_BLOCK, NULL, 0);
+        if (it)
+            it->space = (unsigned char)gap;
+    }
+}
+
+static void line_break(Parser *p)
+{
+    flush_word(p);
+    add_item(p, IT_BREAK, NULL, 0);
+    p->pending_space = 0;
+    p->at_line_start = 1;
+    p->column = 0;
+}
+
+static void add_box(Parser *p, const char *text)
+{
+    DocItem *it;
+    flush_word(p);
+    it = add_item(p, IT_BOX, text, (long)strlen(text));
+    if (it)
+        it->space = (unsigned char)(p->pending_space && !p->at_line_start);
+    p->pending_space = 0;
+    p->at_line_start = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Entities                                                            */
+
+/* Latin-1 names for code points 160..255, in order. */
+static const char *const latin1_names[96] = {
+    "nbsp", "iexcl", "cent", "pound", "curren", "yen", "brvbar", "sect",
+    "uml", "copy", "ordf", "laquo", "not", "shy", "reg", "macr",
+    "deg", "plusmn", "sup2", "sup3", "acute", "micro", "para", "middot",
+    "cedil", "sup1", "ordm", "raquo", "frac14", "frac12", "frac34", "iquest",
+    "Agrave", "Aacute", "Acirc", "Atilde", "Auml", "Aring", "AElig", "Ccedil",
+    "Egrave", "Eacute", "Ecirc", "Euml", "Igrave", "Iacute", "Icirc", "Iuml",
+    "ETH", "Ntilde", "Ograve", "Oacute", "Ocirc", "Otilde", "Ouml", "times",
+    "Oslash", "Ugrave", "Uacute", "Ucirc", "Uuml", "Yacute", "THORN", "szlig",
+    "agrave", "aacute", "acirc", "atilde", "auml", "aring", "aelig", "ccedil",
+    "egrave", "eacute", "ecirc", "euml", "igrave", "iacute", "icirc", "iuml",
+    "eth", "ntilde", "ograve", "oacute", "ocirc", "otilde", "ouml", "divide",
+    "oslash", "ugrave", "uacute", "ucirc", "uuml", "yacute", "thorn", "yuml"
+};
+
+static const struct { const char *name; unsigned long cp; } other_entities[] = {
+    { "amp", '&' }, { "lt", '<' }, { "gt", '>' }, { "quot", '"' }, { "apos", '\'' },
+    { "ndash", 0x2013 }, { "mdash", 0x2014 }, { "lsquo", 0x2018 }, { "rsquo", 0x2019 },
+    { "sbquo", 0x201A }, { "ldquo", 0x201C }, { "rdquo", 0x201D }, { "bdquo", 0x201E },
+    { "hellip", 0x2026 }, { "bull", 0x2022 }, { "trade", 0x2122 }, { "euro", 0x20AC },
+    { "minus", 0x2212 }, { "ensp", ' ' }, { "emsp", ' ' }, { "thinsp", ' ' },
+    { "prime", 0x2032 }, { "Prime", 0x2033 }, { "rarr", '>' }, { "larr", '<' },
+};
+
+/* Decode the entity at s (just after '&'). Returns the number of bytes used
+   (including a trailing ';') and stores the Latin-1 character, or 0. */
+static int decode_entity(const char *s, const char *end, unsigned char *out)
+{
+    char name[12];
+    int n = 0, i;
+    unsigned long cp;
+
+    if (s < end && *s == '#') {
+        const char *q = s + 1;
+        int hex = 0;
+        cp = 0;
+        if (q < end && (*q == 'x' || *q == 'X')) {
+            hex = 1;
+            q++;
+        }
+        while (q < end && (hex ? isxdigit((unsigned char)*q) : isdigit((unsigned char)*q)) && q - s < 10) {
+            int v = isdigit((unsigned char)*q) ? *q - '0' : (tolower((unsigned char)*q) - 'a' + 10);
+            cp = cp * (hex ? 16 : 10) + (unsigned long)v;
+            q++;
+        }
+        if (q == s + 1 + hex)
+            return 0;
+        if (q < end && *q == ';')
+            q++;
+        if (cp >= 0x80 && cp < 0xA0)
+            cp = text_cp1252(cp);           /* pages often mean Windows-1252 */
+        *out = text_latin1_for(cp);
+        return (int)(q - s);
+    }
+
+    while (s + n < end && n < 10 && isalnum((unsigned char)s[n])) {
+        name[n] = s[n];
+        n++;
+    }
+    name[n] = '\0';
+    if (n == 0)
+        return 0;
+
+    for (i = 0; i < 96; i++)
+        if (strcmp(name, latin1_names[i]) == 0) {
+            *out = (unsigned char)(160 + i);
+            goto found;
+        }
+    for (i = 0; i < (int)(sizeof(other_entities) / sizeof(other_entities[0])); i++)
+        if (strcmp(name, other_entities[i].name) == 0) {
+            *out = text_latin1_for(other_entities[i].cp);
+            goto found;
+        }
+    return 0;
+
+found:
+    if (s + n < end && s[n] == ';')
+        n++;
+    return n;
+}
+
+/* Copy src to out decoding entities (for attribute values and the title). */
+static void decode_into(const char *src, int srclen, char *out, int outlen)
+{
+    const char *s = src, *end = src + srclen;
+    int n = 0;
+    while (s < end && n < outlen - 1) {
+        unsigned char c;
+        int used;
+        if (*s == '&' && (used = decode_entity(s + 1, end, &c)) > 0) {
+            out[n++] = (char)c;
+            s += used + 1;
+        } else {
+            out[n++] = *s++;
+        }
+    }
+    out[n] = '\0';
+}
+
+/* ------------------------------------------------------------------ */
+/* Text                                                                */
+
+static void text_char(Parser *p, unsigned char c)
+{
+    if (p->pre) {
+        if (c == '\n') {
+            if (p->pre_skip_nl && p->wlen == 0 && p->at_line_start) {
+                p->pre_skip_nl = 0;
+                return;
+            }
+            p->pre_skip_nl = 0;
+            line_break(p);
+            return;
+        }
+        p->pre_skip_nl = 0;
+        if (c == '\t') {
+            do
+                add_char(p, ' ');
+            while (p->column % 8);
+            return;
+        }
+        add_char(p, (char)c);
+        return;
+    }
+
+    if (c == ' ' || c == '\n' || c == '\t' || c == '\f') {
+        flush_word(p);
+        p->pending_space = 1;
+        return;
+    }
+    add_char(p, (char)c);
+}
+
+/* ------------------------------------------------------------------ */
+/* Tags                                                                */
+
+static int name_is(const char *name, const char *s)
+{
+    return strcmp(name, s) == 0;
+}
+
+/* Find attribute 'want' in the attribute text of a tag. */
+static int get_attr(const char *a, int alen, const char *want, char *out, int outlen)
+{
+    const char *end = a + alen;
+    size_t wlen = strlen(want);
+
+    while (a < end) {
+        const char *name, *val = NULL;
+        int nlen, vlen = 0;
+
+        while (a < end && (isspace((unsigned char)*a) || *a == '/'))
+            a++;
+        name = a;
+        while (a < end && !isspace((unsigned char)*a) && *a != '=' && *a != '>' && *a != '/')
+            a++;
+        nlen = (int)(a - name);
+        while (a < end && isspace((unsigned char)*a))
+            a++;
+        if (a < end && *a == '=') {
+            a++;
+            while (a < end && isspace((unsigned char)*a))
+                a++;
+            if (a < end && (*a == '"' || *a == '\'')) {
+                char q = *a++;
+                val = a;
+                while (a < end && *a != q)
+                    a++;
+                vlen = (int)(a - val);
+                if (a < end)
+                    a++;
+            } else {
+                val = a;
+                while (a < end && !isspace((unsigned char)*a) && *a != '>')
+                    a++;
+                vlen = (int)(a - val);
+            }
+        }
+        if (nlen == 0) {
+            if (a < end)
+                a++;
+            continue;
+        }
+        if ((size_t)nlen == wlen) {
+            int i, same = 1;
+            for (i = 0; i < nlen; i++)
+                if (tolower((unsigned char)name[i]) != want[i]) {
+                    same = 0;
+                    break;
+                }
+            if (same) {
+                if (val)
+                    decode_into(val, vlen, out, outlen);
+                else if (outlen > 0)
+                    out[0] = '\0';
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static const struct { const char *name; unsigned long rgb; } color_names[] = {
+    { "black", 0x000000 }, { "white", 0xFFFFFF }, { "red", 0xFF0000 }, { "green", 0x008000 },
+    { "blue", 0x0000FF }, { "yellow", 0xFFFF00 }, { "navy", 0x000080 }, { "maroon", 0x800000 },
+    { "purple", 0x800080 }, { "gray", 0x808080 }, { "grey", 0x808080 }, { "silver", 0xC0C0C0 },
+    { "teal", 0x008080 }, { "olive", 0x808000 }, { "lime", 0x00FF00 }, { "aqua", 0x00FFFF },
+    { "fuchsia", 0xFF00FF }, { "orange", 0xFFA500 }, { "brown", 0xA52A2A }, { "pink", 0xFFC0CB },
+};
+
+unsigned long html_parse_color(const char *s)
+{
+    int i, n;
+    unsigned long v = 0;
+
+    while (*s == ' ')
+        s++;
+    if (*s == '#')
+        s++;
+    for (n = 0; n < 6 && isxdigit((unsigned char)s[n]); n++)
+        v = v * 16 + (unsigned long)(isdigit((unsigned char)s[n]) ? s[n] - '0' : tolower((unsigned char)s[n]) - 'a' + 10);
+    if (n == 6 && !isalnum((unsigned char)s[6]))
+        return v;
+    if (n == 3 && !isalnum((unsigned char)s[3])) {      /* #rgb */
+        unsigned long r = (v >> 8) & 15, g = (v >> 4) & 15, b = v & 15;
+        return (r * 17) << 16 | (g * 17) << 8 | b * 17;
+    }
+    for (i = 0; i < (int)(sizeof(color_names) / sizeof(color_names[0])); i++) {
+        const char *a = color_names[i].name, *b = s;
+        while (*a && tolower((unsigned char)*b) == *a) {
+            a++;
+            b++;
+        }
+        if (!*a && !isalnum((unsigned char)*b))
+            return color_names[i].rgb;
+    }
+    return COLOR_DEFAULT;
+}
+
+static int parse_align(const char *a, int alen, int fallback)
+{
+    char v[16];
+    if (!get_attr(a, alen, "align", v, sizeof(v)))
+        return fallback;
+    if (ci_eq(v, "center") || ci_eq(v, "middle"))
+        return AL_CENTER;
+    if (ci_eq(v, "right"))
+        return AL_RIGHT;
+    return AL_LEFT;
+}
+
+static void push_align(Parser *p, int al)
+{
+    if (p->naligns < MAX_NEST)
+        p->aligns[p->naligns] = al;
+    p->naligns++;
+}
+
+static void pop_align(Parser *p)
+{
+    if (p->naligns > 0)
+        p->naligns--;
+}
+
+static void dec(int *v)
+{
+    if (*v > 0)
+        (*v)--;
+}
+
+/* Skip to the matching closing tag of a raw-text element (script, style...).
+   Returns a pointer just past it. If 'collect' is set, the text is copied. */
+static const char *skip_raw(const char *s, const char *end, const char *name, char *collect, int clen)
+{
+    size_t n = strlen(name);
+    const char *start = s;
+    while (s < end) {
+        if (*s == '<' && s + 1 < end && s[1] == '/' && (size_t)(end - s) > n + 1 &&
+            ci_prefix(s + 2, name, n)) {
+            if (collect)
+                decode_into(start, (int)(s - start), collect, clen);
+            s += 2 + n;
+            while (s < end && *s != '>')
+                s++;
+            return s < end ? s + 1 : s;
+        }
+        s++;
+    }
+    if (collect)
+        decode_into(start, (int)(s - start), collect, clen);
+    return end;
+}
+
+static void collapse_spaces(char *s)
+{
+    char *o = s, *i = s;
+    int sp = 1;
+    for (; *i; i++) {
+        if (isspace((unsigned char)*i)) {
+            if (!sp)
+                *o++ = ' ';
+            sp = 1;
+        } else {
+            *o++ = *i;
+            sp = 0;
+        }
+    }
+    if (o > s && o[-1] == ' ')
+        o--;
+    *o = '\0';
+}
+
+static void start_list(Parser *p, int ordered, const char *a, int alen)
+{
+    char v[16];
+    block(p, p->nlists == 0 ? 2 : 0);
+    if (p->nlists < MAX_NEST) {
+        p->lists[p->nlists].ordered = ordered;
+        p->lists[p->nlists].counter = 1;
+        if (ordered && get_attr(a, alen, "start", v, sizeof(v)))
+            p->lists[p->nlists].counter = atoi(v);
+    }
+    p->nlists++;
+    p->indent++;
+}
+
+static void end_list(Parser *p)
+{
+    if (p->nlists > 0) {
+        p->nlists--;
+        dec(&p->indent);
+    }
+    block(p, p->nlists == 0 ? 2 : 0);
+}
+
+static void list_item(Parser *p)
+{
+    DocItem *it;
+    char num[16];
+    int depth = p->nlists > 0 ? p->nlists - 1 : 0;
+
+    block(p, 0);
+    if (p->nlists > 0 && depth < MAX_NEST && p->lists[depth].ordered) {
+        snprintf(num, sizeof(num), "%d.", p->lists[depth].counter++);
+        it = add_item(p, IT_BULLET, num, (long)strlen(num));
+    } else {
+        it = add_item(p, IT_BULLET, NULL, 0);
+    }
+    if (it)
+        it->space = (unsigned char)depth;
+    p->at_line_start = 1;
+}
+
+static void input_box(Parser *p, const char *a, int alen)
+{
+    char type[16], val[80], tmp[16];
+    int size;
+
+    if (!get_attr(a, alen, "type", type, sizeof(type)))
+        strcpy(type, "text");
+    if (ci_eq(type, "hidden"))
+        return;
+    if (ci_eq(type, "submit") || ci_eq(type, "button") || ci_eq(type, "reset")) {
+        if (!get_attr(a, alen, "value", val, sizeof(val)) || !val[0])
+            strcpy(val, ci_eq(type, "reset") ? "Reset" : "Submit");
+        add_box(p, val);
+        return;
+    }
+    if (ci_eq(type, "image")) {
+        if (!get_attr(a, alen, "alt", val, sizeof(val)) || !val[0])
+            strcpy(val, "Submit");
+        add_box(p, val);
+        return;
+    }
+    if (ci_eq(type, "checkbox")) {
+        add_box(p, get_attr(a, alen, "checked", tmp, sizeof(tmp)) ? "X" : " ");
+        return;
+    }
+    if (ci_eq(type, "radio")) {
+        add_box(p, get_attr(a, alen, "checked", tmp, sizeof(tmp)) ? "*" : " ");
+        return;
+    }
+    /* text-like field: a box sized by size= (default 20) showing its value */
+    size = get_attr(a, alen, "size", tmp, sizeof(tmp)) ? atoi(tmp) : 20;
+    if (size < 4) size = 4;
+    if (size > 40) size = 40;
+    if (!get_attr(a, alen, "value", val, sizeof(val)))
+        val[0] = '\0';
+    {
+        char field[48];
+        int n = (int)strlen(val);
+        if (n > size)
+            n = size;
+        memcpy(field, val, (size_t)n);
+        while (n < size)
+            field[n++] = ' ';
+        field[n] = '\0';
+        add_box(p, field);
+    }
+}
+
+/* Handle one tag. Returns where parsing continues (raw-text elements skip
+   ahead past their closing tag). */
+static const char *handle_tag(Parser *p, const char *name, int closing,
+                              const char *a, int alen, const char *after, const char *end)
+{
+    char v[URL_MAX_ATTR];
+
+    /* A tag ends the word being collected, so the word keeps the style it
+       was written in. (No space is added: "foo<b>bar</b>" stays joined.) */
+    flush_word(p);
+
+    /* Raw-text elements */
+    if (!closing && (name_is(name, "script") || name_is(name, "style")))
+        return skip_raw(after, end, name, NULL, 0);
+    if (!closing && name_is(name, "title")) {
+        after = skip_raw(after, end, "title", p->doc->title, sizeof(p->doc->title));
+        collapse_spaces(p->doc->title);
+        return after;
+    }
+    if (!closing && name_is(name, "textarea")) {
+        after = skip_raw(after, end, "textarea", NULL, 0);
+        add_box(p, "                    ");
+        return after;
+    }
+    if (!closing && name_is(name, "select")) {
+        after = skip_raw(after, end, "select", NULL, 0);
+        add_box(p, "Menu");
+        return after;
+    }
+
+    /* Inline styles */
+    if (name_is(name, "b") || name_is(name, "strong")) {
+        if (closing) dec(&p->bold); else p->bold++;
+    } else if (name_is(name, "i") || name_is(name, "em") || name_is(name, "cite") ||
+               name_is(name, "var") || name_is(name, "dfn")) {
+        if (closing) dec(&p->italic); else p->italic++;
+    } else if (name_is(name, "u") || name_is(name, "ins")) {
+        if (closing) dec(&p->underline); else p->underline++;
+    } else if (name_is(name, "tt") || name_is(name, "code") || name_is(name, "kbd") || name_is(name, "samp")) {
+        if (closing) dec(&p->fixed); else p->fixed++;
+    } else if (name_is(name, "small")) {
+        if (closing) dec(&p->small); else p->small++;
+    } else if (name_is(name, "big")) {
+        if (closing) dec(&p->big); else p->big++;
+    } else if (name_is(name, "font")) {
+        if (closing) {
+            if (p->ncolors > 0) p->ncolors--;
+        } else {
+            unsigned long c = COLOR_DEFAULT;
+            if (get_attr(a, alen, "color", v, sizeof(v)))
+                c = html_parse_color(v);
+            if (c == COLOR_DEFAULT && p->ncolors)
+                c = p->colors[p->ncolors - 1];
+            if (p->ncolors < MAX_NEST)
+                p->colors[p->ncolors++] = c;
+        }
+    } else if (name_is(name, "a")) {
+        if (closing) {
+            flush_word(p);
+            p->link = -1;
+        } else if (get_attr(a, alen, "href", v, sizeof(v))) {
+            Doc *d = p->doc;
+            flush_word(p);
+            if (d->nlinks == d->links_cap) {
+                long ncap = d->links_cap ? d->links_cap * 2 : 64;
+                long *nl = realloc(d->links, (size_t)ncap * sizeof(long));
+                if (!nl) {
+                    p->failed = 1;
+                    return after;
+                }
+                d->links = nl;
+                d->links_cap = ncap;
+            }
+            d->links[d->nlinks] = pool_add(p, v, (long)strlen(v));
+            p->link = (int)d->nlinks++;
+            if (p->link > 32000)
+                p->link = -1;
+        }
+
+    /* Line and block structure */
+    } else if (name_is(name, "br")) {
+        line_break(p);
+    } else if (name_is(name, "p")) {
+        block(p, 2);
+        p->para_align = closing ? -1 : parse_align(a, alen, -1);
+    } else if (name[0] == 'h' && name[1] >= '1' && name[1] <= '6' && !name[2]) {
+        block(p, 2);
+        if (closing) {
+            p->heading = 0;
+            p->para_align = -1;
+        } else {
+            p->heading = name[1] - '0';
+            p->para_align = parse_align(a, alen, -1);
+        }
+    } else if (name_is(name, "center")) {
+        block(p, 0);
+        if (closing) pop_align(p); else push_align(p, AL_CENTER);
+    } else if (name_is(name, "div") || name_is(name, "section") || name_is(name, "article") ||
+               name_is(name, "header") || name_is(name, "footer") || name_is(name, "nav") ||
+               name_is(name, "main") || name_is(name, "aside") || name_is(name, "figure") ||
+               name_is(name, "form") || name_is(name, "noscript") || name_is(name, "caption") ||
+               name_is(name, "fieldset") || name_is(name, "figcaption")) {
+        block(p, 0);
+        if (closing) pop_align(p); else push_align(p, parse_align(a, alen, cur_align(p)));
+    } else if (name_is(name, "address")) {
+        block(p, 0);
+        if (closing) dec(&p->italic); else p->italic++;
+    } else if (name_is(name, "blockquote")) {
+        block(p, 2);
+        if (closing) dec(&p->indent); else p->indent++;
+    } else if (name_is(name, "ul") || name_is(name, "menu") || name_is(name, "dir")) {
+        if (closing) end_list(p); else start_list(p, 0, a, alen);
+    } else if (name_is(name, "ol")) {
+        if (closing) end_list(p); else start_list(p, 1, a, alen);
+    } else if (name_is(name, "li")) {
+        if (!closing) list_item(p);
+    } else if (name_is(name, "dl")) {
+        block(p, p->dd ? 0 : 1);
+        if (closing) p->dd = 0;
+    } else if (name_is(name, "dt")) {
+        block(p, 0);
+        if (!closing) p->dd = 0;
+    } else if (name_is(name, "dd")) {
+        block(p, 0);
+        if (!closing) p->dd = 1;
+    } else if (name_is(name, "pre") || name_is(name, "listing") || name_is(name, "xmp")) {
+        block(p, 2);
+        if (closing) {
+            dec(&p->pre);
+        } else {
+            p->pre++;
+            p->pre_skip_nl = 1;
+            p->column = 0;
+        }
+    } else if (name_is(name, "hr")) {
+        block(p, 1);
+        add_item(p, IT_HR, NULL, 0);
+        block(p, 1);
+    } else if (name_is(name, "table")) {
+        block(p, 1);
+    } else if (name_is(name, "tr")) {
+        block(p, 0);
+    } else if (name_is(name, "td") || name_is(name, "th")) {
+        if (name_is(name, "th")) {
+            if (closing) dec(&p->bold); else p->bold++;
+        }
+        flush_word(p);
+        p->pending_space = 1;
+
+    /* Replaced elements */
+    } else if (name_is(name, "img") && !closing) {
+        if (get_attr(a, alen, "alt", v, sizeof(v))) {
+            collapse_spaces(v);
+            if (v[0])
+                add_box(p, v);
+        } else {
+            add_box(p, "Image");
+        }
+    } else if (name_is(name, "input") && !closing) {
+        input_box(p, a, alen);
+
+    /* Document-level */
+    } else if (name_is(name, "body") && !closing) {
+        Doc *d = p->doc;
+        if (get_attr(a, alen, "bgcolor", v, sizeof(v))) d->bgcolor = html_parse_color(v);
+        if (get_attr(a, alen, "text", v, sizeof(v)))    d->text_color = html_parse_color(v);
+        if (get_attr(a, alen, "link", v, sizeof(v)))    d->link_color = html_parse_color(v);
+    } else if (name_is(name, "base") && !closing) {
+        if (get_attr(a, alen, "href", v, sizeof(v)))
+            p->doc->base = pool_add(p, v, (long)strlen(v));
+    } else if (name_is(name, "plaintext") && !closing) {
+        /* Everything after this is plain text. */
+        block(p, 2);
+        p->pre++;
+        p->pre_skip_nl = 1;
+        while (after < end)
+            text_char(p, (unsigned char)*after++);
+    }
+    return after;
+}
+
+/* ------------------------------------------------------------------ */
+
+static Doc *new_doc(void)
+{
+    Doc *d = calloc(1, sizeof(Doc));
+    if (!d)
+        return NULL;
+    d->base = -1;
+    d->bgcolor = d->text_color = d->link_color = COLOR_DEFAULT;
+    return d;
+}
+
+static void init_parser(Parser *p, Doc *d)
+{
+    memset(p, 0, sizeof(*p));
+    p->doc = d;
+    p->link = -1;
+    p->para_align = -1;
+    p->at_line_start = 1;
+}
+
+static Doc *finish(Parser *p, char *buf)
+{
+    flush_word(p);
+    free(buf);
+    if (p->failed) {
+        doc_free(p->doc);
+        return NULL;
+    }
+    return p->doc;
+}
+
+Doc *doc_from_html(const char *src, long len)
+{
+    Parser p;
+    Doc *d = new_doc();
+    char *buf;
+    const char *s, *end;
+
+    if (!d)
+        return NULL;
+    buf = malloc((size_t)len + 1);
+    if (!buf) {
+        free(d);
+        return NULL;
+    }
+    memcpy(buf, src, (size_t)len);
+    len = text_normalize(buf, len);
+    init_parser(&p, d);
+
+    s = buf;
+    end = buf + len;
+    while (s < end && !p.failed) {
+        unsigned char c = (unsigned char)*s;
+
+        if (c == '<' && s + 1 < end) {
+            const char *t = s + 1;
+            int closing = 0;
+
+            if (*t == '!' || *t == '?') {
+                if (end - t >= 3 && t[0] == '!' && t[1] == '-' && t[2] == '-') {
+                    const char *close = t + 3;
+                    while (close + 2 < end && !(close[0] == '-' && close[1] == '-' && close[2] == '>'))
+                        close++;
+                    s = close + 2 < end ? close + 3 : end;
+                } else {
+                    while (s < end && *s != '>')
+                        s++;
+                    if (s < end)
+                        s++;
+                }
+                continue;
+            }
+            if (*t == '/') {
+                closing = 1;
+                t++;
+            }
+            if (t < end && isalpha((unsigned char)*t)) {
+                char name[16];
+                int n = 0;
+                const char *attrs, *gt;
+                char quote = 0;
+
+                while (t < end && (isalnum((unsigned char)*t) || *t == '-' || *t == ':')) {
+                    if (n < (int)sizeof(name) - 1)
+                        name[n++] = (char)tolower((unsigned char)*t);
+                    t++;
+                }
+                name[n] = '\0';
+                attrs = t;
+                gt = t;
+                while (gt < end) {
+                    if (quote) {
+                        if (*gt == quote)
+                            quote = 0;
+                    } else if (*gt == '"' || *gt == '\'') {
+                        /* only treat as a quote right after '=' (or spaces after it) */
+                        const char *b = gt - 1;
+                        while (b > attrs && isspace((unsigned char)*b))
+                            b--;
+                        if (*b == '=')
+                            quote = *gt;
+                    } else if (*gt == '>') {
+                        break;
+                    }
+                    gt++;
+                }
+                s = handle_tag(&p, name, closing, attrs, (int)(gt - attrs), gt < end ? gt + 1 : end, end);
+                continue;
+            }
+            /* A lone '<' is text. */
+        }
+
+        if (c == '&') {
+            unsigned char ch;
+            int used = decode_entity(s + 1, end, &ch);
+            if (used > 0) {
+                /* A decoded character is never whitespace-collapsed, except
+                   that &nbsp; (0xA0) stays a non-breaking space. */
+                if (p.pre && ch == '\n')
+                    text_char(&p, ch);
+                else
+                    add_char(&p, (char)ch);
+                s += used + 1;
+                continue;
+            }
+        }
+
+        text_char(&p, c);
+        s++;
+    }
+    return finish(&p, buf);
+}
+
+Doc *doc_from_text(const char *src, long len)
+{
+    Parser p;
+    Doc *d = new_doc();
+    char *buf;
+    long i;
+
+    if (!d)
+        return NULL;
+    buf = malloc((size_t)len + 1);
+    if (!buf) {
+        free(d);
+        return NULL;
+    }
+    memcpy(buf, src, (size_t)len);
+    len = text_normalize(buf, len);
+    init_parser(&p, d);
+    p.pre = 1;
+    for (i = 0; i < len && !p.failed; i++)
+        text_char(&p, (unsigned char)buf[i]);
+    return finish(&p, buf);
+}
+
+void doc_free(Doc *doc)
+{
+    if (!doc)
+        return;
+    free(doc->items);
+    free(doc->pool);
+    free(doc->links);
+    free(doc);
+}
+
+const char *doc_text(const Doc *doc, const DocItem *it)
+{
+    return it->len ? doc->pool + it->text : "";
+}
+
+const char *doc_link(const Doc *doc, int link)
+{
+    if (link < 0 || link >= doc->nlinks)
+        return NULL;
+    return doc->pool + doc->links[link];
+}
+
+const char *doc_base(const Doc *doc)
+{
+    return doc->base >= 0 ? doc->pool + doc->base : NULL;
+}

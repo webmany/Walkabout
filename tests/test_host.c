@@ -70,12 +70,13 @@ int main(void)
 
     /* text_normalize */
     CHECK_STR(normalized("a\r\nb\rc\nd"), "a\nb\nc\nd");
-    CHECK_STR(normalized("tab\there"), "tab here");
+    CHECK_STR(normalized("tab\there"), "tab\there");                /* tabs kept for <pre> */
     CHECK_STR(normalized("caf\xc3\xa9"), "caf\xe9");               /* UTF-8 e-acute -> Latin-1 */
     CHECK_STR(normalized("caf\xe9"), "caf\xe9");                   /* already Latin-1 */
     CHECK_STR(normalized("\xe2\x80\x9cquote\xe2\x80\x9d"), "\"quote\"");
     CHECK_STR(normalized("snow\xe2\x98\x83man"), "snow?man");      /* not in Latin-1 */
-    CHECK_STR(normalized("x\x85y"), "x?y");                        /* C1 control */
+    CHECK_STR(normalized("x\x85y"), "x.y");                        /* Windows-1252 ellipsis */
+    CHECK_STR(normalized("\x93hi\x94"), "\"hi\"");                 /* Windows-1252 quotes */
     CHECK_STR(normalized("\xf0\x9f\x98\x80!"), "?!");              /* emoji */
     {
         char buf[8] = "ab\r\n";

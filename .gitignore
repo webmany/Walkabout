@@ -2,3 +2,4 @@ build/
 /BoingBrowse
 *.o
 *.uaem
+tools/amiga/Ptr
