@@ -38,6 +38,12 @@ static const char *flat(const Doc *d)
         case IT_BLOCK:  n += snprintf(buf + n, sizeof(buf) - (size_t)n, "/"); break;
         case IT_HR:     n += snprintf(buf + n, sizeof(buf) - (size_t)n, "="); break;
         case IT_BULLET: n += snprintf(buf + n, sizeof(buf) - (size_t)n, "*%s ", doc_text(d, it)); break;
+        case IT_TABLE:     n += snprintf(buf + n, sizeof(buf) - (size_t)n, "<T>"); break;
+        case IT_ROW:       n += snprintf(buf + n, sizeof(buf) - (size_t)n, "<R>"); break;
+        case IT_CELL:      n += snprintf(buf + n, sizeof(buf) - (size_t)n, "<C>"); break;
+        case IT_CELL_END:  n += snprintf(buf + n, sizeof(buf) - (size_t)n, "</C>"); break;
+        case IT_ROW_END:   n += snprintf(buf + n, sizeof(buf) - (size_t)n, "</R>"); break;
+        case IT_TABLE_END: n += snprintf(buf + n, sizeof(buf) - (size_t)n, "</T>"); break;
         }
     }
     return buf;
@@ -350,8 +356,144 @@ static void test_find(void)
     doc_free(d);
 }
 
+static long frag_of(const Layout *lo, const Doc *d, const char *w)
+{
+    long i;
+    for (i = 0; i < lo->nfrags; i++) {
+        const DocItem *it = &d->items[lo->frags[i].item];
+        if (it->type == IT_TEXT && strcmp(doc_text(d, it), w) == 0)
+            return i;
+    }
+    return -1;
+}
+
+static void test_tables(void)
+{
+    Layout lo;
+    Doc *d;
+    const char *h;
+    long a, b, c, x;
+
+    /* structure, with what pages leave out filled in */
+    CHECK_STR(parse_flat("<table border=1><tr><td>a<td>b</table>"), "<T><R><C>a</C><C>b</C></R></T>");
+    CHECK_STR(parse_flat("<table><td>x<tr><td>y</table>z"), "<T><R><C>x</C></R><R><C>y</C></R></T>z");
+    CHECK_STR(parse_flat("<table><tr><td>q"), "<T><R><C>q</C></R></T>");
+    CHECK_STR(parse_flat("<table>hi<tr><td>a</td></tr></table>"), "<T><R><C>hi</C></R><R><C>a</C></R></T>");
+    CHECK_STR(parse_flat("<table><tr><td><table><tr><td>in</table>out</table>"),
+              "<T><R><C><T><R><C>in</C></R></T>out</C></R></T>");
+    CHECK_STR(parse_flat("<td>no table</td>"), "no table");
+    CHECK_STR(parse_flat("<table><caption>Cap</caption><tr><td>a</table>"),
+              "<T><R><C>Cap</C></R><R><C>a</C></R></T>");
+    h = "<table><caption>Cap</caption><tr><td>a<td>b</table>";
+    d = doc_from_html(h, (long)strlen(h));
+    CHECK(d && d->nboxes == 6 && d->boxes[2].caption && d->boxes[2].colspan == 0 && d->boxes[2].align == AL_CENTER);
+    memset(&lo, 0, sizeof(lo));
+    if (d && layout_run(&lo, d, &fake, 400) == 0) {
+        /* the caption spans both columns, unframed */
+        CHECK(lo.nboxes == 4 && lo.boxes[1].border == 0 && lo.boxes[1].w == lo.boxes[2].w + lo.boxes[3].w + 2);
+    }
+    doc_free(d);
+
+    /* attributes */
+    h = "<table border cellpadding=4 width=80% align=center><tr bgcolor=red valign=top>"
+        "<th>H<td colspan=2 rowspan=3 width=50 nowrap>x</table>";
+    d = doc_from_html(h, (long)strlen(h));
+    CHECK(d && d->nboxes == 4);
+    if (d && d->nboxes == 4) {
+        CHECK(d->boxes[0].border == 1 && d->boxes[0].padding == 4 && d->boxes[0].spacing == 2);
+        CHECK(d->boxes[0].width == 80 && d->boxes[0].width_pct && d->boxes[0].align == AL_CENTER);
+        CHECK(d->boxes[2].bgcolor == 0xFF0000 && d->boxes[2].valign == VA_TOP && d->boxes[2].align == AL_CENTER);
+        CHECK(d->boxes[3].colspan == 2 && d->boxes[3].rowspan == 3 && d->boxes[3].width == 50 &&
+              !d->boxes[3].width_pct && d->boxes[3].nowrap && d->boxes[3].align == AL_LEFT);
+        CHECK(find_word(d, "H") && (find_word(d, "H")->style & ST_BOLD));
+        CHECK(find_word(d, "x") && !(find_word(d, "x")->style & ST_BOLD));
+    }
+    doc_free(d);
+
+    memset(&lo, 0, sizeof(lo));
+
+    /* two cells side by side: spacing 2, padding 1, no border */
+    h = "<table><tr><td>aaa<td>bb</table>zz";
+    d = doc_from_html(h, (long)strlen(h));
+    CHECK(layout_run(&lo, d, &fake, 400) == 0);
+    a = frag_of(&lo, d, "aaa");
+    b = frag_of(&lo, d, "bb");
+    c = frag_of(&lo, d, "zz");
+    CHECK(a >= 0 && b >= 0 && c >= 0);
+    if (a >= 0 && b >= 0 && c >= 0) {
+        CHECK(lo.frags[a].x == 11 && lo.frags[b].x == 39);
+        CHECK(lo.frags[a].top == 7 && lo.frags[b].top == 7);
+        CHECK(lo.frags[c].top == 24 && lo.frags[c].x == LAYOUT_MARGIN);
+    }
+    CHECK(lo.nboxes == 3);
+    if (lo.nboxes == 3) {
+        CHECK(lo.boxes[0].kind == LB_TABLE && lo.boxes[0].x == 8 && lo.boxes[0].w == 50 &&
+              lo.boxes[0].top == 4 && lo.boxes[0].h == 20 && lo.boxes[0].border == 0);
+        CHECK(lo.boxes[1].kind == LB_CELL && lo.boxes[1].w == 26 && lo.boxes[2].w == 18 && lo.boxes[2].x == 38);
+    }
+    doc_free(d);
+
+    /* too narrow: the first column wraps; the second is centred down */
+    h = "<table><tr><td>aaa bbb ccc<td>dd</table>";
+    d = doc_from_html(h, (long)strlen(h));
+    layout_run(&lo, d, &fake, 60);
+    a = frag_of(&lo, d, "aaa");
+    b = frag_of(&lo, d, "bbb");
+    c = frag_of(&lo, d, "ccc");
+    x = frag_of(&lo, d, "dd");
+    CHECK(a >= 0 && b >= 0 && c >= 0 && x >= 0);
+    if (a >= 0 && b >= 0 && c >= 0 && x >= 0) {
+        CHECK(lo.frags[a].top == 7 && lo.frags[b].top == 21 && lo.frags[c].top == 35);
+        CHECK(lo.frags[x].top == 21 && lo.frags[x].x == 39);
+        /* in-view search works though frags aren't sorted by position */
+        CHECK(layout_first_visible(&lo, 30) == b);
+        CHECK(layout_hit(&lo, lo.frags[x].x + 2, lo.frags[x].top + 2) == x);
+        CHECK(layout_hit(&lo, lo.frags[c].x + 2, lo.frags[c].top + 2) == c);
+    }
+    doc_free(d);
+
+    /* width=100% with a border stretches the columns evenly */
+    h = "<table border=1 width=100%><tr><td>a<td>b</table>";
+    d = doc_from_html(h, (long)strlen(h));
+    layout_run(&lo, d, &fake, 200);
+    b = frag_of(&lo, d, "b");
+    CHECK(b >= 0 && lo.frags[b].x == 103);
+    CHECK(lo.nboxes == 3 && lo.boxes[0].w == 184 && lo.boxes[0].border == 1 && lo.boxes[1].border == 1);
+    doc_free(d);
+
+    /* colspan spreads its width over the columns it covers */
+    h = "<table><tr><td colspan=2>aaaaaaaaaa<tr><td>a<td>b</table>";
+    d = doc_from_html(h, (long)strlen(h));
+    layout_run(&lo, d, &fake, 400);
+    b = frag_of(&lo, d, "b");
+    CHECK(b >= 0 && lo.frags[b].x == 53);
+    doc_free(d);
+
+    /* rowspan makes the last row it covers taller */
+    h = "<table><tr><td rowspan=2>a<br>b<br>c<td>x<tr><td>y</table>";
+    d = doc_from_html(h, (long)strlen(h));
+    layout_run(&lo, d, &fake, 400);
+    x = frag_of(&lo, d, "y");
+    CHECK(x >= 0 && lo.frags[x].top == 30);
+    doc_free(d);
+
+    /* a table in a cell, and a centred one */
+    h = "<table><tr><td>L<td><table border=1><tr><td>in</table></table>"
+        "<center><table><tr><td>mid</table></center>";
+    d = doc_from_html(h, (long)strlen(h));
+    CHECK(layout_run(&lo, d, &fake, 400) == 0);
+    x = frag_of(&lo, d, "in");
+    CHECK(x >= 0 && lo.frags[x].x > frag_of(&lo, d, "L"));
+    x = frag_of(&lo, d, "mid");
+    CHECK(x >= 0 && lo.frags[x].x > 150 && lo.frags[x].x < 220);
+    doc_free(d);
+
+    layout_free(&lo);
+}
+
 int main(void)
 {
+    test_tables();
     test_find();
     test_images();
     test_parser();

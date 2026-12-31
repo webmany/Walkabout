@@ -468,6 +468,71 @@ static void draw_picture(Page *pg, struct RastPort *rp, const DocItem *it, int x
     }
 }
 
+/* Scale a colour towards black (f < 256) or white (f > 256), in 256ths. */
+static ULONG shade(ULONG rgb, int f)
+{
+    ULONG out = 0;
+    int sh;
+    for (sh = 16; sh >= 0; sh -= 8) {
+        int c = (int)((rgb >> sh) & 0xFF);
+        c = f <= 256 ? c * f / 256 : c + (255 - c) * (f - 256) / 256;
+        out |= (ULONG)(c > 255 ? 255 : c) << sh;
+    }
+    return out;
+}
+
+/* A frame 'n' pixels thick: 'tl' on the top and left edges, 'br' on the
+   bottom and right ones. */
+static void frame(struct RastPort *rp, int x0, int y0, int x1, int y1, int n, LONG tl, LONG br)
+{
+    int k;
+    for (k = 0; k < n && x0 + k < x1 - k && y0 + k < y1 - k; k++) {
+        SetAPen(rp, tl);
+        Move(rp, x0 + k, y1 - k);
+        Draw(rp, x0 + k, y0 + k);
+        Draw(rp, x1 - k, y0 + k);
+        SetAPen(rp, br);
+        Move(rp, x1 - k, y0 + k + 1);
+        Draw(rp, x1 - k, y1 - k);
+        Draw(rp, x0 + k + 1, y1 - k);
+    }
+}
+
+/* Table frames and cell colours that show between top0 and bottom. */
+static void draw_boxes(Page *pg, struct RastPort *rp, const struct IBox *box, long top0, long bottom,
+                       ULONG page_rgb, BOOL mine, BOOL print)
+{
+    const Layout *lo = &pg->layout;
+    long i;
+    LONG light, dark;
+    if (print) {
+        light = pen_for(pg, 0x909090);
+        dark = pen_for(pg, 0x000000);
+    } else {
+        int avg = (int)(((page_rgb >> 16) & 0xFF) + ((page_rgb >> 8) & 0xFF) + (page_rgb & 0xFF)) / 3;
+        light = pen_for(pg, avg > 0xE0 ? 0xD0D0D0 : shade(page_rgb, 400));
+        dark = pen_for(pg, shade(page_rgb, 110));
+    }
+    for (i = 0; i < lo->nboxes; i++) {
+        const LBox *b = &lo->boxes[i];
+        int x0, y0, x1, y1;
+        if (b->top >= bottom || b->top + b->h <= top0 || b->w <= 0 || b->h <= 0)
+            continue;
+        x0 = box->Left + b->x;
+        x1 = x0 + b->w - 1;
+        y0 = box->Top + (int)(b->top - top0);
+        y1 = y0 + b->h - 1;
+        if (b->bg != COLOR_DEFAULT && !mine) {
+            SetAPen(rp, pen_for(pg, b->bg));
+            RectFill(rp, x0, y0 < box->Top - 1 ? box->Top - 1 : y0,
+                     x1, y1 > box->Top + box->Height ? box->Top + box->Height : y1);
+        }
+        if (b->border)
+            frame(rp, x0, y0, x1, y1, b->border,
+                  b->kind == LB_TABLE ? light : dark, b->kind == LB_TABLE ? dark : light);
+    }
+}
+
 /* Draw the document from y = top into box of rp. For printing, the page's
    own colours and background are left out: dark text on white paper. */
 static void draw_page(Page *pg, struct RastPort *rp, struct Layer *layer, const struct IBox *box,
@@ -508,12 +573,16 @@ static void draw_page(Page *pg, struct RastPort *rp, struct Layer *layer, const 
     if (only_image < 0) {
         SetAPen(rp, bg);
         RectFill(rp, r.MinX, r.MinY, r.MaxX, r.MaxY);
+        if (doc && pg->layout.nboxes)
+            draw_boxes(pg, rp, box, top0, bottom,
+                       print ? 0xFFFFFF : !mine && doc->bgcolor != COLOR_DEFAULT ? doc->bgcolor : pr->bg_color,
+                       mine, print);
     }
 
     if (doc) {
         SetDrMd(rp, JAM1);
         for (i = layout_first_visible(&pg->layout, top0);
-             i < pg->layout.nfrags && pg->layout.frags[i].top < bottom; i++) {
+             i < pg->layout.nfrags && pg->layout.frags[i].low < bottom; i++) {
             const Frag *f = &pg->layout.frags[i];
             const DocItem *it = &doc->items[f->item];
             int x = box->Left + f->x;
@@ -526,6 +595,8 @@ static void draw_page(Page *pg, struct RastPort *rp, struct Layer *layer, const 
             LONG pen;
             int iw, ih, ib;
 
+            if (f->top >= bottom || f->top + f->height <= top0)
+                continue;               /* a table cell beside the view's rows */
             if (only_image >= 0) {
                 PageImage *pi;
                 if (it->type != IT_IMAGE)

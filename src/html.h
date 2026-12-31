@@ -13,8 +13,31 @@ enum {
     IT_HR,        /* horizontal rule */
     IT_BULLET,    /* list marker: text "3." for <ol>, empty for <ul> */
     IT_BOX,       /* form control (or image without src), drawn framed */
-    IT_IMAGE      /* <img>: 'image' indexes doc->images; text is the alt text */
+    IT_IMAGE,     /* <img>: 'image' indexes doc->images; text is the alt text */
+    /* Tables: always well nested (the parser closes what the page leaves
+       open). 'image' indexes doc->boxes for TABLE, ROW and CELL. */
+    IT_TABLE,
+    IT_ROW,
+    IT_CELL,
+    IT_CELL_END,
+    IT_ROW_END,
+    IT_TABLE_END
 };
+
+enum { VA_TOP, VA_MIDDLE, VA_BOTTOM };
+
+/* Attributes of a table, row or cell. */
+typedef struct {
+    short width;            /* 0 if not given */
+    unsigned char width_pct;/* width is a percentage */
+    unsigned char align;    /* AL_: table placement, or cell contents */
+    unsigned char valign;   /* VA_ (cells) */
+    unsigned char nowrap;
+    unsigned char caption;  /* a <caption>: colspan 0 means every column */
+    short border, padding, spacing;     /* tables */
+    short colspan, rowspan;             /* cells */
+    unsigned long bgcolor;  /* or COLOR_DEFAULT */
+} DocBox;
 
 /* style bits */
 #define ST_BOLD      1
@@ -38,7 +61,8 @@ typedef struct {
     unsigned char space;    /* TEXT/BOX: a space comes before it;
                                BLOCK: gap in half lines; BULLET: list depth */
     short link;             /* index into the link table, or -1 */
-    short image;            /* IT_IMAGE: index into doc->images */
+    short image;            /* IT_IMAGE: index into doc->images;
+                               table items: index into doc->boxes */
     unsigned long color;    /* 0xRRGGBB or COLOR_DEFAULT */
     long text, len;         /* text in the pool */
 } DocItem;
@@ -60,6 +84,8 @@ typedef struct {
     long nlinks, links_cap;
     DocImage *images;
     long nimages, images_cap;
+    DocBox *boxes;
+    long nboxes, boxes_cap;
     long base;              /* pool offset of <base href>, or -1 */
     char title[128];
     unsigned long bgcolor, text_color, link_color, vlink_color;   /* or COLOR_DEFAULT */

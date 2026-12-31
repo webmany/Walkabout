@@ -10,6 +10,7 @@
 
 #define MAX_NEST  16
 #define WORD_MAX  512
+#define MAX_TABLES 12
 #define URL_MAX_ATTR 1024
 
 /* Case-insensitive compare (libnix may lack strcasecmp). */
@@ -51,6 +52,15 @@ typedef struct {
     char word[WORD_MAX];
     int wlen;
     int failed;                  /* out of memory */
+    struct {                     /* open tables, innermost last */
+        int in_row, in_cell;
+        unsigned char row_align, row_valign;
+        unsigned long row_bg, table_bg;
+        /* state saved at the start of the cell, put back at its end */
+        int naligns, bold, ncolors, nlists, para_align, indent, dd, heading;
+    } tables[MAX_TABLES];
+    int ntables;
+    int in_structure;            /* adding a table item (no implicit cell) */
 } Parser;
 
 /* ------------------------------------------------------------------ */
@@ -101,6 +111,8 @@ static int cur_size(Parser *p)
     return SZ_NORMAL;
 }
 
+static void open_cell(Parser *p, const char *a, int alen, int header);
+
 static DocItem *add_item(Parser *p, int type, const char *text, long len)
 {
     Doc *d = p->doc;
@@ -109,6 +121,13 @@ static DocItem *add_item(Parser *p, int type, const char *text, long len)
 
     if (p->failed)
         return NULL;
+    if (p->ntables && !p->in_structure && !p->tables[p->ntables - 1].in_cell) {
+        /* Content between cells: breaks and gaps are dropped, anything
+           else goes in a cell of its own, as browsers of the time did. */
+        if (type == IT_BLOCK || type == IT_BREAK)
+            return NULL;
+        open_cell(p, "", 0, 0);
+    }
     if (d->nitems == d->items_cap) {
         long ncap = d->items_cap ? d->items_cap * 2 : 1024;
         DocItem *ni = realloc(d->items, (size_t)ncap * sizeof(DocItem));
@@ -177,7 +196,7 @@ static void block(Parser *p, int gap)
             last->space = (unsigned char)gap;
         return;
     }
-    if (d->nitems == 0)
+    if (d->nitems == 0 || d->items[d->nitems - 1].type == IT_CELL)
         return;                     /* nothing above: no gap needed */
     {
         DocItem *it = add_item(p, IT_BLOCK, NULL, 0);
@@ -208,6 +227,8 @@ static void add_box(Parser *p, const char *text)
 
 static int get_attr(const char *a, int alen, const char *want, char *out, int outlen);
 static void collapse_spaces(char *s);
+static int parse_align(const char *a, int alen, int fallback);
+static void push_align(Parser *p, int al);
 
 /* A size attribute in pixels; percentages and junk give 0. */
 static int pixel_attr(const char *a, int alen, const char *name)
@@ -267,6 +288,214 @@ static void add_image(Parser *p, const char *a, int alen)
     im->border = get_attr(a, alen, "border", v, sizeof(v)) ? (short)pixel_attr(a, alen, "border") : -1;
     p->pending_space = 0;
     p->at_line_start = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Tables                                                              */
+
+/* A number attribute; 'dflt' if missing, 'bare' if given without a value. */
+static int num_attr(const char *a, int alen, const char *name, int dflt, int bare, int maxv)
+{
+    char v[16];
+    int n = 0;
+    const char *q = v;
+    if (!get_attr(a, alen, name, v, sizeof(v)))
+        return dflt;
+    while (*q == ' ' || *q == '"')
+        q++;
+    if (!(*q >= '0' && *q <= '9'))
+        return bare;
+    while (*q >= '0' && *q <= '9' && n <= maxv)
+        n = n * 10 + (*q++ - '0');
+    return n > maxv ? maxv : n;
+}
+
+static int add_docbox(Parser *p, const char *a, int alen, DocBox **out)
+{
+    Doc *d = p->doc;
+    DocBox *b;
+    char v[24];
+    if (d->nboxes >= 30000) {
+        *out = NULL;
+        return -1;
+    }
+    if (d->nboxes == d->boxes_cap) {
+        long ncap = d->boxes_cap ? d->boxes_cap * 2 : 32;
+        DocBox *nb = realloc(d->boxes, (size_t)ncap * sizeof(DocBox));
+        if (!nb) {
+            p->failed = 1;
+            *out = NULL;
+            return -1;
+        }
+        d->boxes = nb;
+        d->boxes_cap = ncap;
+    }
+    b = &d->boxes[d->nboxes];
+    memset(b, 0, sizeof(*b));
+    b->bgcolor = COLOR_DEFAULT;
+    b->valign = VA_MIDDLE;
+    b->colspan = b->rowspan = 1;
+    if (get_attr(a, alen, "width", v, sizeof(v))) {
+        b->width = (short)num_attr(a, alen, "width", 0, 0, 4000);
+        b->width_pct = strchr(v, '%') != NULL;
+        if (b->width_pct && b->width > 100)
+            b->width = 100;
+    }
+    if (get_attr(a, alen, "bgcolor", v, sizeof(v)))
+        b->bgcolor = html_parse_color(v);
+    if (get_attr(a, alen, "valign", v, sizeof(v)))
+        b->valign = ci_eq(v, "top") || ci_eq(v, "baseline") ? VA_TOP : ci_eq(v, "bottom") ? VA_BOTTOM : VA_MIDDLE;
+    b->nowrap = get_attr(a, alen, "nowrap", v, sizeof(v)) ? 1 : 0;
+    *out = b;
+    return (int)d->nboxes++;
+}
+
+static DocItem *add_structure(Parser *p, int type)
+{
+    DocItem *it;
+    p->in_structure = 1;
+    it = add_item(p, type, NULL, 0);
+    p->in_structure = 0;
+    if (it)
+        it->image = -1;
+    return it;
+}
+
+static void close_cell(Parser *p)
+{
+    int t = p->ntables - 1;
+    if (t < 0 || !p->tables[t].in_cell)
+        return;
+    flush_word(p);
+    if (p->doc->nitems && p->doc->items[p->doc->nitems - 1].type == IT_BLOCK)
+        p->doc->nitems--;           /* no gap at the bottom of a cell */
+    add_structure(p, IT_CELL_END);
+    p->tables[t].in_cell = 0;
+    p->naligns = p->tables[t].naligns;
+    p->bold = p->tables[t].bold;
+    p->ncolors = p->tables[t].ncolors;
+    p->nlists = p->tables[t].nlists;
+    p->para_align = p->tables[t].para_align;
+    p->indent = p->tables[t].indent;
+    p->dd = p->tables[t].dd;
+    p->heading = p->tables[t].heading;
+    p->pending_space = 0;
+    p->at_line_start = 1;
+}
+
+static void close_row(Parser *p)
+{
+    int t = p->ntables - 1;
+    if (t < 0)
+        return;
+    close_cell(p);
+    if (p->tables[t].in_row) {
+        add_structure(p, IT_ROW_END);
+        p->tables[t].in_row = 0;
+    }
+}
+
+static void open_row(Parser *p, const char *a, int alen)
+{
+    int t = p->ntables - 1;
+    DocBox *b;
+    int bi;
+    DocItem *it;
+    close_row(p);
+    bi = add_docbox(p, a, alen, &b);
+    it = add_structure(p, IT_ROW);
+    if (it)
+        it->image = (short)bi;
+    p->tables[t].in_row = 1;
+    p->tables[t].row_align = (unsigned char)parse_align(a, alen, AL_LEFT);
+    p->tables[t].row_valign = b ? b->valign : VA_MIDDLE;
+    p->tables[t].row_bg = b ? b->bgcolor : COLOR_DEFAULT;
+    if (b && b->bgcolor == COLOR_DEFAULT)
+        b->bgcolor = p->tables[t].table_bg;
+}
+
+static void open_cell(Parser *p, const char *a, int alen, int header)
+{
+    int t = p->ntables - 1;
+    DocBox *b;
+    int bi;
+    DocItem *it;
+    char v[16];
+    if (t < 0)
+        return;
+    close_cell(p);
+    if (!p->tables[t].in_row)
+        open_row(p, "", 0);
+    bi = add_docbox(p, a, alen, &b);
+    if (b) {
+        b->colspan = (short)num_attr(a, alen, "colspan", 1, 1, 100);
+        b->rowspan = (short)num_attr(a, alen, "rowspan", 1, 1, 1000);
+        if (b->colspan < 1) b->colspan = 1;
+        if (b->rowspan < 1) b->rowspan = 1;
+        if (!get_attr(a, alen, "valign", v, sizeof(v)))
+            b->valign = p->tables[t].row_valign;
+        if (b->bgcolor == COLOR_DEFAULT)
+            b->bgcolor = p->tables[t].row_bg != COLOR_DEFAULT ? p->tables[t].row_bg : p->tables[t].table_bg;
+        b->align = (unsigned char)parse_align(a, alen, header ? AL_CENTER : p->tables[t].row_align);
+        if (header == 2) {      /* <caption>: the full width, no frame */
+            b->colspan = 0;
+            b->caption = 1;
+            b->bgcolor = COLOR_DEFAULT;
+        }
+    }
+    it = add_structure(p, IT_CELL);
+    if (it)
+        it->image = (short)bi;
+    p->tables[t].in_cell = 1;
+    p->tables[t].naligns = p->naligns;
+    p->tables[t].bold = p->bold;
+    p->tables[t].ncolors = p->ncolors;
+    p->tables[t].nlists = p->nlists;
+    p->tables[t].para_align = p->para_align;
+    p->tables[t].indent = p->indent;
+    p->tables[t].dd = p->dd;
+    p->tables[t].heading = p->heading;
+    p->para_align = -1;
+    p->heading = 0;
+    push_align(p, b ? b->align : AL_LEFT);
+    if (header == 1)
+        p->bold++;
+    p->pending_space = 0;
+    p->at_line_start = 1;
+}
+
+static void open_table(Parser *p, const char *a, int alen)
+{
+    DocBox *b;
+    int bi;
+    DocItem *it;
+    if (p->ntables >= MAX_TABLES)
+        return;                 /* too deep: the cells' text just runs on */
+    block(p, 0);
+    bi = add_docbox(p, a, alen, &b);
+    if (b) {
+        b->border = (short)num_attr(a, alen, "border", 0, 1, 20);
+        b->padding = (short)num_attr(a, alen, "cellpadding", 1, 1, 100);
+        b->spacing = (short)num_attr(a, alen, "cellspacing", 2, 2, 100);
+        b->align = (unsigned char)parse_align(a, alen, cur_align(p));
+    }
+    it = add_structure(p, IT_TABLE);
+    if (it)
+        it->image = (short)bi;
+    memset(&p->tables[p->ntables], 0, sizeof(p->tables[0]));
+    p->tables[p->ntables].table_bg = b ? b->bgcolor : COLOR_DEFAULT;
+    p->ntables++;
+}
+
+static void close_table(Parser *p)
+{
+    if (!p->ntables)
+        return;
+    close_row(p);
+    add_structure(p, IT_TABLE_END);
+    p->ntables--;
+    p->pending_space = 0;
+    p->at_line_start = 1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -774,7 +1003,7 @@ static const char *handle_tag(Parser *p, const char *name, int closing,
     } else if (name_is(name, "div") || name_is(name, "section") || name_is(name, "article") ||
                name_is(name, "header") || name_is(name, "footer") || name_is(name, "nav") ||
                name_is(name, "main") || name_is(name, "aside") || name_is(name, "figure") ||
-               name_is(name, "form") || name_is(name, "noscript") || name_is(name, "caption") ||
+               name_is(name, "form") || name_is(name, "noscript") ||
                name_is(name, "fieldset") || name_is(name, "figcaption")) {
         block(p, 0);
         if (closing) pop_align(p); else push_align(p, parse_align(a, alen, cur_align(p)));
@@ -813,15 +1042,25 @@ static const char *handle_tag(Parser *p, const char *name, int closing,
         add_item(p, IT_HR, NULL, 0);
         block(p, 1);
     } else if (name_is(name, "table")) {
-        block(p, 1);
+        if (closing) close_table(p); else open_table(p, a, alen);
     } else if (name_is(name, "tr")) {
-        block(p, 0);
-    } else if (name_is(name, "td") || name_is(name, "th")) {
-        if (name_is(name, "th")) {
-            if (closing) dec(&p->bold); else p->bold++;
+        if (p->ntables) {
+            if (closing) close_row(p); else open_row(p, a, alen);
         }
-        flush_word(p);
-        p->pending_space = 1;
+    } else if (name_is(name, "td") || name_is(name, "th")) {
+        if (p->ntables) {
+            if (closing) close_cell(p); else open_cell(p, a, alen, name_is(name, "th"));
+        }
+    } else if (name_is(name, "caption")) {
+        /* shown as a centred line above the table's cells */
+        if (p->ntables) {
+            if (closing) {
+                close_row(p);
+            } else {
+                close_row(p);
+                open_cell(p, "align=center", 12, 2);
+            }
+        }
 
     /* Replaced elements */
     } else if (name_is(name, "img") && !closing) {
@@ -874,6 +1113,8 @@ static void init_parser(Parser *p, Doc *d)
 static Doc *finish(Parser *p, char *buf)
 {
     flush_word(p);
+    while (p->ntables)
+        close_table(p);
     free(buf);
     if (p->failed) {
         doc_free(p->doc);
@@ -1015,6 +1256,7 @@ void doc_free(Doc *doc)
     free(doc->pool);
     free(doc->links);
     free(doc->images);
+    free(doc->boxes);
     free(doc);
 }
 

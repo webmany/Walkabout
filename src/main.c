@@ -644,7 +644,7 @@ static const char *builtin_page(const char *url)
             "<h1>Welcome to Walkabout</h1>"
             "<p>A web browser for <b>AmigaOS 3.2</b>, built for PiStorm and Emu68 machines.</p>"
             "<p>This version renders HTML: headings, paragraphs, <b>bold</b>, <i>italic</i>, "
-            "<tt>fixed width</tt>, lists, rules, simple tables and links you can click. "
+            "<tt>fixed width</tt>, lists, rules, tables and links you can click. "
             "Pictures load after the text. Secure <tt>https://</tt> pages work through a secure proxy "
             "(Options &gt; Network Preferences); built-in AmiSSL support is on the way.</p>"
             "<p>Type an address in the Location bar and press Return, or try one of these "

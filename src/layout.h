@@ -24,11 +24,29 @@ typedef struct {
     long  top;           /* top of the line it is on */
     int   height;        /* height of that line */
     int   baseline;      /* baseline offset from top */
+    /* Table cells sit side by side, so frags (kept in item order) are not
+       sorted by position. These two keys are, for finding what is in view:
+       reach = lowest bottom of this frag and all before it,
+       low   = smallest top of this frag and all after it. */
+    long  reach, low;
 } Frag;
+
+/* Table frames and cell backgrounds, drawn under the text. */
+enum { LB_TABLE, LB_CELL };
+
+typedef struct {
+    long  top;
+    int   x, w, h;
+    unsigned char kind;  /* LB_ */
+    unsigned char border;/* frame width; 0 for none */
+    unsigned long bg;    /* fill, or COLOR_DEFAULT */
+} LBox;
 
 typedef struct {
     Frag *frags;
     long  nfrags, cap;
+    LBox *boxes;
+    long  nboxes, boxcap;
     long  height;        /* total page height in pixels */
     int   width;         /* width it was laid out for */
 } Layout;
@@ -51,7 +69,9 @@ int  layout_image_box(const Doc *doc, const Measurer *m, const DocItem *it,
 int  layout_run(Layout *lo, const Doc *doc, const Measurer *m, int width);
 void layout_free(Layout *lo);
 
-/* Index of the first frag whose line ends below y (binary search). */
+/* Index of the first frag whose line ends below y (binary search). Walk
+   on from there while frags[i].low < the bottom of the view, skipping
+   frags outside it. */
 long layout_first_visible(const Layout *lo, long y);
 
 /* The frag at page point (x, y), or -1. */

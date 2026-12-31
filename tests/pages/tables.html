@@ -1,0 +1,25 @@
+<html><head><title>Table test</title></head>
+<body>
+<h2>Tables</h2>
+<table border=1 cellpadding=3>
+<caption>Amiga models</caption>
+<tr><th>Model</th><th>CPU</th><th>Year</th></tr>
+<tr><td>Amiga 500</td><td>68000</td><td align=right>1987</td></tr>
+<tr><td>Amiga 1200</td><td>68EC020</td><td align=right>1992</td></tr>
+<tr><td>Amiga 4000</td><td>68040</td><td align=right>1992</td></tr>
+</table>
+<p>Spans and colours:</p>
+<table border=2 cellspacing=4 width=100%>
+<tr><td colspan=2 bgcolor="#336699"><font color=white><b>Header across two columns</b></font></td><td rowspan=2 bgcolor=yellow valign=top>Tall cell on the right, two rows high</td></tr>
+<tr><td bgcolor="#ccffcc">Green</td><td bgcolor="#ffcccc" valign=bottom>Pink, at the bottom of a row made taller by its neighbour with more text in it than fits on one line</td></tr>
+</table>
+<p>A layout table with a sidebar:</p>
+<table width=100% cellpadding=6>
+<tr><td width=120 bgcolor="#dddddd" valign=top><b>Menu</b><br><a href="text.html">Text</a><br><a href="images.html">Images</a><br><a href="long.html">Long page</a></td>
+<td valign=top><h3>Welcome</h3>This column takes the rest of the width and its text wraps
+as the window gets narrower. <img src="button.gif" alt="button"> Pictures sit in cells too.
+<table border=1><tr><td>nested</td><td>table</td></tr></table></td></tr>
+</table>
+<center><table border=1><tr><td>Centred</td></tr></table></center>
+<p>Text after the tables.</p>
+</body></html>

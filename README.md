@@ -17,7 +17,11 @@ Works now:
 - Plain `http://` loading over `bsdsocket.library`: redirects, progress meter, Stop (or Ctrl-C)
 - **HTML rendering** in Times and Courier: headings, paragraphs, bold, italic,
   underline, lists, definition lists, block quotes, preformatted text, rules,
-  centring, font colours, page colours, and simple tables (cells in a row)
+  centring, font colours and page colours
+- **Tables** laid out the way Netscape 3 did: columns sized to their
+  contents, borders, cell padding and spacing, `width` in pixels or
+  percent, `colspan`/`rowspan`, cell and row colours, `align`/`valign`,
+  `nowrap`, captions and tables inside tables
 - **Links**: click to follow; the status bar shows where a link goes
 - **Pictures** through `datatypes.library` (GIF, JPEG, PNG, ...), loaded after
   the text: transparency, scaling to `width`/`height`, borders on linked
@@ -55,7 +59,7 @@ Works now:
 
 Planned, roughly in order:
 1. `https://` through AmiSSL 5 (without a proxy)
-2. Real table layout, forms
+2. Forms
 3. Basic CSS, then maybe a small JavaScript engine (QuickJS/Duktape)
 
 ## Requirements

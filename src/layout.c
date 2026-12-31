@@ -52,6 +52,8 @@ typedef struct {
     int  placed_any;     /* something is on the page already */
     int  normal_height;  /* line height of the normal font */
     int  failed;
+    int  box_left, box_right;   /* the column being filled (page or cell) */
+    int  base_indent;           /* indent level of that column's own text */
 } State;
 
 static int add_frag(State *s, long item, int x, int w)
@@ -69,6 +71,7 @@ static int add_frag(State *s, long item, int x, int w)
         lo->cap = ncap;
     }
     f = &lo->frags[lo->nfrags++];
+    f->reach = f->low = 0;
     f->item = item;
     f->x = x;
     f->w = w;
@@ -93,10 +96,10 @@ static void start_line(State *s, const DocItem *it)
     if (s->placed_any && s->pending_gap > 0)
         s->y += (long)s->pending_gap * s->normal_height / 2;
     s->pending_gap = -1;
-    s->left = LAYOUT_MARGIN + it->indent * LAYOUT_INDENT;
-    s->right = s->width - LAYOUT_MARGIN;
+    s->left = s->box_left + (it->indent > s->base_indent ? it->indent - s->base_indent : 0) * LAYOUT_INDENT;
+    s->right = s->box_right;
     if (s->left > s->right - 40)
-        s->left = s->right - 40 > LAYOUT_MARGIN ? s->right - 40 : LAYOUT_MARGIN;
+        s->left = s->right - 40 > s->box_left ? s->right - 40 : s->box_left;
     s->x = s->left;
     s->align = it->align;
     s->asc = s->desc = 0;
@@ -155,7 +158,7 @@ static int item_width(State *s, const DocItem *it)
 
 /* Place a run of TEXT/BOX items that must stay together (no space between
    them). Returns the index after the run. */
-static long place_group(State *s, long i)
+static long place_group(State *s, long i, long end)
 {
     const Doc *doc = s->doc;
     const DocItem *first = &doc->items[i];
@@ -165,7 +168,7 @@ static long place_group(State *s, long i)
     do {
         gw += item_width(s, &doc->items[j]);
         j++;
-    } while (j < doc->nitems &&
+    } while (j < end &&
              (doc->items[j].type == IT_TEXT || doc->items[j].type == IT_BOX ||
               doc->items[j].type == IT_IMAGE) &&
              doc->items[j].space == 0);
@@ -207,13 +210,603 @@ static long place_group(State *s, long i)
     return j;
 }
 
+static long layout_table(State *s, long ti);
+
+/* Lay out items i..end-1 into the current column. */
+static void run_range(State *s, long i, long end)
+{
+    const Doc *doc = s->doc;
+    const Measurer *m = s->m;
+
+    while (i < end && !s->failed) {
+        const DocItem *it = &doc->items[i];
+
+        switch (it->type) {
+        case IT_TEXT:
+        case IT_BOX:
+        case IT_IMAGE:
+            i = place_group(s, i, end);
+            continue;
+
+        case IT_BREAK:
+            if (s->line_open) {
+                finish_line(s);
+            } else {
+                int fa, fd;
+                start_line(s, it);        /* applies any pending gap */
+                s->line_open = 0;
+                m->metrics(m->ctx, layout_font_slot(it), &fa, &fd);
+                s->y += fa + fd + 1;
+                s->placed_any = 1;
+            }
+            break;
+
+        case IT_BLOCK:
+            finish_line(s);
+            if (it->space > s->pending_gap)
+                s->pending_gap = it->space;
+            break;
+
+        case IT_HR:
+            finish_line(s);
+            start_line(s, it);
+            add_frag(s, i, s->left, s->right - s->left);
+            s->asc = 4;
+            s->desc = 3;
+            finish_line(s);
+            break;
+
+        case IT_BULLET: {
+            int w, bx;
+            finish_line(s);
+            start_line(s, it);
+            if (it->len) {
+                w = item_width(s, it);
+                use_font(s, layout_font_slot(it));
+            } else {
+                int fa, fd;
+                m->metrics(m->ctx, layout_font_slot(it), &fa, &fd);
+                w = fa / 2 + 2;            /* a small disc */
+                use_font(s, layout_font_slot(it));
+            }
+            bx = s->left - w - 6;
+            if (bx < s->box_left - LAYOUT_MARGIN + 2)
+                bx = s->box_left - LAYOUT_MARGIN + 2;
+            if (bx < 2)
+                bx = 2;
+            add_frag(s, i, bx, w);      /* hangs in the margin left of the text */
+            break;
+        }
+
+        case IT_TABLE:
+            finish_line(s);
+            if (s->placed_any && s->pending_gap > 0)
+                s->y += (long)s->pending_gap * s->normal_height / 2;
+            s->pending_gap = -1;
+            i = layout_table(s, i);
+            s->placed_any = 1;
+            continue;
+
+        default:                        /* stray table items: nothing to place */
+            break;
+        }
+        i++;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Tables                                                              */
+
+#define MAX_COLS 64
+
+typedef struct {
+    long item;              /* the IT_CELL */
+    long start, end;        /* its contents */
+    int  row, col, cs, rs;
+    int  min, max;          /* widths it needs, padding included */
+    int  fixed;             /* width= in pixels */
+    long frag_first, frag_end, box_first, box_end, box_slot;
+    long need;              /* height it needs, padding included */
+} TCell;
+
+typedef struct {
+    const DocBox *bx;
+    long end;               /* index after the IT_TABLE_END */
+    TCell *cells;
+    int  ncells, cap;
+    int  nrows, ncols;
+    int  cmin[MAX_COLS], cmax[MAX_COLS], cw[MAX_COLS], cpct[MAX_COLS];
+    unsigned char cfixed[MAX_COLS];
+    int  border, pad, spacing, cb;   /* cb: cell frame width */
+    int  min, max;          /* whole table */
+} Table;
+
+static const DocBox *docbox(const Doc *doc, const DocItem *it)
+{
+    static const DocBox none = { 0, 0, AL_LEFT, VA_MIDDLE, 0, 0, 0, 1, 2, 1, 1, COLOR_DEFAULT };
+    return it->image >= 0 && it->image < doc->nboxes ? &doc->boxes[it->image] : &none;
+}
+
+static void measure_table(State *s, long ti, Table *t);
+
+/* Narrowest width the items can be squeezed into (the widest word or
+   picture) and the width they take with no wrapping at all. */
+static void measure_range(State *s, long i, long end, int base, int *pmin, int *pmax)
+{
+    const Doc *doc = s->doc;
+    int min = 0, max = 0, cur = 0, words = 0, lead = 0;
+
+    while (i < end && !s->failed) {
+        const DocItem *it = &doc->items[i];
+        int ind = (it->indent > base ? it->indent - base : 0) * LAYOUT_INDENT;
+        switch (it->type) {
+        case IT_TEXT:
+        case IT_BOX:
+        case IT_IMAGE: {
+            long j = i;
+            int gw = 0, sw = 0;
+            do {
+                gw += item_width(s, &doc->items[j]);
+                j++;
+            } while (j < end &&
+                     (doc->items[j].type == IT_TEXT || doc->items[j].type == IT_BOX ||
+                      doc->items[j].type == IT_IMAGE) &&
+                     doc->items[j].space == 0);
+            if (words && it->space)
+                sw = s->m->text_width(s->m->ctx, layout_font_slot(it), it->style, " ", 1);
+            if (!words) {
+                lead = ind;
+                cur = lead;
+            }
+            cur += sw + gw;
+            words++;
+            if (lead + gw > min)
+                min = lead + gw;
+            i = j;
+            continue;
+        }
+        case IT_TABLE: {
+            Table t;
+            if (cur > max)
+                max = cur;
+            cur = words = 0;
+            measure_table(s, i, &t);
+            if (ind + t.min > min)
+                min = ind + t.min;
+            if (ind + t.max > max)
+                max = ind + t.max;
+            i = t.end;
+            continue;
+        }
+        case IT_HR:
+            if (ind + 8 > min)
+                min = ind + 8;
+            /* fall through */
+        case IT_BREAK:
+        case IT_BLOCK:
+        case IT_BULLET:
+            if (cur > max)
+                max = cur;
+            cur = words = 0;
+            break;
+        default:
+            break;
+        }
+        i++;
+    }
+    if (cur > max)
+        max = cur;
+    if (max < min)
+        max = min;
+    *pmin = min;
+    *pmax = max;
+}
+
+/* Find the cells of the table starting at item ti, their grid places and
+   the widths they need. The caller frees t->cells. */
+static void scan_table(State *s, long ti, Table *t)
+{
+    const Doc *doc = s->doc;
+    const DocItem *tit = &doc->items[ti];
+    int spanleft[MAX_COLS];
+    long k = ti + 1;
+    int row = -1, col = 0, c, i;
+
+    memset(t, 0, sizeof(*t));
+    t->bx = docbox(doc, tit);
+    t->border = t->bx->border;
+    t->pad = t->bx->padding;
+    t->spacing = t->bx->spacing;
+    t->cb = t->border ? 1 : 0;
+    t->end = doc->nitems;
+    memset(spanleft, 0, sizeof(spanleft));
+
+    while (k < doc->nitems) {
+        const DocItem *it = &doc->items[k];
+        if (it->type == IT_TABLE_END) {
+            t->end = k + 1;
+            break;
+        }
+        if (it->type == IT_ROW) {
+            if (row >= 0)
+                for (c = 0; c < MAX_COLS; c++)
+                    if (spanleft[c] > 0)
+                        spanleft[c]--;
+            row++;
+            col = 0;
+        } else if (it->type == IT_CELL) {
+            const DocBox *b = docbox(doc, it);
+            long j = k + 1;
+            int depth = 0;
+            TCell *tc;
+            while (j < doc->nitems) {
+                int ty = doc->items[j].type;
+                if (ty == IT_TABLE)
+                    depth++;
+                else if (ty == IT_TABLE_END && --depth < 0)
+                    break;
+                else if (ty == IT_CELL_END && depth == 0)
+                    break;
+                j++;
+            }
+            if (row < 0)
+                row = 0;
+            while (col < MAX_COLS && spanleft[col] > 0)
+                col++;
+            if (col < MAX_COLS) {
+                if (t->ncells == t->cap) {
+                    int ncap = t->cap ? t->cap * 2 : 16;
+                    TCell *nc = realloc(t->cells, (size_t)ncap * sizeof(TCell));
+                    if (!nc) {
+                        s->failed = 1;
+                        break;
+                    }
+                    t->cells = nc;
+                    t->cap = ncap;
+                }
+                tc = &t->cells[t->ncells++];
+                memset(tc, 0, sizeof(*tc));
+                tc->item = k;
+                tc->start = k + 1;
+                tc->end = j;
+                tc->row = row;
+                tc->col = col;
+                tc->cs = b->colspan;        /* 0: every column (caption) */
+                tc->rs = b->rowspan;
+                if (col + tc->cs > MAX_COLS)
+                    tc->cs = MAX_COLS - col;
+                for (c = col; c < col + (tc->cs ? tc->cs : 1); c++)
+                    spanleft[c] = tc->rs;
+                col += tc->cs ? tc->cs : 1;
+                if (col > t->ncols && tc->cs)
+                    t->ncols = col;
+            }
+            k = j < doc->nitems && doc->items[j].type == IT_CELL_END ? j + 1 : j;
+            continue;
+        } else if (it->type == IT_TABLE) {
+            /* a table outside any cell (shouldn't happen): skip it */
+            int depth = 0;
+            for (; k < doc->nitems; k++) {
+                if (doc->items[k].type == IT_TABLE)
+                    depth++;
+                else if (doc->items[k].type == IT_TABLE_END && --depth == 0)
+                    break;
+            }
+        }
+        k++;
+    }
+    t->nrows = row + 1;
+    if (t->ncols < 1)
+        t->ncols = 1;
+
+    for (i = 0; i < t->ncells; i++) {
+        TCell *tc = &t->cells[i];
+        const DocBox *b = docbox(doc, &doc->items[tc->item]);
+        int mn, mx, extra = 2 * (t->pad + t->cb);
+        if (tc->cs == 0)
+            tc->cs = t->ncols - tc->col > 0 ? t->ncols - tc->col : 1;
+        if (tc->row + tc->rs > t->nrows)
+            tc->rs = t->nrows - tc->row;
+        measure_range(s, tc->start, tc->end, doc->items[tc->item].indent, &mn, &mx);
+        if (b->nowrap)
+            mn = mx;
+        tc->min = mn + extra;
+        tc->max = mx + extra;
+        if (b->width && !b->width_pct) {
+            if (b->width > tc->max)
+                tc->max = b->width;
+            if (tc->max < tc->min)
+                tc->max = tc->min;
+            tc->fixed = 1;
+        }
+    }
+
+    /* column widths: single cells first, then spread the spanning ones */
+    for (i = 0; i < t->ncells; i++) {
+        TCell *tc = &t->cells[i];
+        const DocBox *b = docbox(doc, &doc->items[tc->item]);
+        if (tc->cs != 1)
+            continue;
+        if (tc->min > t->cmin[tc->col]) t->cmin[tc->col] = tc->min;
+        if (tc->max > t->cmax[tc->col]) t->cmax[tc->col] = tc->max;
+        if (tc->fixed) t->cfixed[tc->col] = 1;
+        if (b->width && b->width_pct && b->width > t->cpct[tc->col])
+            t->cpct[tc->col] = b->width;
+    }
+    for (i = 0; i < t->ncells; i++) {
+        TCell *tc = &t->cells[i];
+        int smin = t->spacing * (tc->cs - 1), smax = smin;
+        if (tc->cs == 1)
+            continue;
+        for (c = tc->col; c < tc->col + tc->cs; c++) {
+            smin += t->cmin[c];
+            smax += t->cmax[c];
+        }
+        for (c = tc->col; c < tc->col + tc->cs; c++) {
+            if (tc->min > smin)
+                t->cmin[c] += (tc->min - smin) / tc->cs + (c == tc->col ? (tc->min - smin) % tc->cs : 0);
+            if (tc->max > smax)
+                t->cmax[c] += (tc->max - smax) / tc->cs + (c == tc->col ? (tc->max - smax) % tc->cs : 0);
+        }
+    }
+    t->min = t->max = 2 * t->border + t->spacing * (t->ncols + 1);
+    for (c = 0; c < t->ncols; c++) {
+        if (t->cmax[c] < t->cmin[c])
+            t->cmax[c] = t->cmin[c];
+        t->min += t->cmin[c];
+        t->max += t->cmax[c];
+    }
+}
+
+static void measure_table(State *s, long ti, Table *t)
+{
+    scan_table(s, ti, t);
+    free(t->cells);
+    t->cells = NULL;
+    if (t->bx->width && !t->bx->width_pct) {
+        int w = t->bx->width > t->min ? t->bx->width : t->min;
+        t->min = t->max = w;
+    }
+}
+
+static long add_box(State *s, int kind)
+{
+    Layout *lo = s->lo;
+    LBox *b;
+    if (lo->nboxes == lo->boxcap) {
+        long ncap = lo->boxcap ? lo->boxcap * 2 : 64;
+        LBox *nb = realloc(lo->boxes, (size_t)ncap * sizeof(LBox));
+        if (!nb) {
+            s->failed = 1;
+            return -1;
+        }
+        lo->boxes = nb;
+        lo->boxcap = ncap;
+    }
+    b = &lo->boxes[lo->nboxes];
+    memset(b, 0, sizeof(*b));
+    b->kind = (unsigned char)kind;
+    b->bg = COLOR_DEFAULT;
+    return lo->nboxes++;
+}
+
+/* Share out 'content' pixels between the columns. */
+static void column_widths(Table *t, int content, int stretch)
+{
+    int c, summin = 0, summax = 0, n = t->ncols;
+    for (c = 0; c < n; c++) {
+        if (t->cpct[c]) {
+            int want = (int)((long)content * t->cpct[c] / 100);
+            if (want > t->cmax[c]) t->cmax[c] = want;
+            t->cfixed[c] = 1;
+        }
+        summin += t->cmin[c];
+        summax += t->cmax[c];
+    }
+    if (content >= summax) {
+        int extra = content - summax, flex = 0, flexmax = 0, given = 0, last = -1;
+        for (c = 0; c < n; c++)
+            t->cw[c] = t->cmax[c];
+        if (!stretch || !extra)
+            return;
+        for (c = 0; c < n; c++)
+            if (!t->cfixed[c]) {
+                flex++;
+                flexmax += t->cmax[c];
+            }
+        for (c = 0; c < n; c++) {
+            int add;
+            if (flex && t->cfixed[c])
+                continue;
+            if (flex)
+                add = flexmax ? (int)((long)extra * t->cmax[c] / flexmax) : extra / flex;
+            else
+                add = summax ? (int)((long)extra * t->cmax[c] / summax) : extra / n;
+            t->cw[c] += add;
+            given += add;
+            last = c;
+        }
+        if (last >= 0)
+            t->cw[last] += extra - given;      /* rounding */
+    } else if (content > summin && summax > summin) {
+        long room = content - summin, span = summax - summin;
+        for (c = 0; c < n; c++)
+            t->cw[c] = t->cmin[c] + (int)(room * (t->cmax[c] - t->cmin[c]) / span);
+    } else {
+        for (c = 0; c < n; c++)
+            t->cw[c] = t->cmin[c];
+    }
+}
+
+static void shift_cell(State *s, const TCell *tc, long dy)
+{
+    long k;
+    if (!dy)
+        return;
+    for (k = tc->frag_first; k < tc->frag_end; k++)
+        s->lo->frags[k].top += dy;
+    for (k = tc->box_first; k < tc->box_end; k++)
+        s->lo->boxes[k].top += dy;
+}
+
+/* Lay out the table starting at item ti at s->y; returns the item after it. */
+static long layout_table(State *s, long ti)
+{
+    const Doc *doc = s->doc;
+    const DocItem *tit = &doc->items[ti];
+    Table t;
+    int avail, left, W, content, tx, c, i, r;
+    long y0 = s->y, ry, *rtop, *rh, tbox;
+    long end;
+
+    scan_table(s, ti, &t);
+    end = t.end;
+    if (s->failed || !t.ncells) {
+        free(t.cells);
+        return end;
+    }
+
+    left = s->box_left + (tit->indent > s->base_indent ? tit->indent - s->base_indent : 0) * LAYOUT_INDENT;
+    avail = s->box_right - left;
+    if (t.bx->width && t.bx->width_pct)
+        W = (int)((long)avail * t.bx->width / 100);
+    else if (t.bx->width)
+        W = t.bx->width;
+    else
+        W = t.max < avail ? t.max : avail;
+    if (W < t.min)
+        W = t.min;
+    content = W - 2 * t.border - t.spacing * (t.ncols + 1);
+    column_widths(&t, content, t.bx->width != 0);
+    W = 2 * t.border + t.spacing * (t.ncols + 1);
+    for (c = 0; c < t.ncols; c++)
+        W += t.cw[c];
+
+    tx = left;
+    if (t.bx->align == AL_CENTER && W < avail)
+        tx = left + (avail - W) / 2;
+    else if (t.bx->align == AL_RIGHT && W < avail)
+        tx = s->box_right - W;
+
+    rtop = calloc((size_t)t.nrows + 1, sizeof(long));
+    rh = calloc((size_t)t.nrows + 1, sizeof(long));
+    if (!rtop || !rh) {
+        free(rtop);
+        free(rh);
+        free(t.cells);
+        s->failed = 1;
+        return end;
+    }
+
+    tbox = add_box(s, LB_TABLE);
+    ry = y0 + t.border + t.spacing;
+    for (r = 0; r < t.nrows && !s->failed; r++) {
+        rtop[r] = ry;
+        for (i = 0; i < t.ncells; i++) {
+            TCell *tc = &t.cells[i];
+            State sub;
+            int x, w, inset = t.cb + t.pad;
+            if (tc->row != r)
+                continue;
+            x = tx + t.border + t.spacing;
+            for (c = 0; c < tc->col; c++)
+                x += t.cw[c] + t.spacing;
+            w = t.spacing * (tc->cs - 1);
+            for (c = tc->col; c < tc->col + tc->cs; c++)
+                w += t.cw[c];
+
+            tc->box_slot = add_box(s, LB_CELL);
+            if (tc->box_slot >= 0) {
+                LBox *b = &s->lo->boxes[tc->box_slot];
+                const DocBox *db = docbox(doc, &doc->items[tc->item]);
+                b->x = x;
+                b->w = w;
+                b->bg = db->bgcolor;
+                b->border = (unsigned char)(db->caption ? 0 : t.cb);
+            }
+            sub = *s;
+            sub.box_left = x + inset;
+            sub.box_right = x + w - inset;
+            if (sub.box_right < sub.box_left + 1)
+                sub.box_right = sub.box_left + 1;
+            sub.base_indent = doc->items[tc->item].indent;
+            sub.y = ry + inset;
+            sub.line_open = 0;
+            sub.placed_any = 0;
+            sub.pending_gap = -1;
+            tc->frag_first = s->lo->nfrags;
+            tc->box_first = s->lo->nboxes;
+            run_range(&sub, tc->start, tc->end);
+            finish_line(&sub);
+            if (sub.failed)
+                s->failed = 1;
+            tc->frag_end = s->lo->nfrags;
+            tc->box_end = s->lo->nboxes;
+            tc->need = sub.y - ry + inset;
+            if (tc->frag_first == tc->frag_end && tc->box_slot >= 0)
+                s->lo->boxes[tc->box_slot].border = 0;   /* empty cells get no frame */
+            if (tc->rs == 1 && tc->need > rh[r])
+                rh[r] = tc->need;
+        }
+        /* cells spanning down to this row may need it taller */
+        for (i = 0; i < t.ncells; i++) {
+            TCell *tc = &t.cells[i];
+            long have;
+            int k;
+            if (tc->rs < 2 || tc->row + tc->rs - 1 != r)
+                continue;
+            have = rh[r] + (long)t.spacing * (tc->rs - 1);
+            for (k = tc->row; k < r; k++)
+                have += rh[k];
+            if (tc->need > have)
+                rh[r] += tc->need - have;
+        }
+        ry += rh[r] + t.spacing;
+    }
+
+    /* now the heights are known: frames, and vertical alignment */
+    for (i = 0; i < t.ncells; i++) {
+        TCell *tc = &t.cells[i];
+        const DocBox *db = docbox(doc, &doc->items[tc->item]);
+        long h = (long)t.spacing * (tc->rs - 1), dy = 0;
+        int k;
+        for (k = tc->row; k < tc->row + tc->rs; k++)
+            h += rh[k];
+        if (tc->box_slot >= 0) {
+            s->lo->boxes[tc->box_slot].top = rtop[tc->row];
+            s->lo->boxes[tc->box_slot].h = (int)h;
+        }
+        if (db->valign == VA_MIDDLE)
+            dy = (h - tc->need) / 2;
+        else if (db->valign == VA_BOTTOM)
+            dy = h - tc->need;
+        if (dy > 0)
+            shift_cell(s, tc, dy);
+    }
+    if (tbox >= 0) {
+        LBox *b = &s->lo->boxes[tbox];
+        b->top = y0;
+        b->x = tx;
+        b->w = W;
+        b->h = (int)(ry - y0 + t.border);
+        b->border = (unsigned char)t.border;
+    }
+    s->y = ry + t.border;
+
+    free(rtop);
+    free(rh);
+    free(t.cells);
+    return end;
+}
+
 int layout_run(Layout *lo, const Doc *doc, const Measurer *m, int width)
 {
     State s;
-    long i;
     int a, d;
+    long i, reach;
 
     lo->nfrags = 0;
+    lo->nboxes = 0;
     lo->height = 0;
     lo->width = width;
 
@@ -223,71 +816,29 @@ int layout_run(Layout *lo, const Doc *doc, const Measurer *m, int width)
     s.m = m;
     s.width = width;
     s.pending_gap = -1;
+    s.box_left = LAYOUT_MARGIN;
+    s.box_right = width - LAYOUT_MARGIN;
+    if (s.box_right < s.box_left + 40)
+        s.box_right = s.box_left + 40;
     m->metrics(m->ctx, 0, &a, &d);
     s.normal_height = a + d + 1;
     s.y = LAYOUT_MARGIN / 2;
 
-    for (i = 0; i < doc->nitems && !s.failed; ) {
-        const DocItem *it = &doc->items[i];
-
-        switch (it->type) {
-        case IT_TEXT:
-        case IT_BOX:
-        case IT_IMAGE:
-            i = place_group(&s, i);
-            continue;
-
-        case IT_BREAK:
-            if (s.line_open) {
-                finish_line(&s);
-            } else {
-                int fa, fd;
-                start_line(&s, it);       /* applies any pending gap */
-                s.line_open = 0;
-                m->metrics(m->ctx, layout_font_slot(it), &fa, &fd);
-                s.y += fa + fd + 1;
-                s.placed_any = 1;
-            }
-            break;
-
-        case IT_BLOCK:
-            finish_line(&s);
-            if (it->space > s.pending_gap)
-                s.pending_gap = it->space;
-            break;
-
-        case IT_HR:
-            finish_line(&s);
-            start_line(&s, it);
-            add_frag(&s, i, s.left, s.right - s.left);
-            s.asc = 4;
-            s.desc = 3;
-            finish_line(&s);
-            break;
-
-        case IT_BULLET: {
-            int w, bx;
-            finish_line(&s);
-            start_line(&s, it);
-            if (it->len) {
-                w = item_width(&s, it);
-                use_font(&s, layout_font_slot(it));
-            } else {
-                int fa, fd;
-                m->metrics(m->ctx, layout_font_slot(it), &fa, &fd);
-                w = fa / 2 + 2;            /* a small disc */
-                use_font(&s, layout_font_slot(it));
-            }
-            bx = s.left - w - 6;
-            if (bx < 2)
-                bx = 2;
-            add_frag(&s, i, bx, w);     /* hangs in the margin left of the text */
-            break;
-        }
-        }
-        i++;
-    }
+    run_range(&s, 0, doc->nitems);
     finish_line(&s);
+
+    /* the keys for finding what is in view */
+    reach = 0;
+    for (i = 0; i < lo->nfrags; i++) {
+        Frag *f = &lo->frags[i];
+        if (f->top + f->height > reach)
+            reach = f->top + f->height;
+        f->reach = reach;
+    }
+    for (i = lo->nfrags - 1; i >= 0; i--) {
+        Frag *f = &lo->frags[i];
+        f->low = (i + 1 < lo->nfrags && lo->frags[i + 1].low < f->top) ? lo->frags[i + 1].low : f->top;
+    }
 
     lo->height = s.y + LAYOUT_MARGIN;
     return s.failed ? -1 : 0;
@@ -296,6 +847,7 @@ int layout_run(Layout *lo, const Doc *doc, const Measurer *m, int width)
 void layout_free(Layout *lo)
 {
     free(lo->frags);
+    free(lo->boxes);
     memset(lo, 0, sizeof(*lo));
 }
 
@@ -304,7 +856,7 @@ long layout_first_visible(const Layout *lo, long y)
     long lo_i = 0, hi = lo->nfrags;
     while (lo_i < hi) {
         long mid = (lo_i + hi) / 2;
-        if (lo->frags[mid].top + lo->frags[mid].height <= y)
+        if (lo->frags[mid].reach <= y)
             lo_i = mid + 1;
         else
             hi = mid;
@@ -315,7 +867,7 @@ long layout_first_visible(const Layout *lo, long y)
 long layout_hit(const Layout *lo, int x, long y)
 {
     long i = layout_first_visible(lo, y);
-    for (; i < lo->nfrags && lo->frags[i].top <= y; i++) {
+    for (; i < lo->nfrags && lo->frags[i].low <= y; i++) {
         const Frag *f = &lo->frags[i];
         if (y >= f->top && y < f->top + f->height && x >= f->x && x < f->x + f->w)
             return i;
