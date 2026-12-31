@@ -96,8 +96,8 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
 {
     struct hostent *he;
     struct sockaddr_in sa;
-    char req[URL_PATH_MAX + URL_HOST_MAX + 256];
-    char host[URL_HOST_MAX + 8];
+    static char req[URL_PATH_MAX + URL_HOST_MAX + 256];
+    static char host[URL_HOST_MAX + 8];
     char *buf;
     long s, len = 0, cap = 64 * 1024, body_at = -1, total = -1;
     int reqlen;
@@ -246,9 +246,9 @@ int http_get(const char *url, HttpResponse *resp,
              char *err, int errlen,
              HttpProgressFn progress, void *userdata)
 {
-    Url u, next;
+    static Url u, next;
+    static char loc[URL_PATH_MAX];
     int redirects, rc;
-    char loc[URL_PATH_MAX];
 
     if (url_parse(url, &u) != 0) {
         snprintf(err, (size_t)errlen, "\"%s\" is not a valid address.", url);

@@ -52,6 +52,10 @@
 #define VERSION_STR "0.1"
 static const char version_tag[] __attribute__((used)) = "$VER: BoingBrowse " VERSION_STR " (31.12.2026)";
 
+/* Programs started with Run get the Shell's stack (often only 4 KB).
+   libnix's startup code moves us onto a stack at least this big. */
+unsigned long __stack = 65536;
+
 #define HOME_URL   "about:home"
 #define URL_MAX    2048
 #define HISTORY_MAX 64
@@ -331,7 +335,7 @@ static void history_push(const char *url)
 
 static void go(const char *typed, BOOL add_history)
 {
-    char url[URL_MAX];
+    static char url[URL_MAX];
     const char *builtin;
 
     snprintf(url, sizeof(url), "%s", typed);
@@ -348,7 +352,7 @@ static void go(const char *typed, BOOL add_history)
         set_progress(0);
     } else {
         HttpResponse resp;
-        char final_url[URL_MAX], err[300];
+        static char final_url[URL_MAX], err[300];
         int rc;
 
         loading = TRUE;
@@ -460,6 +464,17 @@ static Object *make_window(void)
 {
     Object *toolbar, *dirbar;
     unsigned i;
+    LONG width = 680, height = 470;
+    struct Screen *scr;
+
+    /* Fit the Workbench screen (e.g. 640x256 PAL or 640x512 interlaced). */
+    if ((scr = LockPubScreen(NULL)) != NULL) {
+        if (width > scr->Width)
+            width = scr->Width;
+        if (height > scr->Height - scr->BarHeight - 1)
+            height = scr->Height - scr->BarHeight - 1;
+        UnlockPubScreen(NULL, scr);
+    }
 
     toolbar = HLayoutObject,
         LAYOUT_EvenSize, TRUE,
@@ -487,8 +502,8 @@ static Object *make_window(void)
         WA_DepthGadget, TRUE,
         WA_SizeGadget, TRUE,
         WA_SmartRefresh, TRUE,
-        WA_InnerWidth, 640,
-        WA_InnerHeight, 420,
+        WA_Width, width,
+        WA_Height, height,
         WA_IDCMP, IDCMP_RAWKEY | IDCMP_VANILLAKEY,
         WINDOW_Position, WPOS_CENTERSCREEN,
         WINDOW_NewMenu, menus,

@@ -60,6 +60,39 @@ The portable parts (URL handling and text clean-up) have host-side tests:
 make test
 ```
 
+## Testing in WinUAE
+
+The `tools/` folder sets up an emulated test machine for the native Linux
+WinUAE port: an A1200 with a 68040, Kickstart 3.2.2 and AmigaOS 3.2.2. It
+needs your own AmigaOS 3.2 ADFs and the 3.2.2 update; nothing from them is
+included in this repository.
+
+1. Build the system folder (unpacks the ADFs on Linux, applies 3.2.2, adds a
+   serial Shell):
+
+   ```bash
+   tools/make_testsys.py --adf32 PATH/TO/3.2/ADF --update322 PATH/TO/Update3.2.2 --dest ~/Amiga/BoingTest/System
+   ```
+
+2. Start the emulator. This repository appears on the Amiga as `BB:`, so each
+   `make` is instantly available there:
+
+   ```bash
+   tools/boingtest.sh
+   ```
+
+   Set `BB_KICKSTART` if your Kickstart 3.2.2 A1200 ROM is somewhere other than
+   `~/Downloads/Amiga/AmigaOS 3.2.2/Update3.2.2/ROMs/A1200.47.111.rom`.
+
+3. Run AmigaDOS commands from Linux over the emulated serial port:
+
+   ```bash
+   tools/amiga_shell.py --wait "Run >NIL: BB:BoingBrowse http://68k.news/"
+   ```
+
+Networking uses WinUAE's built-in bsdsocket emulation, so no TCP/IP stack is
+needed inside the emulator.
+
 ## Source layout
 
 | File | What it does |
@@ -71,3 +104,7 @@ make test
 | `src/view.c`  | The page area: word wrap, scrolling, drawing |
 | `src/boing.c` | The Boing Ball throbber |
 | `tests/`      | Host-side unit tests |
+| `tools/adf_extract.py`  | Unpack an ADF floppy image on Linux |
+| `tools/make_testsys.py` | Build the AmigaOS 3.2.2 test system folder |
+| `tools/boingtest.sh`    | Start the WinUAE test machine |
+| `tools/amiga_shell.py`  | Run commands on the test machine's serial Shell |
