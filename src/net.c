@@ -644,6 +644,57 @@ void http_close_idle(void)
             pool_drop(&pool[i]);
 }
 
+/* ---- Logins (Basic authentication), kept until quit ---- */
+
+#define LOGINS 8
+static struct { char host[URL_HOST_MAX]; char token[200]; } logins[LOGINS];
+static int nlogins;
+
+static void base64(const unsigned char *in, int n, char *out, int outlen)
+{
+    static const char a[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    int i, o = 0;
+    for (i = 0; i < n && o + 5 < outlen; i += 3) {
+        unsigned long v = (unsigned long)in[i] << 16 | (i + 1 < n ? in[i + 1] << 8 : 0) | (i + 2 < n ? in[i + 2] : 0);
+        out[o++] = a[(v >> 18) & 63];
+        out[o++] = a[(v >> 12) & 63];
+        out[o++] = i + 1 < n ? a[(v >> 6) & 63] : '=';
+        out[o++] = i + 2 < n ? a[v & 63] : '=';
+    }
+    out[o] = '\0';
+}
+
+static int login_index(const char *host)
+{
+    int i;
+    for (i = 0; i < nlogins; i++)
+        if (strcmp(logins[i].host, host) == 0)
+            return i;
+    return -1;
+}
+
+void http_set_login(const char *host, const char *user, const char *pass)
+{
+    char both[150];
+    int i = login_index(host);
+    if (!user) {
+        if (i >= 0)
+            logins[i] = logins[--nlogins];
+        return;
+    }
+    if (i < 0)
+        i = nlogins < LOGINS ? nlogins++ : LOGINS - 1;
+    snprintf(logins[i].host, sizeof(logins[i].host), "%s", host);
+    snprintf(both, sizeof(both), "%s:%s", user, pass ? pass : "");
+    base64((const unsigned char *)both, (int)strlen(both), logins[i].token, sizeof(logins[i].token));
+    memset(both, 0, sizeof(both));
+}
+
+int http_has_login(const char *host)
+{
+    return login_index(host) >= 0;
+}
+
 /* May the connection stay open after this reply? */
 static int keep_alive(const Recv *r)
 {
@@ -689,6 +740,7 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
     static char req[2 * URL_PATH_MAX + 2 * URL_HOST_MAX + 512 + COOKIE_SIZE_MAX + 16];
     static char cookie[COOKIE_SIZE_MAX];
     static char host[URL_HOST_MAX + 8];
+    static char auth[230];
     static char target[URL_PATH_MAX + URL_HOST_MAX + 200];
     const char *conn_host = u->host, *proxy_host = NULL;
     int conn_port = u->port, proxy_port = 0;
@@ -740,12 +792,16 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
         cookies_header(jar, u->host, u->path, strcmp(u->scheme, "https") == 0, http_now(),
                        cookie, sizeof(cookie));
 
+    auth[0] = '\0';
+    if (login_index(u->host) >= 0)
+        snprintf(auth, sizeof(auth), "Authorization: Basic %s\r\n", logins[login_index(u->host)].token);
     reqlen = snprintf(req, sizeof(req),
                       "%s %s HTTP/1.1\r\n"
                       "Host: %s\r\n"
                       "User-Agent: " USER_AGENT "\r\n"
                       "Accept: text/html, text/plain;q=0.9, */*;q=0.5\r\n"
                       "Accept-Charset: utf-8, iso-8859-1;q=0.8\r\n"
+                      "%s"
                       "%s"
                       "%s%s%s%s%s%s"
                       "%s%s%s"
@@ -754,6 +810,7 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
                       "\r\n",
                       post_body ? "POST" : "GET", target, host,
                       "Accept-Encoding: gzip, deflate\r\n",
+                      auth,
                       valid_lm[0] ? "If-Modified-Since: " : "", valid_lm, valid_lm[0] ? "\r\n" : "",
                       valid_etag[0] ? "If-None-Match: " : "", valid_etag, valid_etag[0] ? "\r\n" : "",
                       cookie[0] ? "Cookie: " : "", cookie, cookie[0] ? "\r\n" : "",

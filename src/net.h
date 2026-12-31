@@ -43,6 +43,13 @@ const char *http_security(void);
    stack and AmiSSL are closed). */
 void http_close_idle(void);
 
+/* Log in to host (Basic authentication): from now on until quit, requests
+   there send this name and password. NULL user forgets them. */
+void http_set_login(const char *host, const char *user, const char *pass);
+
+/* Is a login kept for host? */
+int  http_has_login(const char *host);
+
 /* Ask the next http_get only for a newer copy than the one cached (from
    its Last-Modified and ETag headers; either may be NULL). The server then
    replies 304 Not Modified if the cached copy is still good. */

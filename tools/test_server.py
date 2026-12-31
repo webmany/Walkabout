@@ -14,6 +14,8 @@ enough to watch (and Stop) the download; with inline=1 it is a slow
 text page instead. /map?x,y shows where an ismap
 picture was clicked.
 
+/private needs the name amiga and password boing (Basic authentication).
+
 /chunked?file=F sends a page with chunked transfer encoding. Replies are
 HTTP/1.1 with keep-alive; each new connection is logged, so reuse can be
 seen.
@@ -128,6 +130,21 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.cookies(query)
         elif path == '/download':
             self.download(query)
+        elif path == '/private':
+            import base64
+            want = 'Basic ' + base64.b64encode(b'amiga:boing').decode()
+            if self.headers.get('Authorization') == want:
+                body = (b'<html><head><title>Private</title></head><body><h2>Logged in</h2>'
+                        b'<p>The name and password were accepted.</p></body></html>')
+                self.send_response(200)
+            else:
+                body = b'<html><body><h2>401 Authorization Required</h2></body></html>'
+                self.send_response(401)
+                self.send_header('WWW-Authenticate', 'Basic realm="Test area"')
+            self.send_header('Content-Type', 'text/html')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif path == '/chunked':
             self.chunked(query)
         elif path == '/packed':

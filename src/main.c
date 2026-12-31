@@ -822,6 +822,91 @@ static const char *bookmarks_page(const char *url)
     return bm_page_text ? bm_page_text : "<p>Not enough memory to show the bookmarks.</p>";
 }
 
+/* A field of a form query ("a=1&b=x%20y"), decoded. */
+static void query_field(const char *q, const char *name, char *out, int outlen)
+{
+    size_t n = strlen(name);
+    int o = 0;
+    out[0] = '\0';
+    while (q && *q) {
+        if (strncmp(q, name, n) == 0 && q[n] == '=') {
+            q += n + 1;
+            while (*q && *q != '&' && o < outlen - 1) {
+                if (*q == '+') {
+                    out[o++] = ' ';
+                    q++;
+                } else if (*q == '%' && isxdigit((unsigned char)q[1]) && isxdigit((unsigned char)q[2])) {
+                    char h[3] = { q[1], q[2], 0 };
+                    out[o++] = (char)strtol(h, NULL, 16);
+                    q += 3;
+                } else {
+                    out[o++] = *q++;
+                }
+            }
+            out[o] = '\0';
+            return;
+        }
+        q = strchr(q, '&');
+        if (q)
+            q++;
+    }
+}
+
+/* Text made safe to put in a page. */
+static void html_safe(const char *in, char *out, int outlen)
+{
+    int o = 0;
+    for (; *in && o < outlen - 7; in++) {
+        const char *e = *in == '<' ? "&lt;" : *in == '>' ? "&gt;" : *in == '&' ? "&amp;" : *in == '"' ? "&quot;" : NULL;
+        if (e) {
+            strcpy(out + o, e);
+            o += (int)strlen(e);
+        } else {
+            out[o++] = *in;
+        }
+    }
+    out[o] = '\0';
+}
+
+/* The page asking for a name and password, for a 401 reply. */
+static const char *login_page(const char *url, const char *www_auth)
+{
+    static char page[3000];
+    char realm[100] = "", safe_realm[300], safe_url[URL_MAX * 2], safe_host[300];
+    const char *r = strstr(www_auth, "realm=");
+    Url u;
+    if (r) {
+        int i = 0;
+        r += 6;
+        if (*r == '"')
+            r++;
+        while (*r && *r != '"' && i < (int)sizeof(realm) - 1)
+            realm[i++] = *r++;
+        realm[i] = '\0';
+    }
+    if (url_parse(url, &u) != 0)
+        return NULL;
+    html_safe(realm[0] ? realm : u.host, safe_realm, sizeof(safe_realm));
+    html_safe(url, safe_url, sizeof(safe_url));
+    html_safe(u.host, safe_host, sizeof(safe_host));
+    snprintf(page, sizeof(page),
+             "<html><head><title>Log in to %s</title></head><body>"
+             "<h2>Log in to %s</h2>"
+             "<p>&quot;%s&quot; needs a name and password.</p>%s"
+             "<form action=\"about:login\" method=get><input type=hidden name=url value=\"%s\">"
+             "<table><tr><td>Name:</td><td><input name=user size=30></td></tr>"
+             "<tr><td>Password:</td><td><input type=password name=pass size=30></td></tr>"
+             "<tr><td></td><td><input type=submit value=\"Log In\"></td></tr></table></form>"
+             "<p>Walkabout keeps them until you quit and sends them only to %s.%s</p>"
+             "</body></html>",
+             safe_host, safe_host, safe_realm,
+             http_has_login(u.host) ? "<p><b>That name or password wasn't accepted. Try again.</b></p>" : "",
+             safe_url, safe_host,
+             strcmp(u.scheme, "https") == 0 ? ""
+             : " This is a plain http:// page, so they travel unprotected: anyone on the way could read them.");
+    return page;
+}
+
 static const char *builtin_page(const char *url)
 {
     if (strcmp(url, "about:home") == 0 || strcmp(url, "about:") == 0)
@@ -998,6 +1083,9 @@ static const char *builtin_page(const char *url)
             "<dt><b>Options &gt; Network Preferences</b><dd>Proxies. Walkabout opens <tt>https://</tt> "
             "pages itself when AmiSSL 6 is installed; a secure proxy, if you set one, is used instead "
             "(handy on machines without AmiSSL)."
+            "<dt><b>Password pages</b><dd>A site that asks for a name and password (HTTP "
+            "authentication) shows a login page. Walkabout keeps what you type until you quit and "
+            "sends it only to that site."
             "<dt><b>Secure pages</b><dd>With AmiSSL, Walkabout checks each secure site's certificate "
             "against AmiSSL's list of authorities and the site's name. If the check fails (an expired, "
             "self-signed or wrong certificate) the page isn't opened, and the error page says why. "
@@ -2209,6 +2297,23 @@ static void go(const char *typed, BOOL add_history, int mode)
         return;
     }
 
+    if (strncmp(url, "about:login?", 12) == 0) {
+        /* the login form: keep the name and password, then the page again */
+        static char user[100], pass[100], target[URL_MAX];
+        Url u;
+        query_field(url + 12, "url", target, sizeof(target));
+        query_field(url + 12, "user", user, sizeof(user));
+        query_field(url + 12, "pass", pass, sizeof(pass));
+        if (url_parse(target, &u) != 0)
+            return;
+        http_set_login(u.host, user, pass);
+        memset(pass, 0, sizeof(pass));
+        memset(url, 0, sizeof(url));
+        snprintf(url, sizeof(url), "%s", target);
+        typed = target;                  /* the login address (with the password) is never kept */
+        add_history = FALSE;
+    }
+
     builtin = builtin_page(url);
     if (builtin && strncmp(url, "about:bookmarks?", 16) == 0) {
         url[15] = '\0';                  /* the edit is done; don't keep it in history */
@@ -2292,7 +2397,21 @@ static void go(const char *typed, BOOL add_history, int mode)
             snprintf(url, sizeof(url), "%s", final_url);
 
         if (rc == 0) {
-            char type[100];
+            char type[100], wa[200];
+            const char *lp;
+            if (resp.status == 401 && http_header(&resp, "WWW-Authenticate", wa, sizeof(wa)) == 0 &&
+                ci_starts(wa, "basic") && (lp = login_page(url, wa)) != NULL) {
+                /* a password site: ask (the address stays, so Reload asks again) */
+                http_free(&resp);
+                snprintf(current_url, sizeof(current_url), "%s", url);
+                show_content(lp, (long)strlen(lp), TRUE);
+                if (url_gad && win)
+                    SetGadgetAttrs((struct Gadget *)url_gad, win, NULL, STRINGA_TextVal, current_url, TAG_END);
+                set_status("Document: This page needs a name and password.", NULL);
+                set_progress(0);
+                update_nav_buttons();
+                return;
+            }
             /* The base for relative links must be known before rendering. */
             snprintf(current_url, sizeof(current_url), "%s", url);
             visited_add(typed);
