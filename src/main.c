@@ -66,7 +66,7 @@
 #include <devices/inputevent.h>
 #include <devices/timer.h>
 
-#define VERSION_STR "0.6"
+#define VERSION_STR "0.7"
 static const char version_tag[] __attribute__((used)) = "$VER: Walkabout " VERSION_STR " (31.12.2026)";
 
 /* Programs started with Run get the Shell's stack (often only 4 KB).
@@ -181,6 +181,20 @@ static long  page_css_len;
 static char *next_css;          /* fetched for the page about to be shown */
 static long  next_css_len;
 
+/* Frames: the pages in a frameset page's frames, and those fetched for
+   the frameset page about to be shown. */
+#define MAX_FRAMES 16
+typedef struct {
+    char  url[URL_MAX];         /* where it came from (after redirects) */
+    char *src;                  /* the page, or NULL */
+    long  len;
+    BOOL  html;
+    char *css;                  /* its linked style sheets */
+    long  css_len;
+} FrameSrc;
+static FrameSrc frames[MAX_FRAMES], next_frames[MAX_FRAMES];
+static int nframes, next_nframes;
+
 static char  status_buf[2][300];
 static int   status_which;
 static char  idle_status[300];  /* what the status bar says when not hovering */
@@ -199,7 +213,7 @@ static char  progress_label[40] = "Document";
 /* Navigation asked for while something is loading: loading stops, then this
    happens. */
 enum { NAV_NONE, NAV_URL, NAV_HISTORY, NAV_REBUILD };
-static struct { int kind; int delta; BOOL add_history; int mode; char url[URL_MAX]; } pending;
+static struct { int kind; int delta; BOOL add_history; int mode; int frame; char url[URL_MAX]; } pending;
 
 /* How to use the cache: as the settings say, as-is for Back and Forward,
    or always check with the server for Reload. */
@@ -458,11 +472,37 @@ static void navigate_mode(const char *url, BOOL add_history, int mode)
         pending.kind = NAV_URL;
         pending.add_history = add_history;
         pending.mode = mode;
+        pending.frame = -1;
         snprintf(pending.url, sizeof(pending.url), "%s", url);
         stop_requested = TRUE;
     } else {
         go(url, add_history, mode);
     }
+}
+
+static void load_frame(int k, const char *url, int mode);
+
+/* Load url into frame k of a frameset page (now, or after the load
+   going on). */
+static void navigate_frame(int k, const char *url, int mode)
+{
+    if (loading) {
+        pending.kind = NAV_URL;
+        pending.add_history = FALSE;
+        pending.mode = mode;
+        pending.frame = k;
+        snprintf(pending.url, sizeof(pending.url), "%s", url);
+        stop_requested = TRUE;
+    } else {
+        load_frame(k, url, mode);
+    }
+}
+
+/* Where a link or form's target sends it: a frame's number, or -1 for
+   the whole window. */
+static int target_frame(const char *target)
+{
+    return target[0] == '#' && nframes > 0 ? atoi(target + 1) : -1;
 }
 
 static void navigate(const char *url, BOOL add_history)
@@ -722,6 +762,16 @@ static const char *builtin_page(const char *url)
         return
             "<title>What's New</title>"
             "<h1>What's New in Walkabout</h1>"
+            "<h3>0.7</h3><ul>"
+            "<li>Style sheets: linked sheets, <tt>&lt;style&gt;</tt> and <tt>style=</tt> set colours, "
+            "backgrounds, fonts, sizes, alignment, widths and hidden parts of the page "
+            "(Options &gt; General Preferences &gt; Colours turns them off)"
+            "<li>Frames: a frameset page shows its frames together, side by side or one above "
+            "another, and a link with a target opens in its own frame"
+            "<li>Cookies, so sites can keep you signed in; kept in PROGDIR:Cookies.txt "
+            "(Network Preferences: accept, only from the site you're on, or never)"
+            "<li>Pages that refresh or move on by themselves (<tt>&lt;meta http-equiv=refresh&gt;</tt>)"
+            "</ul>"
             "<h3>0.6</h3><ul>"
             "<li>Forms: text and password fields, check boxes, radio buttons, pop-up menus "
             "(some let you choose several), text areas that wrap, and buttons, including picture "
@@ -794,6 +844,13 @@ static const char *builtin_page(const char *url)
             "<dt><b>Bookmarks</b><dd>Bookmarks &gt; Add Bookmark (Right Amiga-D) keeps the page in the "
             "Bookmarks menu. View Bookmarks (Right Amiga-B) lists them so you can reorder or remove "
             "them. They are kept in PROGDIR:Bookmarks.html, in Netscape's bookmark file format."
+            "<dt><b>Frames</b><dd>A page in frames shows each frame in its own box, all in one "
+            "scrolling page. A link in a frame opens in that frame or the one it names; the "
+            "Location bar keeps the frameset's address, and Back returns to the frameset as it "
+            "first appeared."
+            "<dt><b>Cookies</b><dd>Sites can store cookies to keep you signed in. Those meant to "
+            "last are kept in PROGDIR:Cookies.txt when Walkabout quits. Network Preferences sets "
+            "which are accepted and removes them all."
             "<dt><b>View &gt; Document Source</b><dd>Show the HTML of the page."
             "<dt><b>Options &gt; General Preferences</b><dd>Toolbar style, home page, fonts, colours "
             "and images. Use tries the settings; Save keeps them after a reboot."
@@ -818,6 +875,26 @@ static const char *builtin_page(const char *url)
 /* ------------------------------------------------------------------ */
 /* Showing a page                                                      */
 
+/* An address on frame 'frame's page, made absolute (see html.h). */
+static void frame_resolve(void *ctx, const char *base, int frame, const char *ref, char *out, int outlen)
+{
+    Url b, bb, u;
+    const char *own = frame >= 0 && frame < nframes ? frames[frame].url : current_url;
+    (void)ctx;
+    if (url_parse(own, &b) != 0) {
+        snprintf(out, (size_t)outlen, "%s", ref);
+        return;
+    }
+    if (base && *base && url_resolve(&b, base, &bb) == 0)
+        b = bb;                          /* the page's <base href> */
+    if (!*ref)
+        snprintf(out, (size_t)outlen, "%s", own);
+    else if (strncmp(ref, "about:", 6) != 0 && url_resolve(&b, ref, &u) == 0)
+        url_format(&u, out, outlen);
+    else
+        snprintf(out, (size_t)outlen, "%s", ref);
+}
+
 static void build_page(void)
 {
     Doc *doc;
@@ -827,6 +904,25 @@ static void build_page(void)
         int vw = win ? win->Width - win->BorderLeft - win->BorderRight - 40 : 640;
         doc = doc_from_html_css(source, source_len, page_css, page_css_len,
                                 prefs.use_css ? (vw > 200 ? vw : 640) : 0);
+        if (doc && nframes > 0 && doc_frame_count(doc) > 0) {
+            /* a frameset page: its frames' pages, together */
+            Doc *docs[MAX_FRAMES], *both;
+            int k;
+            for (k = 0; k < nframes; k++) {
+                const FrameSrc *f = &frames[k];
+                docs[k] = !f->src ? NULL
+                          : f->html ? doc_from_html_css(f->src, f->len, f->css, f->css_len,
+                                                        prefs.use_css ? (vw > 200 ? vw : 640) : 0)
+                                    : doc_from_text(f->src, f->len);
+            }
+            both = doc_compose_frames(doc, docs, nframes, frame_resolve, NULL);
+            for (k = 0; k < nframes; k++)
+                doc_free(docs[k]);
+            if (both) {
+                doc_free(doc);
+                doc = both;
+            }
+        }
     } else {
         doc = doc_from_text(source, source_len);
     }
@@ -854,6 +950,18 @@ static void show_content(const char *text, long len, BOOL is_html)
     page_css_len = next_css_len;
     next_css = NULL;
     next_css_len = 0;
+    /* and its frames' pages, if it is a frameset page */
+    {
+        int k;
+        for (k = 0; k < nframes; k++) {
+            free(frames[k].src);
+            free(frames[k].css);
+        }
+        memcpy(frames, next_frames, sizeof(frames));
+        nframes = next_nframes;
+        memset(next_frames, 0, sizeof(next_frames));
+        next_nframes = 0;
+    }
     build_page();
 }
 
@@ -1174,6 +1282,135 @@ static void add_sheet(const char *text, long len, const char *sheet_url, int mod
     next_css[next_css_len] = '\0';
 }
 
+static void fetch_stylesheets(const char *html, long len, const char *page_url, int mode);
+static void refresh_cancel(void);
+
+/* Fetch one frame's page (and its style sheets) into f. Returns as
+   fetch() does; on an error the frame shows the message. */
+static int fetch_frame(FrameSrc *f, const char *url, int mode)
+{
+    static char final_url[URL_MAX], err[300];
+    HttpResponse resp;
+    BOOL cached;
+    char type[100];
+    int rc;
+
+    free(f->src);
+    free(f->css);
+    memset(f, 0, sizeof(*f));
+    snprintf(f->url, sizeof(f->url), "%s", url);
+    set_status("Loading frame %s...", url);
+    http_set_page_host(NULL);
+    final_url[0] = '\0';
+    rc = fetch(url, mode, &resp, final_url, sizeof(final_url), err, sizeof(err), &cached);
+    if (rc > 0)
+        return rc;
+    if (rc == 0) {
+        if (final_url[0])
+            snprintf(f->url, sizeof(f->url), "%s", final_url);
+        visited_add(f->url);
+        if (is_text_type(&resp, type, sizeof(type)) && (f->src = malloc((size_t)resp.body_len + 1))) {
+            memcpy(f->src, resp.body, (size_t)resp.body_len);
+            f->src[resp.body_len] = '\0';
+            f->len = resp.body_len;
+            f->html = looks_like_html(&resp);
+            if (f->html && prefs.use_css) {
+                fetch_stylesheets(resp.body, resp.body_len, f->url, mode);
+                f->css = next_css;
+                f->css_len = next_css_len;
+                next_css = NULL;
+                next_css_len = 0;
+            }
+        } else {
+            snprintf(err, sizeof(err), "This frame holds a %s file, which Walkabout can't show yet.", type);
+            rc = -1;
+        }
+        http_free(&resp);
+    }
+    if (rc < 0 && !f->src) {
+        char html[400];
+        snprintf(html, sizeof(html), "<p><b>Can't open this frame.</b><br>%s</p>", err);
+        if ((f->src = malloc(strlen(html) + 1))) {
+            strcpy(f->src, html);
+            f->len = (long)strlen(html);
+            f->html = TRUE;
+        }
+    }
+    return 0;
+}
+
+/* A frameset page has arrived: fetch its frames' pages into next_frames. */
+static void fetch_frames(const char *html, long len, const char *page_url, int mode)
+{
+    Doc *probe;
+    Url base, u;
+    int n, k;
+    const char *p, *end = html + len;
+
+    /* only pages that mention <frameset are read twice */
+    for (p = html; p + 9 < end; p++)
+        if (*p == '<' && (p[1] | 32) == 'f' && ci_starts(p + 1, "frameset"))
+            break;
+    if (p + 9 >= end || url_parse(page_url, &base) != 0)
+        return;
+    probe = doc_from_html_css(html, len, NULL, 0, 0);
+    n = probe ? doc_frame_count(probe) : 0;
+    if (n > MAX_FRAMES)
+        n = MAX_FRAMES;
+    loading = TRUE;
+    update_nav_buttons();
+    for (k = 0; k < n && !quit_requested; k++) {
+        const char *src = doc_frame_src(probe, k);
+        char abs[URL_MAX];
+        if (!*src || url_resolve(&base, src, &u) != 0) {
+            snprintf(next_frames[k].url, sizeof(next_frames[k].url), "%s", page_url);
+            continue;                    /* an empty frame */
+        }
+        url_format(&u, abs, sizeof(abs));
+        if (stop_requested || fetch_frame(&next_frames[k], abs, mode == FETCH_RELOAD ? FETCH_RELOAD : FETCH_NORMAL) > 0)
+            snprintf(next_frames[k].url, sizeof(next_frames[k].url), "%s", abs);
+    }
+    next_nframes = n;
+    loading = FALSE;
+    doc_free(probe);
+}
+
+/* A link or form whose target is frame k: load it there. */
+static void load_frame(int k, const char *url, int mode)
+{
+    int rc;
+    if (k < 0 || k >= nframes) {
+        go(url, TRUE, mode);
+        return;
+    }
+    refresh_cancel();
+    loading = TRUE;
+    stop_requested = FALSE;
+    update_nav_buttons();
+    SetAttrs(win_obj, WA_BusyPointer, TRUE, TAG_END);
+    set_progress(0);
+    draw_pulse(TRUE);
+    rc = fetch_frame(&frames[k], url, mode);
+    loading = FALSE;
+    SetAttrs(win_obj, WA_BusyPointer, FALSE, TAG_END);
+    pulse.frame = 0;
+    draw_pulse(FALSE);
+    if (quit_requested)
+        return;
+    if (rc > 0) {
+        set_status("Transfer interrupted.", NULL);
+        set_progress(0);
+        update_nav_buttons();
+        return;
+    }
+    build_page();
+    set_status("Document: Done.", NULL);
+    set_progress(100);
+    update_nav_buttons();
+    if (prefs.auto_images)
+        load_images();
+}
+
 /* Fetch the style sheets an HTML page links to, into next_css. */
 static void fetch_stylesheets(const char *html, long len, const char *page_url, int mode)
 {
@@ -1399,9 +1636,11 @@ static void go(const char *typed, BOOL add_history, int mode)
                     if (strstr(ct, "iso-8859") || strstr(ct, "windows-125") || strstr(ct, "latin"))
                         page_utf8 = FALSE;
                 }
-                if (looks_like_html(&resp) && prefs.use_css) {
-                    fetch_stylesheets(resp.body, resp.body_len, url, mode);
-                    stop_requested = FALSE;      /* Stop skips the sheets, not the page */
+                if (looks_like_html(&resp)) {
+                    fetch_frames(resp.body, resp.body_len, url, mode);
+                    if (prefs.use_css && !next_nframes)
+                        fetch_stylesheets(resp.body, resp.body_len, url, mode);
+                    stop_requested = FALSE;      /* Stop skips the sheets and frames, not the page */
                 }
                 show_content(resp.body, resp.body_len, looks_like_html(&resp));
             } else {
@@ -1463,7 +1702,13 @@ static void go_location_bar(void)
 static void follow_link(int link)
 {
     char url[URL_MAX];
-    if (resolve_link(link, url, sizeof(url)))
+    int k;
+    if (!resolve_link(link, url, sizeof(url)))
+        return;
+    k = target_frame(doc_link_target(page.doc, link));
+    if (k >= 0)
+        navigate_frame(k, url, FETCH_NORMAL);
+    else
         navigate(url, TRUE);
 }
 
@@ -1580,7 +1825,10 @@ static void process_pending(void)
         switch (kind) {
         case NAV_URL:
             snprintf(url, sizeof(url), "%s", pending.url);
-            go(url, pending.add_history, pending.mode);
+            if (pending.frame >= 0)
+                load_frame(pending.frame, url, pending.mode);
+            else
+                go(url, pending.add_history, pending.mode);
             break;
         case NAV_HISTORY:
             go_history(pending.delta);
@@ -1863,13 +2111,22 @@ static void submit_form(int form, int submitter)
         set_status("The form's address isn't valid.", NULL);
         return;
     }
-    if (forms_target(doc, form, action, data, target, sizeof(target))) {
-        free(post_data);
-        post_data = data;               /* kept until the next POST */
-        navigate_mode(target, TRUE, FETCH_POST);
-    } else {
-        free(data);
-        navigate(target, TRUE);
+    {
+        int k = target_frame(doc_str(doc, doc->forms[form].target));
+        if (forms_target(doc, form, action, data, target, sizeof(target))) {
+            free(post_data);
+            post_data = data;           /* kept until the next POST */
+            if (k >= 0)
+                navigate_frame(k, target, FETCH_POST);
+            else
+                navigate_mode(target, TRUE, FETCH_POST);
+        } else {
+            free(data);
+            if (k >= 0)
+                navigate_frame(k, target, FETCH_NORMAL);
+            else
+                navigate(target, TRUE);
+        }
     }
 }
 

@@ -20,7 +20,7 @@
 #include "prefs.h"
 #include "cookies.h"
 
-#define USER_AGENT     "Walkabout/0.6 (AmigaOS 3.2; 68k)"
+#define USER_AGENT     "Walkabout/0.7 (AmigaOS 3.2; 68k)"
 #define MAX_REDIRECTS  5
 #define MAX_RESPONSE   (16L * 1024 * 1024)
 #define RECV_CHUNK     8192

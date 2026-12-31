@@ -710,8 +710,111 @@ static void test_css(void)
     doc_free(d);
 }
 
+static void fake_resolve(void *ctx, const char *base, int frame, const char *ref, char *out, int outlen)
+{
+    (void)ctx;
+    if (strncmp(ref, "http:", 5) == 0)
+        snprintf(out, (size_t)outlen, "%s", ref);
+    else
+        snprintf(out, (size_t)outlen, "http://%s/f%d/%s", base ? base : "site", frame, ref);
+}
+
+static void test_frames(void)
+{
+    const char *top =
+        "<html><head><title>Framed</title></head>"
+        "<frameset cols=\"150,*\" frameborder=\"1\">"
+        "<frame src=\"nav.html\" name=\"nav\">"
+        "<frameset rows=\"50%,50%\"><frame src=\"main.html\" name=\"main\"><frame src=\"foot.html\"></frameset>"
+        "</frameset><noframes><p>Your browser can't do frames.</noframes></html>";
+    const char *nav = "<body bgcolor=#ccccff text=#000080><base target=main>"
+                      "<a href=a.html>A</a> <a href=b.html target=_top>B</a> <a href=c.html target=nav>C</a>"
+                      " <a href=d.html target=other>D</a> <img src=pic.gif alt=P>";
+    const char *main_pg = "<base href=\"x.org\"><p>Main <a href=\"http://e.com/\">E</a>"
+                          "<form action=go><input name=q><input type=submit></form>"
+                          "<table><tr><td>cell</td></tr></table>";
+    Doc *t = doc_from_html(top, (long)strlen(top)), *docs[3], *c;
+    long i;
+    int tables = 0, ends = 0, cells = 0;
+
+    CHECK(t && doc_frame_count(t) == 3);
+    if (!t)
+        return;
+    CHECK(strcmp(doc_frame_src(t, 0), "nav.html") == 0 && strcmp(doc_frame_src(t, 2), "foot.html") == 0);
+    CHECK(strcmp(doc_frame_src(t, 3), "") == 0);
+    CHECK(t->nframes == 5 && t->frames[0].is_set && t->frames[0].by_cols && t->frames[3].parent == 2);
+
+    docs[0] = doc_from_html(nav, (long)strlen(nav));
+    docs[1] = doc_from_html(main_pg, (long)strlen(main_pg));
+    docs[2] = NULL;                      /* failed to load: an empty cell */
+    c = doc_compose_frames(t, docs, 3, fake_resolve, NULL);
+    CHECK(c != NULL && strcmp(c->title, "Framed") == 0);
+    if (c) {
+        for (i = 0; i < c->nitems; i++) {
+            tables += c->items[i].type == IT_TABLE;
+            ends += c->items[i].type == IT_TABLE_END;
+            if (c->items[i].type == IT_CELL) {
+                const DocBox *b = &c->boxes[c->items[i].image];
+                if (cells == 0)
+                    CHECK(b->width == 150 && !b->width_pct && b->bgcolor == 0xCCCCFF);
+                cells++;
+            }
+        }
+        /* the outer frameset, the inner one, and main's own table */
+        CHECK(tables == 3 && ends == 3 && cells == 5);
+        CHECK(c->nlinks == 5);
+        CHECK(strcmp(doc_link(c, 0), "http://site/f0/a.html") == 0 && strcmp(doc_link_target(c, 0), "#1") == 0);
+        CHECK(strcmp(doc_link_target(c, 1), "_top") == 0);
+        CHECK(strcmp(doc_link_target(c, 2), "#0") == 0);
+        CHECK(strcmp(doc_link_target(c, 3), "_top") == 0);
+        CHECK(strcmp(doc_link(c, 4), "http://e.com/") == 0 && strcmp(doc_link_target(c, 4), "#1") == 0);
+        CHECK(c->nimages == 1 && strcmp(doc_image_src(c, 0), "http://site/f0/pic.gif") == 0);
+        CHECK(c->nforms == 1 && strcmp(doc_str(c, c->forms[0].action), "http://x.org/f1/go") == 0 &&
+              strcmp(doc_str(c, c->forms[0].target), "#1") == 0);
+        CHECK(c->ncontrols == 2 && c->controls[0].form == 0 && strcmp(doc_str(c, c->controls[0].name), "q") == 0);
+        CHECK(find_word(c, "Main") && find_word(c, "cell"));
+        {
+            const DocItem *a = find_word(c, "A");
+            CHECK(a && a->link == 0);
+            a = find_word(c, "P");
+            CHECK(!a);                   /* the picture's alt text is not a word */
+        }
+        CHECK(!find_word(c, "browser"));  /* noframes content is left out */
+        {
+            /* every word can be found where it is drawn */
+            Layout lo;
+            memset(&lo, 0, sizeof(lo));
+            if (layout_run(&lo, c, &fake, 600) == 0) {
+                long bad = -1;
+                for (i = 0; i < lo.nfrags; i++) {
+                    const Frag *f = &lo.frags[i];
+                    if (f->w > 0 && f->height > 0 &&
+                        layout_hit(&lo, f->x + f->w / 2, f->top + f->height / 2) != i && bad < 0)
+                        bad = i;
+                }
+                if (bad >= 0)
+                    printf("  frag %ld ('%s') not hit; top %ld h %d reach %ld low %ld\n", bad,
+                           doc_text(c, &c->items[lo.frags[bad].item]), lo.frags[bad].top, lo.frags[bad].height,
+                           lo.frags[bad].reach, lo.frags[bad].low);
+                CHECK(bad < 0);
+                layout_free(&lo);
+            }
+        }
+    }
+    doc_free(c);
+    doc_free(docs[0]);
+    doc_free(docs[1]);
+    doc_free(t);
+
+    /* no frameset: no frames; a <frame> outside one is ignored */
+    t = doc_from_html("<frame src=x.html><p>plain", 26);
+    CHECK(t && doc_frame_count(t) == 0);
+    doc_free(t);
+}
+
 int main(void)
 {
+    test_frames();
     test_css();
     test_refresh();
     test_forms();

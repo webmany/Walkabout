@@ -80,6 +80,7 @@ typedef struct {
     int ntables;
     int in_structure;            /* adding a table item (no implicit cell) */
     int form;                    /* the open <form>, or -1 */
+    int frameset;                /* the open <frameset>, or -1 */
     /* CSS */
     const CssSheet *css;
     int view_width;
@@ -915,6 +916,7 @@ static void start_form(Parser *p, const char *a, int alen)
         return;
     f->action = get_attr(a, alen, "action", v, sizeof(v)) && v[0] ? pool_add(p, v, (long)strlen(v)) : -1;
     f->post = get_attr(a, alen, "method", v, sizeof(v)) && ci_eq(v, "post");
+    f->target = get_attr(a, alen, "target", v, sizeof(v)) && v[0] ? pool_add(p, v, (long)strlen(v)) : -1;
     p->form = (int)d->nforms++;
 }
 
@@ -1186,14 +1188,26 @@ static const char *tag_action(Parser *p, const char *name, int closing,
             if (d->nlinks == d->links_cap) {
                 long ncap = d->links_cap ? d->links_cap * 2 : 64;
                 long *nl = realloc(d->links, (size_t)ncap * sizeof(long));
+                long *nt;
                 if (!nl) {
                     p->failed = 1;
                     return after;
                 }
                 d->links = nl;
+                nt = realloc(d->link_targets, (size_t)ncap * sizeof(long));
+                if (!nt) {
+                    p->failed = 1;
+                    return after;
+                }
+                d->link_targets = nt;
                 d->links_cap = ncap;
             }
             d->links[d->nlinks] = pool_add(p, v, (long)strlen(v));
+            {
+                char t[64];
+                d->link_targets[d->nlinks] = get_attr(a, alen, "target", t, sizeof(t)) && t[0]
+                                             ? pool_add(p, t, (long)strlen(t)) : -1;
+            }
             p->link = (int)d->nlinks++;
             if (p->link > 32000)
                 p->link = -1;
@@ -1306,6 +1320,41 @@ static const char *tag_action(Parser *p, const char *name, int closing,
     } else if (name_is(name, "base") && !closing) {
         if (get_attr(a, alen, "href", v, sizeof(v)))
             p->doc->base = pool_add(p, v, (long)strlen(v));
+        if (get_attr(a, alen, "target", v, sizeof(v)) && v[0])
+            p->doc->base_target = pool_add(p, v, (long)strlen(v));
+    } else if (name_is(name, "frameset") || (name_is(name, "frame") && !closing)) {
+        Doc *d = p->doc;
+        DocFrame *f;
+        if (closing) {
+            if (p->frameset >= 0)
+                p->frameset = d->frames[p->frameset].parent;
+        } else if ((name_is(name, "frame") ? p->frameset >= 0 : (p->frameset >= 0 || d->nframes == 0)) &&
+                   d->nframes < DOC_MAX_FRAMES &&
+                   (f = grow_array(p, (void **)&d->frames, &d->frames_cap, d->nframes, sizeof(DocFrame)))) {
+            memset(f, 0, sizeof(*f));
+            f->parent = (short)p->frameset;
+            f->sizes = f->src = f->name = -1;
+            if (name_is(name, "frameset")) {
+                f->is_set = 1;
+                if (get_attr(a, alen, "cols", v, sizeof(v)) && v[0]) {
+                    f->by_cols = 1;
+                    f->sizes = pool_add(p, v, (long)strlen(v));
+                } else if (get_attr(a, alen, "rows", v, sizeof(v)) && v[0]) {
+                    f->sizes = pool_add(p, v, (long)strlen(v));
+                }
+                f->border = !((get_attr(a, alen, "frameborder", v, sizeof(v)) && (v[0] == '0' || ci_eq(v, "no"))) ||
+                              (get_attr(a, alen, "border", v, sizeof(v)) && v[0] == '0'));
+                if (f->parent >= 0 && !d->frames[f->parent].border)
+                    f->border = 0;
+                p->frameset = (int)d->nframes;
+            } else {
+                if (get_attr(a, alen, "src", v, sizeof(v)) && v[0])
+                    f->src = pool_add(p, v, (long)strlen(v));
+                if (get_attr(a, alen, "name", v, sizeof(v)) && v[0])
+                    f->name = pool_add(p, v, (long)strlen(v));
+            }
+            d->nframes++;
+        }
     } else if (name_is(name, "plaintext") && !closing) {
         /* Everything after this is plain text. */
         block(p, 2);
@@ -1837,6 +1886,7 @@ static Doc *new_doc(void)
     if (!d)
         return NULL;
     d->base = -1;
+    d->base_target = -1;
     d->refresh_secs = -1;
     d->refresh_url = -1;
     d->bgcolor = d->text_color = d->link_color = d->vlink_color = COLOR_DEFAULT;
@@ -1849,6 +1899,7 @@ static void init_parser(Parser *p, Doc *d)
     p->doc = d;
     p->link = -1;
     p->form = -1;
+    p->frameset = -1;
     p->para_align = -1;
     p->at_line_start = 1;
     p->eff_bold = p->eff_italic = p->eff_fixed = p->eff_underline = p->eff_size = CSS_UNSET;
@@ -2019,6 +2070,8 @@ void doc_free(Doc *doc)
     free(doc->items);
     free(doc->pool);
     free(doc->links);
+    free(doc->link_targets);
+    free(doc->frames);
     free(doc->images);
     free(doc->boxes);
     free(doc->forms);
@@ -2176,4 +2229,322 @@ long doc_find_pos(const Doc *doc, long item)
     free(t);
     free(o);
     return pos;
+}
+
+const char *doc_link_target(const Doc *doc, int link)
+{
+    if (link < 0 || link >= doc->nlinks || !doc->link_targets || doc->link_targets[link] < 0)
+        return "";
+    return doc->pool + doc->link_targets[link];
+}
+
+int doc_frame_count(const Doc *doc)
+{
+    long i;
+    int n = 0;
+    for (i = 0; i < doc->nframes; i++)
+        n += !doc->frames[i].is_set;
+    return n;
+}
+
+const char *doc_frame_src(const Doc *doc, int n)
+{
+    long i;
+    for (i = 0; i < doc->nframes; i++)
+        if (!doc->frames[i].is_set && n-- == 0)
+            return doc_str(doc, doc->frames[i].src);
+    return "";
+}
+
+/* ------------------------------------------------------------------ */
+/* Frames into one document                                            */
+
+typedef struct {
+    Parser p;                    /* for the pool and arrays of the new document */
+    const Doc *top;
+    Doc *const *docs;
+    int ndocs;
+    DocResolveFn resolve;
+    void *ctx;
+    int leaf;                    /* frames placed so far */
+} Composer;
+
+static long copy_str(Composer *c, const Doc *from, long off)
+{
+    const char *s;
+    if (off < 0)
+        return -1;
+    s = from->pool + off;
+    return pool_add(&c->p, s, (long)strlen(s));
+}
+
+static long absolute(Composer *c, const Doc *from, int frame, long off)
+{
+    char out[URL_MAX_ATTR];
+    c->resolve(c->ctx, doc_base(from), frame, off >= 0 ? from->pool + off : "", out, sizeof(out));
+    return pool_add(&c->p, out, (long)strlen(out));
+}
+
+/* "#n" for the frame a target names (from: the frame it is in). */
+static long target_for(Composer *c, const char *t, int from)
+{
+    char buf[16];
+    long i;
+    int n = 0;
+    if (!t || !*t || ci_eq(t, "_self")) {
+        snprintf(buf, sizeof(buf), "#%d", from);
+        return pool_add(&c->p, buf, (long)strlen(buf));
+    }
+    for (i = 0; i < c->top->nframes; i++) {
+        const DocFrame *f = &c->top->frames[i];
+        if (f->is_set)
+            continue;
+        if (f->name >= 0 && strcmp(c->top->pool + f->name, t) == 0) {
+            snprintf(buf, sizeof(buf), "#%d", n);
+            return pool_add(&c->p, buf, (long)strlen(buf));
+        }
+        n++;
+    }
+    /* _top, _parent, _blank and names we don't have: the whole window */
+    return pool_add(&c->p, "_top", 4);
+}
+
+static DocItem *raw_item(Composer *c, int type)
+{
+    Doc *d = c->p.doc;
+    DocItem *it = grow_array(&c->p, (void **)&d->items, &d->items_cap, d->nitems, sizeof(DocItem));
+    if (!it)
+        return NULL;
+    memset(it, 0, sizeof(*it));
+    it->type = (unsigned char)type;
+    it->link = -1;
+    it->color = COLOR_DEFAULT;
+    d->nitems++;
+    return it;
+}
+
+/* A table, row or cell item with its box. */
+static DocBox *struct_item(Composer *c, int type)
+{
+    Doc *d = c->p.doc;
+    DocItem *it;
+    DocBox *b = grow_array(&c->p, (void **)&d->boxes, &d->boxes_cap, d->nboxes, sizeof(DocBox));
+    if (!b)
+        return NULL;
+    memset(b, 0, sizeof(*b));
+    b->bgcolor = COLOR_DEFAULT;
+    b->colspan = b->rowspan = 1;
+    b->valign = VA_TOP;
+    it = raw_item(c, type);
+    if (!it)
+        return NULL;
+    it->image = (short)d->nboxes++;
+    return b;
+}
+
+/* Put frame page f's items and everything they refer to in the new
+   document. */
+static void copy_doc(Composer *c, const Doc *f, int frame)
+{
+    Doc *d = c->p.doc;
+    long base_link = d->nlinks, base_img = d->nimages, base_box = d->nboxes;
+    long base_form = d->nforms, base_ctl = d->ncontrols, base_opt = d->noptions, i;
+    const char *base_target = f->base_target >= 0 ? f->pool + f->base_target : NULL;
+
+    for (i = 0; i < f->nlinks && !c->p.failed; i++) {
+        if (d->nlinks == d->links_cap) {
+            long ncap = d->links_cap ? d->links_cap * 2 : 64;
+            long *nl = realloc(d->links, (size_t)ncap * sizeof(long)), *nt;
+            if (!nl) { c->p.failed = 1; return; }
+            d->links = nl;
+            nt = realloc(d->link_targets, (size_t)ncap * sizeof(long));
+            if (!nt) { c->p.failed = 1; return; }
+            d->link_targets = nt;
+            d->links_cap = ncap;
+        }
+        d->links[d->nlinks] = absolute(c, f, frame, f->links[i]);
+        d->link_targets[d->nlinks] = target_for(c, f->link_targets && f->link_targets[i] >= 0
+                                                   ? f->pool + f->link_targets[i] : base_target, frame);
+        d->nlinks++;
+    }
+    for (i = 0; i < f->nimages && !c->p.failed; i++) {
+        DocImage *im = grow_array(&c->p, (void **)&d->images, &d->images_cap, d->nimages, sizeof(DocImage));
+        if (!im)
+            return;
+        *im = f->images[i];
+        im->src = absolute(c, f, frame, f->images[i].src);
+        if (im->control >= 0)
+            im->control = (short)(im->control + base_ctl);
+        d->nimages++;
+    }
+    for (i = 0; i < f->nboxes && !c->p.failed; i++) {
+        DocBox *b = grow_array(&c->p, (void **)&d->boxes, &d->boxes_cap, d->nboxes, sizeof(DocBox));
+        if (!b)
+            return;
+        *b = f->boxes[i];
+        d->nboxes++;
+    }
+    for (i = 0; i < f->nforms && !c->p.failed; i++) {
+        DocForm *fm = grow_array(&c->p, (void **)&d->forms, &d->forms_cap, d->nforms, sizeof(DocForm));
+        if (!fm)
+            return;
+        *fm = f->forms[i];
+        fm->action = absolute(c, f, frame, f->forms[i].action);
+        fm->target = target_for(c, f->forms[i].target >= 0 ? f->pool + f->forms[i].target : base_target, frame);
+        d->nforms++;
+    }
+    for (i = 0; i < f->ncontrols && !c->p.failed; i++) {
+        DocControl *ct = grow_array(&c->p, (void **)&d->controls, &d->controls_cap, d->ncontrols, sizeof(DocControl));
+        if (!ct)
+            return;
+        *ct = f->controls[i];
+        if (ct->form >= 0)
+            ct->form = (short)(ct->form + base_form);
+        ct->name = copy_str(c, f, ct->name);
+        ct->value = copy_str(c, f, ct->value);
+        ct->opt_first += base_opt;
+        d->ncontrols++;
+    }
+    for (i = 0; i < f->noptions && !c->p.failed; i++) {
+        DocOption *o = grow_array(&c->p, (void **)&d->options, &d->options_cap, d->noptions, sizeof(DocOption));
+        if (!o)
+            return;
+        *o = f->options[i];
+        o->text = copy_str(c, f, o->text);
+        o->value = copy_str(c, f, o->value);
+        d->noptions++;
+    }
+    for (i = 0; i < f->nitems && !c->p.failed; i++) {
+        const DocItem *src = &f->items[i];
+        DocItem *it = grow_array(&c->p, (void **)&d->items, &d->items_cap, d->nitems, sizeof(DocItem));
+        if (!it)
+            return;
+        *it = *src;
+        if (src->len > 0)
+            it->text = pool_add(&c->p, f->pool + src->text, src->len);
+        else
+            it->text = it->len = 0;
+        if (it->link >= 0)
+            it->link = (short)(it->link + base_link);
+        switch (it->type) {
+        case IT_IMAGE:
+            it->image = (short)(it->image + base_img);
+            break;
+        case IT_TABLE: case IT_ROW: case IT_CELL:
+            it->image = (short)(it->image + base_box);
+            break;
+        case IT_CONTROL:
+            it->image = (short)(it->image + base_ctl);
+            break;
+        }
+        if (it->color == COLOR_DEFAULT && f->text_color != COLOR_DEFAULT && it->link < 0)
+            it->color = f->text_color;
+        d->nitems++;
+    }
+}
+
+/* The n-th entry of a rows=/cols= list into a cell's width. */
+static void part_size(const char *sizes, int n, DocBox *b)
+{
+    const char *s = sizes;
+    long v = 0;
+    while (s && *s && n > 0)
+        if (*s++ == ',')
+            n--;
+    if (!s || !*s)
+        return;
+    while (*s == ' ')
+        s++;
+    while (*s >= '0' && *s <= '9')
+        v = v * 10 + (*s++ - '0');
+    while (*s == ' ')
+        s++;
+    if (*s == '*' || v <= 0)
+        return;                          /* what is left over */
+    if (*s == '%') {
+        b->width = (short)(v > 100 ? 100 : v);
+        b->width_pct = 1;
+    } else {
+        b->width = (short)(v > 4000 ? 4000 : v);
+    }
+}
+
+static void place_frame(Composer *c, long node)
+{
+    const DocFrame *fr = &c->top->frames[node];
+    long i;
+    int part = 0;
+    DocBox *b;
+
+    if (!fr->is_set) {
+        int k = c->leaf++;
+        const Doc *f = k < c->ndocs ? c->docs[k] : NULL;
+        if (f && !f->nframes)
+            copy_doc(c, f, k);
+        return;
+    }
+    b = struct_item(c, IT_TABLE);
+    if (!b)
+        return;
+    b->width = 100;
+    b->width_pct = 1;
+    b->border = fr->border ? 2 : 0;
+    b->padding = 4;
+    b->spacing = 0;
+    if (fr->by_cols && !struct_item(c, IT_ROW))
+        return;
+    for (i = node + 1; i < c->top->nframes && !c->p.failed; i++) {
+        const DocFrame *ch = &c->top->frames[i];
+        if (ch->parent != node)
+            continue;
+        if (!fr->by_cols && !struct_item(c, IT_ROW))
+            return;
+        b = struct_item(c, IT_CELL);
+        if (!b)
+            return;
+        if (fr->by_cols && fr->sizes >= 0)
+            part_size(c->top->pool + fr->sizes, part, b);
+        if (!ch->is_set) {
+            int k = c->leaf;
+            if (k < c->ndocs && c->docs[k])
+                b->bgcolor = c->docs[k]->bgcolor;
+        } else {
+            b->padding = 0;
+        }
+        place_frame(c, i);
+        raw_item(c, IT_CELL_END);
+        if (!fr->by_cols)
+            raw_item(c, IT_ROW_END);
+        part++;
+    }
+    if (fr->by_cols)
+        raw_item(c, IT_ROW_END);
+    raw_item(c, IT_TABLE_END);
+}
+
+Doc *doc_compose_frames(const Doc *top, Doc *const *docs, int ndocs, DocResolveFn resolve, void *ctx)
+{
+    Composer c;
+    Doc *d = new_doc();
+    long i;
+    if (!d)
+        return NULL;
+    memset(&c, 0, sizeof(c));
+    init_parser(&c.p, d);
+    c.top = top;
+    c.docs = docs;
+    c.ndocs = ndocs;
+    c.resolve = resolve;
+    c.ctx = ctx;
+    snprintf(d->title, sizeof(d->title), "%s", top->title);
+    for (i = 0; i < top->nframes && !c.p.failed; i++)
+        if (top->frames[i].parent < 0) {
+            place_frame(&c, i);
+            break;                       /* one outermost frameset */
+        }
+    if (c.p.failed) {
+        doc_free(d);
+        return NULL;
+    }
+    return d;
 }

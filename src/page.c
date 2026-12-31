@@ -349,8 +349,20 @@ int page_link_at(const Page *pg, const struct IBox *box, int mx, int my)
         mx >= box->Left + box->Width || my >= box->Top + box->Height)
         return -1;
     f = layout_hit(&pg->layout, mx - box->Left, my - box->Top + pg->top);
-    if (f < 0)
+    if (f < 0) {
+        /* the space between two words of the same link is the link too */
+        const Layout *lo = &pg->layout;
+        int x = mx - box->Left;
+        long y = my - box->Top + pg->top, i;
+        for (i = layout_first_visible(lo, y); i + 1 < lo->nfrags && lo->frags[i].low <= y; i++) {
+            const Frag *a = &lo->frags[i], *b = &lo->frags[i + 1];
+            int la = pg->doc->items[a->item].link;
+            if (la >= 0 && la == pg->doc->items[b->item].link && a->top == b->top &&
+                y >= a->top && y < a->top + a->height && x >= a->x + a->w && x < b->x)
+                return la;
+        }
         return -1;
+    }
     return pg->doc->items[pg->layout.frags[f].item].link;
 }
 

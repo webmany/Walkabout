@@ -34,7 +34,21 @@ enum { FC_TEXT, FC_PASSWORD, FC_HIDDEN, FC_CHECKBOX, FC_RADIO, FC_SUBMIT, FC_RES
 typedef struct {
     long action;            /* pool offset, or -1 for the page's own address */
     unsigned char post;     /* method=post */
+    long target;            /* target= (pool offset), or -1 */
 } DocForm;
+
+/* Frames: a frameset page's <frameset>s and <frame>s, outermost first
+   (each after the frameset it is in). */
+typedef struct {
+    short parent;           /* the frameset it is in, or -1 */
+    unsigned char is_set;   /* a <frameset>; else a <frame> */
+    unsigned char by_cols;  /* frameset: its parts side by side (cols=) */
+    unsigned char border;   /* frameset: borders between its parts */
+    long sizes;             /* frameset: rows= or cols= ("30%,*"), pool, or -1 */
+    long src, name;         /* frame: pool offsets, or -1 */
+} DocFrame;
+
+#define DOC_MAX_FRAMES 32
 
 typedef struct {
     short form;             /* index into doc->forms, or -1 */
@@ -115,6 +129,7 @@ typedef struct {
     char *pool;             /* item text and link targets */
     long pool_len, pool_cap;
     long *links;            /* pool offsets of NUL-terminated hrefs */
+    long *link_targets;     /* target= of each (pool offset), or -1 */
     long nlinks, links_cap;
     DocImage *images;
     long nimages, images_cap;
@@ -127,6 +142,9 @@ typedef struct {
     DocOption *options;
     long noptions, options_cap;
     long base;              /* pool offset of <base href>, or -1 */
+    long base_target;       /* <base target>, or -1 */
+    DocFrame *frames;
+    long nframes, frames_cap;
     int  refresh_secs;      /* <meta http-equiv=refresh>: seconds, or -1 */
     long refresh_url;       /* where it goes (pool offset), or -1 for this page */
     char title[128];
@@ -157,6 +175,26 @@ const char *doc_link(const Doc *doc, int link);
 const char *doc_base(const Doc *doc);   /* NULL if none */
 const char *doc_image_src(const Doc *doc, int image);
 const char *doc_str(const Doc *doc, long offset);      /* "" for -1 */
+const char *doc_link_target(const Doc *doc, int link); /* "" if none */
+
+/* How many <frame>s a frameset page has (0: not a frameset page), and
+   the address of the n-th ("" if it has none). */
+int  doc_frame_count(const Doc *doc);
+const char *doc_frame_src(const Doc *doc, int n);
+
+/* Make an address on a frame's page absolute: 'base' is that page's
+   <base href> or NULL, 'frame' which frame it is in, 'ref' the address
+   ("" for the frame's own address). */
+typedef void (*DocResolveFn)(void *ctx, const char *base, int frame, const char *ref, char *out, int outlen);
+
+/* One document showing a frameset page's frames: each frameset becomes a
+   table (cols= side by side, rows= one above another) and each frame's
+   page goes in a cell (docs[n] for the n-th frame; NULL leaves it empty).
+   Link, picture and form addresses are made absolute, and every link and
+   form gets a target: "_top" for the whole window, or "#n" for frame n
+   (its own frame, unless target= or <base target> names another).
+   Returns NULL when out of memory. */
+Doc *doc_compose_frames(const Doc *top, Doc *const *docs, int ndocs, DocResolveFn resolve, void *ctx);
 
 /* Find text on the page. The page's words are searched as one stream,
    with a single space between words and at line breaks. The search starts
