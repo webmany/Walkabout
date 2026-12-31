@@ -58,6 +58,15 @@ int url_parse(const char *in, Url *out)
         p = in;
     }
 
+    /* file:///Volume:Drawer/page.html: a file on this Amiga, no host */
+    if (strcmp(out->scheme, "file") == 0) {
+        if (starts_ci(p, "localhost/"))
+            p += 9;
+        out->port = default_port(out->scheme);
+        set_path(out, *p ? p : "/");
+        return 0;
+    }
+
     /* user:password@ before the host */
     {
         const char *at = p, *end = p + strcspn(p, "/?#");

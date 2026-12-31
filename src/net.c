@@ -11,6 +11,8 @@
 #include <exec/types.h>
 #include <proto/exec.h>
 #include <proto/socket.h>
+#include <proto/dos.h>
+#include <dos/dos.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netdb.h>
@@ -1261,6 +1263,127 @@ static int http_get_inner(const char *url, HttpResponse *resp,
              char *err, int errlen,
              HttpProgressFn progress, void *userdata);
 
+/* A file: address's path as an AmigaDOS one: "/Work:Docs/../a" becomes
+   "Work:Docs//a" (a slash after a name means its parent), %xx decoded. */
+static void amiga_path(const char *path, char *out, int outlen)
+{
+    int o = 0;
+    if (*path == '/')
+        path++;
+    while (*path && o < outlen - 1) {
+        if (strncmp(path, "../", 3) == 0) {
+            out[o++] = '/';
+            path += 3;
+        } else if (strncmp(path, "./", 2) == 0) {
+            path += 2;
+        } else if (*path == '%' && isxdigit((unsigned char)path[1]) && isxdigit((unsigned char)path[2])) {
+            char h[3] = { path[1], path[2], 0 };
+            out[o++] = (char)strtol(h, NULL, 16);
+            path += 3;
+        } else if (*path == '?') {
+            break;
+        } else {
+            out[o++] = *path++;
+        }
+    }
+    out[o] = '\0';
+}
+
+/* A file on this Amiga, as a reply: the file with a type guessed from its
+   name, or a drawer as a page of links. */
+static int file_fetch(const Url *u, HttpResponse *resp, char *err, int errlen)
+{
+    static char path[URL_PATH_MAX];
+    struct FileInfoBlock *fib;
+    BPTR lock;
+    Recv r;
+    char hdr[200];
+    long hl;
+
+    amiga_path(u->path, path, sizeof(path));
+    if (!(lock = Lock((CONST_STRPTR)path, ACCESS_READ))) {
+        snprintf(err, (size_t)errlen, "There is no file or drawer called %s.", path);
+        return -1;
+    }
+    if (!(fib = AllocDosObject(DOS_FIB, NULL)) || !Examine(lock, fib)) {
+        if (fib)
+            FreeDosObject(DOS_FIB, fib);
+        UnLock(lock);
+        snprintf(err, (size_t)errlen, "%s couldn't be read.", path);
+        return -1;
+    }
+    if (fib->fib_DirEntryType > 0) {
+        /* a drawer: its contents as links */
+        long cap = 4096, n = 0;
+        char *page = malloc((size_t)cap);
+        int slash = path[0] && path[strlen(path) - 1] != ':' && path[strlen(path) - 1] != '/';
+        if (page)
+            n = snprintf(page, (size_t)cap, "<html><head><title>%s</title></head><body><h2>%s</h2>"
+                         "<p><a href=\"%s\">Parent drawer</a></p><pre>", path, path, slash ? "../" : "/");
+        while (page && ExNext(lock, fib)) {
+            const char *nm = (const char *)fib->fib_FileName;
+            int dir = fib->fib_DirEntryType > 0;
+            if (n + 600 > cap) {
+                char *np = realloc(page, (size_t)cap * 2);
+                if (!np) {
+                    free(page);
+                    page = NULL;
+                    break;
+                }
+                page = np;
+                cap *= 2;
+            }
+            n += snprintf(page + n, (size_t)(cap - n), "%s <a href=\"%s%s%s\">%s%s</a>\n",
+                          dir ? "[DIR]" : "     ", slash ? "" : "", nm, dir ? "/" : "", nm, dir ? "/" : "");
+        }
+        FreeDosObject(DOS_FIB, fib);
+        UnLock(lock);
+        if (page)
+            n += snprintf(page + n, (size_t)(cap - n), "</pre></body></html>");
+        return html_reply(page, n, resp, err, errlen);
+    }
+    FreeDosObject(DOS_FIB, fib);
+    UnLock(lock);
+    {
+        BPTR fh = Open((CONST_STRPTR)path, MODE_OLDFILE);
+        long size, got;
+        if (!fh) {
+            snprintf(err, (size_t)errlen, "%s couldn't be opened.", path);
+            return -1;
+        }
+        Seek(fh, 0, OFFSET_END);
+        size = Seek(fh, 0, OFFSET_BEGINNING);
+        hl = snprintf(hdr, sizeof(hdr), "HTTP/1.0 200 OK\r\nContent-Type: %s\r\nContent-Length: %ld\r\n\r\n",
+                      ftp_guess_type(path), size);
+        if (size < 0 || size > MAX_RESPONSE || recv_start(&r) != 0) {
+            Close(fh);
+            snprintf(err, (size_t)errlen, "%s is too big to open.", path);
+            return -1;
+        }
+        if (hl + size + 1 > r.cap) {
+            char *nb = realloc(r.buf, (size_t)(hl + size + 1));
+            if (!nb) {
+                Close(fh);
+                free(r.buf);
+                snprintf(err, (size_t)errlen, "Out of memory.");
+                return -1;
+            }
+            r.buf = nb;
+            r.cap = hl + size;
+        }
+        memcpy(r.buf, hdr, (size_t)hl);
+        got = size > 0 ? Read(fh, r.buf + hl, size) : 0;
+        Close(fh);
+        if (got < 0)
+            got = 0;
+        r.body_at = hl;
+        r.len = hl + got;
+        recv_finish(&r, resp);
+        resp->status = 200;
+        return 0;
+    }
+}
+
 int http_get(const char *url, HttpResponse *resp,
              char *final_url, int final_len,
              char *err, int errlen,
@@ -1286,6 +1409,11 @@ static int http_get_inner(const char *url, HttpResponse *resp,
     if (url_parse(url, &u) != 0) {
         snprintf(err, (size_t)errlen, "\"%s\" is not a valid address.", url);
         return -1;
+    }
+
+    if (strcmp(u.scheme, "file") == 0) {
+        url_format(&u, final_url, final_len);
+        return file_fetch(&u, resp, err, errlen);
     }
 
     for (redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {

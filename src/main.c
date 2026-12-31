@@ -65,6 +65,10 @@
 #include "tls.h"
 #include "text.h"
 #include <proto/locale.h>
+#include <rexx/storage.h>
+#include <rexx/errors.h>
+#include <proto/rexxsyslib.h>
+#include <workbench/workbench.h>
 #include <proto/asl.h>
 #include <libraries/asl.h>
 #include <devices/clipboard.h>
@@ -1119,6 +1123,12 @@ static const char *builtin_page(const char *url)
             "<dt><b>Options &gt; Network Preferences</b><dd>Proxies. Walkabout opens <tt>https://</tt> "
             "pages itself when AmiSSL 6 is installed; a secure proxy, if you set one, is used instead "
             "(handy on machines without AmiSSL)."
+            "<dt><b>Files on this Amiga</b><dd>Drop an icon on the window, or type an address "
+            "such as <tt>file:///Work:Docs/</tt>, to open a file or show a drawer."
+            "<dt><b>ARexx</b><dd>Each window has a port, WALKABOUT.1 for the first, WALKABOUT.2 "
+            "for the next. Commands: OPEN <i>address</i>, GETURL, GETTITLE (with OPTIONS RESULTS), "
+            "BACK, FORWARD, HOME, RELOAD, STOP, NEWWINDOW, TOFRONT and QUIT. For example: "
+            "<tt>rx \"ADDRESS WALKABOUT.1; OPEN 'aminet.net'\"</tt>"
             "<dt><b>File &gt; New Window</b><dd>Another Walkabout window on the same page; each "
             "window has its own Back and Forward. <b>Go &gt; History</b> lists this window's pages."
             "<dt><b>Sending files</b><dd>A form with a Choose File... button can send a file: "
@@ -1784,7 +1794,9 @@ static void fetch_stylesheets(const char *html, long len, const char *page_url, 
 static int fetch(const char *url, int mode, HttpResponse *resp,
                  char *final_url, int final_len, char *err, int errlen, BOOL *cached)
 {
-    CacheEntry *e = mode == FETCH_POST ? NULL : cache_lookup(url);
+    /* local files are always read afresh, never cached */
+    BOOL local = strncmp(url, "file:", 5) == 0;
+    CacheEntry *e = mode == FETCH_POST || local ? NULL : cache_lookup(url);
     int rc;
 
     *cached = FALSE;
@@ -1855,7 +1867,7 @@ static int fetch(const char *url, int mode, HttpResponse *resp,
                    (snprintf(err, (size_t)errlen, "Out of memory."), -1);
         }
     }
-    if (resp->status == 200 && mode != FETCH_POST && !resp->streamed && cache_storable(resp->headers))
+    if (resp->status == 200 && mode != FETCH_POST && !local && !resp->streamed && cache_storable(resp->headers))
         cache_store(url, final_url[0] ? final_url : url, 200, resp->headers,
                     (long)strlen(resp->headers), resp->body, resp->body_len);
     return 0;
@@ -2607,7 +2619,8 @@ static void load_images(void)
         src = doc_image_src(page.doc, i);
         if (!src || !resolve_href(src, url, sizeof(url)) ||
             (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0 &&
-             strncmp(url, "ftp://", 6) != 0 && strncmp(url, "gopher://", 9) != 0)) {
+             strncmp(url, "ftp://", 6) != 0 && strncmp(url, "gopher://", 9) != 0 &&
+             strncmp(url, "file://", 7) != 0)) {
             page_image_failed(&page, i);      /* data: and others aren't supported yet */
             continue;
         }
@@ -2795,6 +2808,149 @@ static void rebuild_toolbar(void)
     draw_pulse(FALSE);
 }
 
+/* ---- ARexx port, and icons dropped on the window ---- */
+
+struct RxsLib *RexxSysBase;
+static struct MsgPort *rexx_port, *app_port;
+static char rexx_name[20];
+static int instance = 1;                 /* WALKABOUT.1, .2... */
+
+static void ports_open(void)
+{
+    RexxSysBase = (struct RxsLib *)OpenLibrary((CONST_STRPTR)"rexxsyslib.library", 36);
+    app_port = CreateMsgPort();
+    if (!(rexx_port = CreateMsgPort()))
+        return;
+    Forbid();
+    for (instance = 1; instance < 99; instance++) {
+        snprintf(rexx_name, sizeof(rexx_name), "WALKABOUT.%d", instance);
+        if (!FindPort((CONST_STRPTR)rexx_name))
+            break;
+    }
+    rexx_port->mp_Node.ln_Name = rexx_name;
+    rexx_port->mp_Node.ln_Pri = 0;
+    AddPort(rexx_port);
+    Permit();
+}
+
+static void ports_close(void)
+{
+    struct Message *m;
+    if (rexx_port) {
+        RemPort(rexx_port);
+        while ((m = GetMsg(rexx_port)) != NULL) {
+            ((struct RexxMsg *)m)->rm_Result1 = RC_FATAL;
+            ReplyMsg(m);
+        }
+        DeleteMsgPort(rexx_port);
+        rexx_port = NULL;
+    }
+    if (app_port) {
+        while ((m = GetMsg(app_port)) != NULL)
+            ReplyMsg(m);
+        DeleteMsgPort(app_port);
+        app_port = NULL;
+    }
+    if (RexxSysBase)
+        CloseLibrary((struct Library *)RexxSysBase);
+    RexxSysBase = NULL;
+}
+
+static ULONG ports_sigmask(void)
+{
+    return (rexx_port ? 1UL << rexx_port->mp_SigBit : 0) | (app_port ? 1UL << app_port->mp_SigBit : 0);
+}
+
+/* Handle ARexx commands. Commands that load something are done after the
+   reply, so the script isn't kept waiting while a page loads:
+     OPEN url (or OPENURL, GOTO)   load url        GETURL     the address
+     GETTITLE   the page's title   BACK FORWARD HOME RELOAD STOP
+     NEWWINDOW  another window     TOFRONT    window to front
+     QUIT */
+static void rexx_handle(void)
+{
+    struct RexxMsg *rm;
+    while (rexx_port && (rm = (struct RexxMsg *)GetMsg(rexx_port)) != NULL) {
+        static char cmd[URL_MAX + 20], arg[URL_MAX + 20];
+        const char *result = NULL, *p = (const char *)rm->rm_Args[0];
+        int i = 0, act = 0;
+        long rc = RC_OK;
+        while (p && *p == ' ')
+            p++;
+        while (p && *p && *p != ' ' && i < 30) {
+            char c = *p++;
+            cmd[i++] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+        }
+        cmd[i] = '\0';
+        while (p && *p == ' ')
+            p++;
+        snprintf(arg, sizeof(arg), "%s", p ? p : "");
+        i = (int)strlen(arg);
+        while (i > 0 && (arg[i - 1] == ' ' || arg[i - 1] == '"' || arg[i - 1] == '\''))
+            arg[--i] = '\0';
+        if (arg[0] == '"' || arg[0] == '\'')
+            memmove(arg, arg + 1, strlen(arg));
+        if (!strcmp(cmd, "OPEN") || !strcmp(cmd, "OPENURL") || !strcmp(cmd, "GOTO"))
+            act = arg[0] ? 1 : (rc = RC_ERROR, 0);
+        else if (!strcmp(cmd, "GETURL"))
+            result = current_url;
+        else if (!strcmp(cmd, "GETTITLE"))
+            result = page.doc ? page.doc->title : "";
+        else if (!strcmp(cmd, "BACK"))
+            act = 2;
+        else if (!strcmp(cmd, "FORWARD"))
+            act = 3;
+        else if (!strcmp(cmd, "HOME"))
+            act = 4;
+        else if (!strcmp(cmd, "RELOAD"))
+            act = 5;
+        else if (!strcmp(cmd, "STOP"))
+            stop_requested = TRUE;
+        else if (!strcmp(cmd, "NEWWINDOW"))
+            new_window();
+        else if (!strcmp(cmd, "TOFRONT")) {
+            if (win) {
+                ScreenToFront(win->WScreen);
+                WindowToFront(win);
+                ActivateWindow(win);
+            }
+        } else if (!strcmp(cmd, "QUIT"))
+            quit_requested = stop_requested = TRUE;
+        else
+            rc = RC_ERROR;                   /* unknown command */
+        rm->rm_Result1 = rc;
+        rm->rm_Result2 = 0;
+        if (rc == RC_OK && result && (rm->rm_Action & RXFF_RESULT) && RexxSysBase)
+            rm->rm_Result2 = (LONG)CreateArgstring((CONST_STRPTR)result, (ULONG)strlen(result));
+        ReplyMsg((struct Message *)rm);
+        switch (act) {
+        case 1: navigate(arg, TRUE); break;
+        case 2: go_history(-1); break;
+        case 3: go_history(1); break;
+        case 4: navigate(prefs.home, TRUE); break;
+        case 5: navigate_mode(current_url, FALSE, FETCH_RELOAD); break;
+        }
+    }
+}
+
+/* An icon dropped on the window: open that file (or drawer). */
+static void app_handle(void)
+{
+    struct AppMessage *am;
+    while (app_port && (am = (struct AppMessage *)GetMsg(app_port)) != NULL) {
+        static char path[512], url[URL_MAX];
+        url[0] = '\0';
+        if (am->am_NumArgs > 0 && am->am_ArgList[0].wa_Lock &&
+            NameFromLock(am->am_ArgList[0].wa_Lock, (STRPTR)path, sizeof(path)) &&
+            (!am->am_ArgList[0].wa_Name || !am->am_ArgList[0].wa_Name[0] ||
+             AddPart((STRPTR)path, am->am_ArgList[0].wa_Name, sizeof(path))))
+            snprintf(url, sizeof(url), "file:///%s", path);
+        ReplyMsg((struct Message *)am);
+        if (url[0])
+            navigate(url, TRUE);
+    }
+}
+
 static Object *make_window(struct Screen *scr)
 {
     Object *toolbar;
@@ -2838,7 +2994,12 @@ static Object *make_window(struct Screen *scr)
         WA_Width, width,
         WA_Height, height,
         WA_IDCMP, IDCMP_RAWKEY | IDCMP_MOUSEMOVE | IDCMP_MOUSEBUTTONS,
-        WINDOW_Position, WPOS_CENTERSCREEN,
+        /* a second copy (New Window) a little down and right of the first */
+        WA_Left, 24 * (instance - 1),
+        WA_Top, (scr->BarHeight + 1) + 24 * (instance - 1),
+        instance > 1 ? TAG_IGNORE : WINDOW_Position, WPOS_CENTERSCREEN,
+        WINDOW_AppPort, app_port,
+        app_port ? WINDOW_AppWindow : TAG_IGNORE, TRUE,
         WINDOW_MenuStrip, menu_strip,
         WINDOW_IDCMPHook, &idcmp_hook,
         WINDOW_IDCMPHookBits, IDCMP_IDCMPUPDATE | IDCMP_MOUSEBUTTONS,
@@ -3621,10 +3782,14 @@ static void event_loop(void)
     GetAttr(WINDOW_SigMask, win_obj, &sigmask);
 
     while (!quit_requested) {
-        ULONG psig = prefswin_sigmask(), fsig = findwin_sigmask(), tsig = timer_sigmask();
-        sigs = Wait(sigmask | psig | fsig | tsig | SIGBREAKF_CTRL_C);
+        ULONG psig = prefswin_sigmask(), fsig = findwin_sigmask(), tsig = timer_sigmask(), xsig = ports_sigmask();
+        sigs = Wait(sigmask | psig | fsig | tsig | xsig | SIGBREAKF_CTRL_C);
         if (sigs & SIGBREAKF_CTRL_C)
             break;
+        if (sigs & xsig) {
+            rexx_handle();
+            app_handle();
+        }
         if (tsig && (sigs & tsig)) {
             refresh_due();
             process_pending();
@@ -3688,7 +3853,8 @@ static BOOL open_libs(void)
 static void close_libs(void)
 {
     http_close_idle();
-    tls_cleanup();                  /* before the TCP/IP stack goes */
+    tls_cleanup();
+    ports_close();                  /* before the TCP/IP stack goes */
     if (SocketBase)    CloseLibrary(SocketBase);
     if (DataTypesBase) CloseLibrary(DataTypesBase);
     if (DiskfontBase)  CloseLibrary(DiskfontBase);
@@ -3783,6 +3949,7 @@ int main(int argc, char **argv)
         return RETURN_FAIL;
     }
 
+    ports_open();
     win_obj = make_window(scr);
     if (!win_obj || !(win = (struct Window *)RA_OpenWindow(win_obj))) {
         printf("Walkabout could not open its window.\n");
