@@ -281,7 +281,8 @@ Walkabout, on a 68020/030) and Walkabout.info into a drawer.
 What works
 ----------
 Web pages over http:// with pictures (GIF, JPEG, PNG through datatypes),
-secure https:// pages (with AmiSSL), tables, forms, frames, basic style
+secure https:// pages (with AmiSSL), compressed pages, many character
+sets, tables, forms, frames, basic style
 sheets, cookies, bookmarks, a cache,
 printing and Find; downloads, image maps, ftp://, gopher:// and
 mailto: links; Helpers for other kinds of file. Help > About and

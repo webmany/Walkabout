@@ -22,6 +22,7 @@
 #include "ftp.h"
 #include "gopher.h"
 #include "tls.h"
+#include "inflate.h"
 
 #define USER_AGENT     "Walkabout/0.10 (AmigaOS 3.2; 68k)"
 #define MAX_REDIRECTS  5
@@ -228,10 +229,18 @@ typedef struct {
     long total;                  /* Content-Length, or -1 */
     long got;                    /* body bytes so far */
     int streaming;               /* the body goes to the sink */
+    int sink_later;              /* compressed: unpack first, then give it to the sink */
 } Recv;
 
 /* The headers in r->buf are complete: note the length and offer the body
    to the sink. Returns 0, 1 if the sink stopped it, -1 if writing failed. */
+/* A .gz or .tgz file: its gzip is the file, not just how it was sent. */
+static int packed_file(const char *path)
+{
+    size_t n = strcspn(path, "?#");
+    return (n > 3 && strncmp(path + n - 3, ".gz", 3) == 0) || (n > 4 && strncmp(path + n - 4, ".tgz", 4) == 0);
+}
+
 static int headers_ready(Recv *r, const Url *u)
 {
     HttpResponse tmp;
@@ -248,10 +257,16 @@ static int headers_ready(Recv *r, const Url *u)
         int w;
         url_format(u, where, sizeof(where));
         w = sink->want(sink, where, r->buf);
-        if (w < 0)
+        if (w < 0) {
             rc = 1;
-        else if (w > 0)
-            r->streaming = 1;
+        } else if (w > 0) {
+            char ce[40];
+            if (http_header(&tmp, "Content-Encoding", ce, sizeof(ce)) == 0 && inflate_encoding(ce) &&
+                !packed_file(u->path))
+                r->sink_later = 1;       /* a packed body can't be unpacked as it streams */
+            else
+                r->streaming = 1;
+        }
     }
     r->buf[r->body_at - 1] = '\n';
     if (rc)
@@ -358,6 +373,66 @@ static void recv_finish(Recv *r, HttpResponse *resp)
         resp->body[r->total] = '\0';
     }
     r->buf = NULL;
+}
+
+/* Hide header 'name' (at a line start) by changing its first letter to X,
+   so "Content-Encoding" becomes "Xontent-Encoding". */
+static void hide_header(char *headers, const char *name)
+{
+    size_t n = strlen(name);
+    char *p = headers;
+    while ((p = strchr(p, '\n')) != NULL) {
+        size_t i;
+        p++;
+        for (i = 0; i < n; i++) {
+            char c = p[i];
+            if (c >= 'A' && c <= 'Z')
+                c += 32;
+            if (c != name[i])
+                break;
+        }
+        if (i == n && p[n] == ':')
+            p[0] = 'X';
+    }
+}
+
+/* A body sent gzip- or deflate-compressed, unpacked. The headers that
+   describe the packed form are hidden, so the cache and the rest of
+   Walkabout see an ordinary page. */
+static int unpack_body(HttpResponse *resp, const char *host, char *err, int errlen)
+{
+    char ce[40], *out, *data;
+    long outlen, hl;
+    int fmt, rc;
+
+    if (resp->streamed || resp->body_len == 0 || http_header(resp, "Content-Encoding", ce, sizeof(ce)) != 0 ||
+        !(fmt = inflate_encoding(ce)))
+        return 0;
+    rc = inflate_data((const unsigned char *)resp->body, resp->body_len, fmt, 32L << 20, &out, &outlen);
+    if (rc == INFLATE_NOMEM) {
+        snprintf(err, (size_t)errlen, "There isn't enough memory to unpack this page from %s.", host);
+        return -1;
+    }
+    if (rc == INFLATE_BAD) {
+        snprintf(err, (size_t)errlen, "%s sent a compressed page that Walkabout couldn't unpack.", host);
+        return -1;
+    }
+    hl = (long)strlen(resp->headers);
+    if (!(data = malloc((size_t)hl + 1 + (size_t)outlen + 1))) {
+        free(out);
+        snprintf(err, (size_t)errlen, "There isn't enough memory to unpack this page from %s.", host);
+        return -1;
+    }
+    memcpy(data, resp->headers, (size_t)hl + 1);
+    memcpy(data + hl + 1, out, (size_t)outlen + 1);
+    free(out);
+    hide_header(data, "content-encoding");
+    hide_header(data, "content-length");
+    free(resp->data);
+    resp->data = resp->headers = data;
+    resp->body = data + hl + 1;
+    resp->body_len = outlen;
+    return 0;
 }
 
 /* Connect to host:port. Returns the socket or -1 (err says why); *addr
@@ -470,12 +545,14 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
                       "User-Agent: " USER_AGENT "\r\n"
                       "Accept: text/html, text/plain;q=0.9, */*;q=0.5\r\n"
                       "Accept-Charset: utf-8, iso-8859-1;q=0.8\r\n"
+                      "%s"
                       "%s%s%s%s%s%s"
                       "%s%s%s"
                       "%s"
                       "Connection: close\r\n"
                       "\r\n",
                       post_body ? "POST" : "GET", target, host,
+                      "Accept-Encoding: gzip, deflate\r\n",
                       valid_lm[0] ? "If-Modified-Since: " : "", valid_lm, valid_lm[0] ? "\r\n" : "",
                       valid_etag[0] ? "If-None-Match: " : "", valid_etag, valid_etag[0] ? "\r\n" : "",
                       cookie[0] ? "Cookie: " : "", cookie, cookie[0] ? "\r\n" : "",
@@ -514,6 +591,22 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
         http_free(resp);
         snprintf(err, (size_t)errlen, "%s did not send a valid HTTP reply.", u->host);
         return -1;
+    }
+    if (!packed_file(u->path) && unpack_body(resp, u->host, err, errlen) != 0) {
+        http_free(resp);
+        return -1;
+    }
+    if (r.sink_later) {
+        /* a download that came packed: to the sink now it's unpacked */
+        if (resp->body_len > 0 && sink->write(sink, resp->body, resp->body_len)) {
+            http_free(resp);
+            snprintf(err, (size_t)errlen, "The file couldn't be written. Is the disk full?");
+            return -1;
+        }
+        sink->written = resp->body_len;
+        resp->body_len = 0;
+        resp->body[0] = '\0';
+        resp->streamed = 1;
     }
     if (cookies_allowed(u))
         take_cookies(u, resp->headers);

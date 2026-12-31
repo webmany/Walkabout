@@ -13,6 +13,10 @@ remove them; POST /login sets a cookie on a 303 redirect back to it.
 enough to watch (and Stop) the download; with inline=1 it is a slow
 text page instead. /map?x,y shows where an ismap
 picture was clicked.
+
+/packed?enc=gzip|deflate|raw&file=F sends tests/pages/F (default
+tables.html) compressed that way, and the page says what the browser
+offered in Accept-Encoding; with dl=1 as an attachment.
 """
 import html
 import http.server
@@ -88,6 +92,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.cookies(query)
         elif path == '/download':
             self.download(query)
+        elif path == '/packed':
+            self.packed(query)
         elif path == '/map':
             body = ('<html><head><title>Map click</title></head><body><h2>You clicked at %s</h2>'
                     '<p><a href=maps.html>Back to the map page</a></body></html>'
@@ -99,6 +105,28 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.wfile.write(body)
         else:
             super().do_GET()
+
+    def packed(self, query):
+        import zlib
+        q = dict(urllib.parse.parse_qsl(query))
+        enc = q.get('enc', 'gzip')
+        name = os.path.basename(q.get('file', 'tables.html'))
+        with open(os.path.join(PAGES, name), 'rb') as f:
+            page = f.read()
+        offered = self.headers.get('Accept-Encoding', '(nothing)')
+        page = page.replace(b'</body>', ('<hr><p><b>Packed test:</b> sent %s-compressed; the browser offered '
+                                          '"%s".</p></body>' % (enc, html.escape(offered))).encode())
+        wbits = {'gzip': 31, 'deflate': 15, 'raw': -15}[enc]
+        z = zlib.compressobj(9, zlib.DEFLATED, wbits)
+        body = z.compress(page) + z.flush()
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html')
+        self.send_header('Content-Encoding', 'gzip' if enc == 'gzip' else 'deflate')
+        if q.get('dl'):              # as a download (saved unpacked)
+            self.send_header('Content-Disposition', 'attachment; filename="%s"' % name)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def download(self, query):
         import time
