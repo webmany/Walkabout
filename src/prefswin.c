@@ -42,6 +42,10 @@
 
 #include "prefswin.h"
 #include "cache.h"
+#include "handoff.h"
+#include <proto/asl.h>
+#include <proto/dos.h>
+#include <libraries/asl.h>
 
 /* Gadget classes only this window uses; opened when it first opens. */
 struct Library *ClickTabBase, *ChooserBase, *CheckBoxBase, *GetFontBase,
@@ -54,6 +58,7 @@ enum {
     G_AUTOIMG, G_CSS,
     G_MEMCACHE, G_DISKCACHE, G_CACHEDIR, G_VERIFY, G_CLEARMEM, G_CLEARDISK,
     G_HTTP, G_HTTPPORT, G_SECURE, G_SECUREPORT, G_NOPROXY, G_COOKIES, G_CLEARCOOKIES,
+    G_DOWNLOADS, G_MAIL, G_MAILPICK,
     G_SAVE, G_USE, G_CANCEL, G_COUNT
 };
 
@@ -73,8 +78,35 @@ static STRPTR cookie_labels[] = { (STRPTR)"Accept all cookies",
                                   (STRPTR)"Never accept cookies", NULL };
 
 void forget_cookies(void);               /* main.c */
-static const char *tab_names[] = { "Appearance", "Fonts", "Colours", "Images", "Cache", "Network" };
-#define NTABS 6
+static const char *tab_names[] = { "Appearance", "Fonts", "Colours", "Images", "Apps", "Cache", "Network" };
+#define NTABS 7
+
+BOOL pick_mail_program(struct Window *w, char *out, int outlen)
+{
+    static char drawer[256] = "SYS:";
+    char path[512];
+    BOOL ok = FALSE;
+    struct FileRequester *fr = AllocAslRequestTags(ASL_FileRequest,
+        ASLFR_Window, (ULONG)w,
+        ASLFR_SleepWindow, TRUE,
+        ASLFR_TitleText, (ULONG)"Choose your mail program",
+        ASLFR_PositiveText, (ULONG)"Choose",
+        ASLFR_InitialDrawer, (ULONG)drawer,
+        ASLFR_RejectIcons, TRUE,
+        TAG_END);
+    if (!fr)
+        return FALSE;
+    if (AslRequestTags(fr, TAG_END) && fr->fr_File && fr->fr_File[0]) {
+        snprintf(drawer, sizeof(drawer), "%s", (const char *)fr->fr_Drawer);
+        snprintf(path, sizeof(path), "%s", (const char *)fr->fr_Drawer);
+        if (AddPart((STRPTR)path, fr->fr_File, sizeof(path))) {
+            mail_command_for(path, out, outlen);
+            ok = TRUE;
+        }
+    }
+    FreeAslRequest(fr);
+    return ok;
+}
 
 BOOL prefswin_open_classes(void)
 {
@@ -250,6 +282,34 @@ static Object *make_window(struct Screen *scr, int tab)
             LAYOUT_AddImage, label("If off, the Images button loads them."),
             LAYOUT_AddChild, SpaceObject, End,
         End,
+        /* Apps */
+        PAGE_Add, VLayoutObject,
+            LAYOUT_SpaceOuter, TRUE,
+            LAYOUT_AddChild, gad[G_DOWNLOADS] = StringObject,
+                GA_ID, G_DOWNLOADS,
+                GA_TabCycle, TRUE,
+                STRINGA_MaxChars, PREFS_URL_MAX - 1,
+                STRINGA_TextVal, (ULONG)edit.download_dir,
+            End,
+            CHILD_Label, label("Save files in"),
+            LAYOUT_AddImage, label("Files Walkabout can't show are saved here (you can choose another)."),
+            LAYOUT_AddChild, HLayoutObject,
+                LAYOUT_AddChild, gad[G_MAIL] = StringObject,
+                    GA_ID, G_MAIL,
+                    GA_TabCycle, TRUE,
+                    STRINGA_MaxChars, PREFS_URL_MAX - 1,
+                    STRINGA_TextVal, (ULONG)edit.mail_program,
+                End,
+                LAYOUT_AddChild, gad[G_MAILPICK] = ButtonObject,
+                    GA_ID, G_MAILPICK, GA_RelVerify, TRUE, GA_Text, (ULONG)"C_hoose...",
+                End,
+                CHILD_WeightedWidth, 0,
+            End,
+            CHILD_Label, label("Mail program"),
+            LAYOUT_AddImage, label("Run for mailto: links: %s is the address, %u the whole link."),
+            LAYOUT_AddImage, label("Choose... picks the program; YAM and SimpleMail are set up for you."),
+            LAYOUT_AddChild, SpaceObject, End,
+        End,
         /* Cache */
         PAGE_Add, VLayoutObject,
             LAYOUT_SpaceOuter, TRUE,
@@ -386,7 +446,7 @@ static Object *make_window(struct Screen *scr, int tab)
                 CLICKTAB_Current, tab,
                 CLICKTAB_PageGroup, (ULONG)pages,
             End,
-            CHILD_MinWidth, 580,        /* room for all six tabs and the Network page */
+            CHILD_MinWidth, 620,        /* room for all seven tabs and the Network page */
             LAYOUT_AddChild, HLayoutObject,
                 LAYOUT_EvenSize, TRUE,
                 LAYOUT_AddChild, gad[G_SAVE] = ButtonObject,
@@ -505,6 +565,10 @@ static void collect(Prefs *p)
     copy_string(G_SECURE, p->secure_proxy, sizeof(p->secure_proxy));
     p->secure_proxy_port = (int)get(G_SECUREPORT, INTEGER_Number);
     copy_string(G_NOPROXY, p->no_proxy, sizeof(p->no_proxy));
+    copy_string(G_DOWNLOADS, p->download_dir, sizeof(p->download_dir));
+    if (!p->download_dir[0])
+        strcpy(p->download_dir, "RAM:");
+    copy_string(G_MAIL, p->mail_program, sizeof(p->mail_program));
     p->cookies = (int)get(G_COOKIES, CHOOSER_Selected);
     p->mem_cache_kb = (int)get(G_MEMCACHE, INTEGER_Number);
     p->disk_cache_kb = (int)get(G_DISKCACHE, INTEGER_Number);
@@ -553,6 +617,12 @@ int prefswin_handle(Prefs *out)
                     (STRPTR)"Remove|Cancel" };
                 if (EasyRequest(win, &es, NULL, NULL) == 1)
                     forget_cookies();
+                break;
+            }
+            case G_MAILPICK: {
+                char cmd[PREFS_URL_MAX];
+                if (pick_mail_program(win, cmd, sizeof(cmd)))
+                    SetGadgetAttrs((struct Gadget *)gad[G_MAIL], win, NULL, STRINGA_TextVal, (ULONG)cmd, TAG_END);
                 break;
             }
             case G_SAVE:   done = PW_SAVE; break;

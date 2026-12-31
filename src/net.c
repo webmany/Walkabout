@@ -19,8 +19,9 @@
 #include "url.h"
 #include "prefs.h"
 #include "cookies.h"
+#include "ftp.h"
 
-#define USER_AGENT     "Walkabout/0.7 (AmigaOS 3.2; 68k)"
+#define USER_AGENT     "Walkabout/0.8 (AmigaOS 3.2; 68k)"
 #define MAX_REDIRECTS  5
 #define MAX_RESPONSE   (16L * 1024 * 1024)
 #define RECV_CHUNK     8192
@@ -115,7 +116,7 @@ static int proxy_for(const Url *u, const char **host, int *port)
         *port = p->secure_proxy_port;
         return 1;
     }
-    if (strcmp(u->scheme, "http") == 0 && p->http_proxy[0]) {
+    if ((strcmp(u->scheme, "http") == 0 || strcmp(u->scheme, "ftp") == 0) && p->http_proxy[0]) {
         *host = p->http_proxy;
         *port = p->http_proxy_port;
         return 1;
@@ -202,28 +203,203 @@ static long find_body(const char *buf, long len)
     return -1;
 }
 
-static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
-                      HttpProgressFn progress, void *userdata)
+/* ---- Receiving: into memory, or to a sink once the headers are in ---- */
+
+static HttpSink *sink;
+
+typedef struct {
+    char *buf;
+    long len, cap;               /* bytes in buf, its size */
+    long body_at;                /* where the body starts, -1 until the headers are in */
+    long total;                  /* Content-Length, or -1 */
+    long got;                    /* body bytes so far */
+    int streaming;               /* the body goes to the sink */
+} Recv;
+
+/* The headers in r->buf are complete: note the length and offer the body
+   to the sink. Returns 0, 1 if the sink stopped it, -1 if writing failed. */
+static int headers_ready(Recv *r, const Url *u)
+{
+    HttpResponse tmp;
+    char cl[24];
+    int status = 0, rc = 0;
+
+    r->buf[r->body_at - 1] = '\0';
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.headers = r->buf;
+    if (http_header(&tmp, "Content-Length", cl, sizeof(cl)) == 0)
+        r->total = atol(cl);
+    if (sink && sscanf(r->buf, "HTTP/%*d.%*d %d", &status) == 1 && status >= 200 && status < 300) {
+        static char where[URL_PATH_MAX + URL_HOST_MAX + 200];
+        int w;
+        url_format(u, where, sizeof(where));
+        w = sink->want(sink, where, r->buf);
+        if (w < 0)
+            rc = 1;
+        else if (w > 0)
+            r->streaming = 1;
+    }
+    r->buf[r->body_at - 1] = '\n';
+    if (rc)
+        return rc;
+    r->got = r->len - r->body_at;
+    if (r->streaming) {
+        if (r->total >= 0 && r->got > r->total)
+            r->got = r->total;
+        if (r->got > 0 && sink->write(sink, r->buf + r->body_at, r->got))
+            return -1;
+        sink->written = r->got;
+        r->len = r->body_at;
+    }
+    return 0;
+}
+
+static int recv_start(Recv *r)
+{
+    memset(r, 0, sizeof(*r));
+    r->cap = 64 * 1024;
+    r->body_at = -1;
+    r->total = -1;
+    r->buf = malloc((size_t)r->cap + 1);
+    return r->buf ? 0 : -1;
+}
+
+/* Read from s until it closes or the whole body has come. Returns 0,
+   1 if stopped, -1 on an error (err says what). */
+static int receive(long s, Recv *r, const Url *u, char *err, int errlen,
+                   HttpProgressFn progress, void *userdata)
+{
+    for (;;) {
+        long n;
+        if (r->cap - r->len < RECV_CHUNK) {
+            char *nb;
+            if (r->cap >= MAX_RESPONSE) {
+                snprintf(err, (size_t)errlen, "The page is too large (over %ld MB).", MAX_RESPONSE / (1024 * 1024));
+                return -1;
+            }
+            nb = realloc(r->buf, (size_t)r->cap * 2 + 1);
+            if (!nb) {
+                snprintf(err, (size_t)errlen, "Out of memory.");
+                return -1;
+            }
+            r->buf = nb;
+            r->cap *= 2;
+        }
+        n = recv(s, r->buf + r->len, RECV_CHUNK, 0);
+        if (n < 0) {
+            snprintf(err, (size_t)errlen, "The connection to %s failed while loading.", u->host);
+            return -1;
+        }
+        if (n == 0)
+            break;
+        if (r->streaming) {
+            if (r->total >= 0 && r->got + n > r->total)
+                n = r->total - r->got;
+            if (n > 0 && sink->write(sink, r->buf + r->len, n)) {
+                snprintf(err, (size_t)errlen, "The file couldn't be written. Is the disk full?");
+                return -1;
+            }
+            r->got += n;
+            sink->written = r->got;
+        } else {
+            r->len += n;
+            if (r->body_at < 0) {
+                r->body_at = find_body(r->buf, r->len);
+                if (r->body_at >= 0) {
+                    int h = headers_ready(r, u);
+                    if (h > 0) {
+                        snprintf(err, (size_t)errlen, "Stopped.");
+                        return 1;
+                    }
+                    if (h < 0) {
+                        snprintf(err, (size_t)errlen, "The file couldn't be written. Is the disk full?");
+                        return -1;
+                    }
+                }
+            } else {
+                r->got = r->len - r->body_at;
+            }
+        }
+        if (progress && progress(userdata, r->body_at >= 0 ? r->got : 0, r->total)) {
+            snprintf(err, (size_t)errlen, "Stopped.");
+            return 1;
+        }
+        if (r->total >= 0 && r->body_at >= 0 && r->got >= r->total)
+            break;
+    }
+    return 0;
+}
+
+/* Hand what arrived to resp. */
+static void recv_finish(Recv *r, HttpResponse *resp)
+{
+    r->buf[r->len] = '\0';
+    r->buf[r->body_at - 1] = '\0';
+    resp->data = resp->headers = r->buf;
+    resp->body = r->buf + r->body_at;
+    resp->body_len = r->len - r->body_at;
+    resp->streamed = r->streaming;
+    if (r->total >= 0 && resp->body_len > r->total) {
+        resp->body_len = r->total;
+        resp->body[r->total] = '\0';
+    }
+    r->buf = NULL;
+}
+
+/* Connect to host:port. Returns the socket or -1 (err says why); *addr
+   gets the address. */
+static long tcp_connect(const char *host, int port, struct in_addr *addr, int proxy, char *err, int errlen)
 {
     struct hostent *he;
     struct sockaddr_in sa;
-    static char req[2 * URL_PATH_MAX + 2 * URL_HOST_MAX + 512 + COOKIE_SIZE_MAX + 16];
-    static char cookie[COOKIE_SIZE_MAX];
-    static char host[URL_HOST_MAX + 8];
-    static char target[URL_PATH_MAX + URL_HOST_MAX + 32];
-    const char *conn_host = u->host, *proxy_host = NULL;
-    int conn_port = u->port, proxy_port = 0;
-    int via_proxy = proxy_for(u, &proxy_host, &proxy_port);
-    char *buf;
-    long s, len = 0, cap = 64 * 1024, body_at = -1, total = -1;
-    int reqlen;
-
-    memset(resp, 0, sizeof(*resp));
+    long s;
 
     if (!SocketBase) {
         snprintf(err, (size_t)errlen, "No TCP/IP stack is running (bsdsocket.library not found). Start Roadshow or another stack first.");
         return -1;
     }
+    he = gethostbyname((STRPTR)host);
+    if (!he) {
+        snprintf(err, (size_t)errlen, proxy ? "Can't find the proxy server \"%s\"." : "Can't find the server \"%s\".", host);
+        return -1;
+    }
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_len = sizeof(sa);
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(port);
+    memcpy(&sa.sin_addr, he->h_addr, (size_t)he->h_length);
+    if (addr)
+        *addr = sa.sin_addr;
+    s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) {
+        snprintf(err, (size_t)errlen, "Can't create a network socket.");
+        return -1;
+    }
+    if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        CloseSocket(s);
+        snprintf(err, (size_t)errlen, proxy ? "Can't connect to the proxy %s port %u." : "Can't connect to %s port %u.",
+                 host, (unsigned)port);
+        return -1;
+    }
+    return s;
+}
+
+static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
+                      HttpProgressFn progress, void *userdata)
+{
+    static char req[2 * URL_PATH_MAX + 2 * URL_HOST_MAX + 512 + COOKIE_SIZE_MAX + 16];
+    static char cookie[COOKIE_SIZE_MAX];
+    static char host[URL_HOST_MAX + 8];
+    static char target[URL_PATH_MAX + URL_HOST_MAX + 200];
+    const char *conn_host = u->host, *proxy_host = NULL;
+    int conn_port = u->port, proxy_port = 0;
+    int via_proxy = proxy_for(u, &proxy_host, &proxy_port);
+    int default_port = strcmp(u->scheme, "https") == 0 ? 443 : strcmp(u->scheme, "ftp") == 0 ? 21 : 80;
+    Recv r;
+    long s;
+    int reqlen, rc;
+
+    memset(resp, 0, sizeof(*resp));
 
     if (via_proxy) {
         conn_host = proxy_host;
@@ -233,33 +409,11 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
         snprintf(target, sizeof(target), "%s", u->path);
     }
 
-    he = gethostbyname((STRPTR)conn_host);
-    if (!he) {
-        snprintf(err, (size_t)errlen, via_proxy ? "Can't find the proxy server \"%s\"."
-                                                : "Can't find the server \"%s\".", conn_host);
+    s = tcp_connect(conn_host, conn_port, NULL, via_proxy, err, errlen);
+    if (s < 0)
         return -1;
-    }
 
-    s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) {
-        snprintf(err, (size_t)errlen, "Can't create a network socket.");
-        return -1;
-    }
-
-    memset(&sa, 0, sizeof(sa));
-    sa.sin_len = sizeof(sa);
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(conn_port);
-    memcpy(&sa.sin_addr, he->h_addr, (size_t)he->h_length);
-
-    if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        CloseSocket(s);
-        snprintf(err, (size_t)errlen, via_proxy ? "Can't connect to the proxy %s port %u."
-                                                : "Can't connect to %s port %u.", conn_host, (unsigned)conn_port);
-        return -1;
-    }
-
-    if (u->port == (strcmp(u->scheme, "https") == 0 ? 443 : 80))
+    if (u->port == default_port)
         snprintf(host, sizeof(host), "%s", u->host);
     else
         snprintf(host, sizeof(host), "%s:%u", u->host, (unsigned)u->port);
@@ -297,86 +451,25 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
         return -1;
     }
 
-    buf = malloc((size_t)cap + 1);
-    if (!buf) {
+    if (recv_start(&r) != 0) {
         CloseSocket(s);
         snprintf(err, (size_t)errlen, "Out of memory.");
         return -1;
     }
-
-    for (;;) {
-        long n;
-        if (cap - len < RECV_CHUNK) {
-            char *nb;
-            if (cap >= MAX_RESPONSE) {
-                free(buf);
-                CloseSocket(s);
-                snprintf(err, (size_t)errlen, "The page is too large (over %ld MB).", MAX_RESPONSE / (1024 * 1024));
-                return -1;
-            }
-            cap *= 2;
-            nb = realloc(buf, (size_t)cap + 1);
-            if (!nb) {
-                free(buf);
-                CloseSocket(s);
-                snprintf(err, (size_t)errlen, "Out of memory.");
-                return -1;
-            }
-            buf = nb;
-        }
-        n = recv(s, buf + len, RECV_CHUNK, 0);
-        if (n < 0) {
-            free(buf);
-            CloseSocket(s);
-            snprintf(err, (size_t)errlen, "The connection to %s failed while loading.", u->host);
-            return -1;
-        }
-        if (n == 0)
-            break;
-        len += n;
-
-        if (body_at < 0) {
-            body_at = find_body(buf, len);
-            if (body_at >= 0) {
-                char cl[24];
-                buf[body_at - 1] = '\0';          /* temporarily end the headers */
-                resp->headers = buf;
-                if (http_header(resp, "Content-Length", cl, sizeof(cl)) == 0)
-                    total = atol(cl);
-                buf[body_at - 1] = '\n';
-                resp->headers = NULL;
-            }
-        }
-
-        if (progress && progress(userdata, body_at >= 0 ? len - body_at : 0, total)) {
-            free(buf);
-            CloseSocket(s);
-            snprintf(err, (size_t)errlen, "Stopped.");
-            return 1;
-        }
-        if (total >= 0 && body_at >= 0 && len - body_at >= total)
-            break;
-    }
+    rc = receive(s, &r, u, err, errlen, progress, userdata);
     CloseSocket(s);
-
-    if (body_at < 0) {
-        free(buf);
+    if (rc != 0) {
+        free(r.buf);
+        return rc;
+    }
+    if (r.body_at < 0) {
+        free(r.buf);
         snprintf(err, (size_t)errlen, "%s sent an incomplete reply.", u->host);
         return -1;
     }
+    recv_finish(&r, resp);
 
-    buf[len] = '\0';
-    buf[body_at - 1] = '\0';
-    resp->data = buf;
-    resp->headers = buf;
-    resp->body = buf + body_at;
-    resp->body_len = len - body_at;
-    if (total >= 0 && resp->body_len > total) {
-        resp->body_len = total;
-        resp->body[total] = '\0';
-    }
-
-    if (sscanf(buf, "HTTP/%*d.%*d %d", &resp->status) != 1) {
+    if (sscanf(resp->data, "HTTP/%*d.%*d %d", &resp->status) != 1) {
         http_free(resp);
         snprintf(err, (size_t)errlen, "%s did not send a valid HTTP reply.", u->host);
         return -1;
@@ -384,6 +477,245 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
     if (cookies_allowed(u))
         take_cookies(u, resp->headers);
     return 0;
+}
+
+/* ---- FTP ---- */
+
+typedef struct {
+    long s;
+    char buf[4096];
+    long len;
+    char text[300];              /* the last reply's text */
+} FtpCtl;
+
+/* The next reply's code, or -1 if the connection failed. */
+static int ftp_reply(FtpCtl *c)
+{
+    for (;;) {
+        int code;
+        long used = ftp_reply_end(c->buf, c->len, &code, c->text, sizeof(c->text));
+        long n;
+        if (used > 0) {
+            memmove(c->buf, c->buf + used, (size_t)(c->len - used));
+            c->len -= used;
+            return code;
+        }
+        if (c->len >= (long)sizeof(c->buf) - 1) {
+            /* an enormous banner: keep only the end */
+            memmove(c->buf, c->buf + c->len / 2, (size_t)(c->len - c->len / 2));
+            c->len -= c->len / 2;
+        }
+        n = recv(c->s, c->buf + c->len, sizeof(c->buf) - 1 - c->len, 0);
+        if (n <= 0)
+            return -1;
+        c->len += n;
+    }
+}
+
+/* Send a command; returns the reply's code. */
+static int ftp_cmd(FtpCtl *c, const char *cmd, const char *arg)
+{
+    static char line[URL_PATH_MAX + 16];
+    int n = snprintf(line, sizeof(line), "%s%s%s\r\n", cmd, arg ? " " : "", arg ? arg : "");
+    if (n >= (int)sizeof(line) || send_all(c->s, line, n) < 0)
+        return -1;
+    return ftp_reply(c);
+}
+
+/* PASV and connect the data connection, to the server's own address (a
+   server behind a router often gives its inside address). */
+static long ftp_data(FtpCtl *c, struct in_addr addr, char *err, int errlen)
+{
+    unsigned char ip[4];
+    int port;
+    struct sockaddr_in sa;
+    long s;
+    if (ftp_cmd(c, "PASV", NULL) != 227 || ftp_parse_pasv(c->text, ip, &port) != 0) {
+        snprintf(err, (size_t)errlen, "The FTP server wouldn't open a passive connection.");
+        return -1;
+    }
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_len = sizeof(sa);
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(port);
+    sa.sin_addr = addr;
+    s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0 || connect(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        if (s >= 0)
+            CloseSocket(s);
+        snprintf(err, (size_t)errlen, "Can't open the FTP data connection.");
+        return -1;
+    }
+    return s;
+}
+
+static int ftp_fetch(const Url *u, HttpResponse *resp, char *err, int errlen,
+                     HttpProgressFn progress, void *userdata)
+{
+    static FtpCtl c;
+    static char path[URL_PATH_MAX], hdr[600], where[URL_PATH_MAX + URL_HOST_MAX + 200];
+    struct in_addr addr;
+    Recv r;
+    long d = -1, size = -1;
+    int code, dir, rc = -1, n;
+
+    memset(resp, 0, sizeof(*resp));
+    memset(&r, 0, sizeof(r));
+    c.len = 0;
+    c.s = tcp_connect(u->host, u->port, &addr, 0, err, errlen);
+    if (c.s < 0)
+        return -1;
+    ftp_unescape(u->path, path, sizeof(path));
+    if (!path[0])
+        snprintf(path, sizeof(path), "/");
+    dir = path[strlen(path) - 1] == '/';
+
+    while ((code = ftp_reply(&c)) >= 100 && code < 200)
+        ;                                /* 120: ready in a moment */
+    if (code != 220) {
+        snprintf(err, (size_t)errlen, "%s isn't answering as an FTP server.", u->host);
+        goto out;
+    }
+    {
+        char user[64], pass[64];
+        ftp_unescape(u->user[0] ? u->user : "anonymous", user, sizeof(user));
+        ftp_unescape(u->user[0] ? u->pass : "walkabout@", pass, sizeof(pass));
+        code = ftp_cmd(&c, "USER", user);
+        if (code == 331 || code == 332)
+            code = ftp_cmd(&c, "PASS", pass);
+        if (code != 230 && code != 202) {
+            snprintf(err, (size_t)errlen, "The FTP server refused the login: %s", c.text);
+            goto out;
+        }
+    }
+    ftp_cmd(&c, "TYPE", "I");
+
+    if (!dir) {
+        if (ftp_cmd(&c, "SIZE", path) == 213)
+            size = atol(c.text);
+        if ((d = ftp_data(&c, addr, err, errlen)) < 0)
+            goto out;
+        code = ftp_cmd(&c, "RETR", path);
+        if (code == 150 || code == 125) {
+            n = snprintf(hdr, sizeof(hdr), "HTTP/1.0 200 OK\r\nContent-Type: %s\r\n", ftp_guess_type(path));
+            if (size >= 0)
+                n += snprintf(hdr + n, sizeof(hdr) - (size_t)n, "Content-Length: %ld\r\n", size);
+            n += snprintf(hdr + n, sizeof(hdr) - (size_t)n, "\r\n");
+            if (recv_start(&r) != 0) {
+                snprintf(err, (size_t)errlen, "Out of memory.");
+                goto out;
+            }
+            memcpy(r.buf, hdr, (size_t)n + 1);
+            r.len = r.body_at = n;
+            if ((rc = headers_ready(&r, u)) != 0) {
+                if (rc > 0)
+                    snprintf(err, (size_t)errlen, "Stopped.");
+                else
+                    snprintf(err, (size_t)errlen, "The file couldn't be written. Is the disk full?");
+                goto out;
+            }
+            rc = receive(d, &r, u, err, errlen, progress, userdata);
+            CloseSocket(d);
+            d = -1;
+            if (rc != 0)
+                goto out;
+            ftp_reply(&c);               /* 226 Transfer complete */
+            recv_finish(&r, resp);
+            resp->status = 200;
+            rc = 0;
+            goto out;
+        }
+        CloseSocket(d);
+        d = -1;
+        /* not a file: perhaps a directory, which is shown with a slash */
+        if (ftp_cmd(&c, "CWD", path) == 250) {
+            Url v = *u;
+            if (strlen(v.path) + 2 < sizeof(v.path))
+                strcat(v.path, "/");
+            url_format(&v, where, sizeof(where));
+            n = snprintf(hdr, sizeof(hdr), "HTTP/1.0 301 Moved\r\nLocation: %s\r\n\r\n", where);
+            if (recv_start(&r) == 0 && n < (int)sizeof(hdr)) {
+                memcpy(r.buf, hdr, (size_t)n + 1);
+                r.len = r.body_at = n;
+                recv_finish(&r, resp);
+                resp->status = 301;
+                rc = 0;
+            }
+            goto out;
+        }
+        snprintf(err, (size_t)errlen, "There is no file %s on %s.", path, u->host);
+        goto out;
+    }
+
+    /* a directory: its listing as a page */
+    if (ftp_cmd(&c, "CWD", path) != 250) {
+        snprintf(err, (size_t)errlen, "There is no directory %s on %s.", path, u->host);
+        goto out;
+    }
+    if ((d = ftp_data(&c, addr, err, errlen)) < 0)
+        goto out;
+    code = ftp_cmd(&c, "LIST", NULL);
+    if (code != 150 && code != 125) {
+        snprintf(err, (size_t)errlen, "The FTP server wouldn't list %s: %s", path, c.text);
+        goto out;
+    }
+    if (recv_start(&r) != 0) {
+        snprintf(err, (size_t)errlen, "Out of memory.");
+        goto out;
+    }
+    r.body_at = 1;                       /* the listing alone: no headers */
+    r.buf[0] = '\n';
+    r.len = 1;
+    rc = receive(d, &r, u, err, errlen, progress, userdata);
+    CloseSocket(d);
+    d = -1;
+    if (rc != 0)
+        goto out;
+    ftp_reply(&c);
+    {
+        long hl;
+        char *page = ftp_listing_html(r.buf + 1, r.len - 1, u->host, path, &hl);
+        free(r.buf);
+        r.buf = NULL;
+        if (!page) {
+            snprintf(err, (size_t)errlen, "Out of memory.");
+            rc = -1;
+            goto out;
+        }
+        n = snprintf(hdr, sizeof(hdr), "HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n");
+        if (recv_start(&r) != 0 || !(r.buf = realloc(r.buf, (size_t)(n + hl + 1)))) {
+            free(page);
+            snprintf(err, (size_t)errlen, "Out of memory.");
+            rc = -1;
+            goto out;
+        }
+        memcpy(r.buf, hdr, (size_t)n);
+        memcpy(r.buf + n, page, (size_t)hl + 1);
+        free(page);
+        r.body_at = n;
+        r.len = n + hl;
+        recv_finish(&r, resp);
+        resp->status = 200;
+        rc = 0;
+    }
+
+out:
+    if (d >= 0)
+        CloseSocket(d);
+    if (c.s >= 0) {
+        if (rc == 0)
+            send_all(c.s, "QUIT\r\n", 6);
+        CloseSocket(c.s);
+    }
+    free(r.buf);
+    return rc;
+}
+
+void http_set_sink(HttpSink *s)
+{
+    sink = s;
+    if (s)
+        s->written = 0;
 }
 
 void http_set_post(const char *body, long len)
@@ -412,6 +744,7 @@ int http_get(const char *url, HttpResponse *resp,
     valid_lm[0] = valid_etag[0] = '\0';     /* for one fetch only */
     post_body = NULL;
     post_len = 0;
+    sink = NULL;
     return rc;
 }
 
@@ -432,7 +765,8 @@ static int http_get_inner(const char *url, HttpResponse *resp,
     for (redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
         const char *ph;
         int pp;
-        if (strcmp(u.scheme, "http") != 0 && !(strcmp(u.scheme, "https") == 0 && proxy_for(&u, &ph, &pp))) {
+        if (strcmp(u.scheme, "http") != 0 && strcmp(u.scheme, "ftp") != 0 &&
+            !(strcmp(u.scheme, "https") == 0 && proxy_for(&u, &ph, &pp))) {
             url_format(&u, final_url, final_len);
             if (strcmp(u.scheme, "https") == 0)
                 snprintf(err, (size_t)errlen, "Secure (https://) pages need AmiSSL, which is coming in a later version. "
@@ -442,7 +776,10 @@ static int http_get_inner(const char *url, HttpResponse *resp,
             return -1;
         }
 
-        rc = fetch_once(&u, resp, err, errlen, progress, userdata);
+        if (strcmp(u.scheme, "ftp") == 0 && !proxy_for(&u, &ph, &pp))
+            rc = ftp_fetch(&u, resp, err, errlen, progress, userdata);
+        else
+            rc = fetch_once(&u, resp, err, errlen, progress, userdata);
         if (rc != 0)
             return rc;
 

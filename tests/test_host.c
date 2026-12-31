@@ -48,6 +48,13 @@ int main(void)
     CHECK_STR(parsed("example.com"), "http://example.com/");
     CHECK_STR(parsed("  Example.COM/Path  "), "http://example.com/Path");
     CHECK_STR(parsed("http://aminet.net"), "http://aminet.net/");
+    CHECK_STR(parsed("ftp.aminet.net/pub"), "ftp://ftp.aminet.net/pub");
+    CHECK_STR(parsed("ftp://ftp.example.org:2121/"), "ftp://ftp.example.org:2121/");
+    CHECK_STR(parsed("ftp://me:secret@Host.org/x"), "ftp://me:secret@host.org/x");
+    CHECK_STR(parsed("ftp://anon@host.org"), "ftp://anon@host.org/");
+    CHECK_STR(parsed("ftpsite.com"), "http://ftpsite.com/");
+    CHECK_STR(parsed("http://host/a@b"), "http://host/a@b");
+    CHECK_STR(resolved("ftp://me:pw@h/pub/", "x.lha"), "ftp://me:pw@h/pub/x.lha");
     CHECK_STR(parsed("HTTP://host:8080/a?b=1#frag"), "http://host:8080/a?b=1");
     CHECK_STR(parsed("http://host:80/x"), "http://host/x");
     CHECK_STR(parsed("https://secure.example/"), "https://secure.example/");

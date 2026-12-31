@@ -781,6 +781,13 @@ static void test_frames(void)
         }
         CHECK(!find_word(c, "browser"));  /* noframes content is left out */
         {
+            const DocItem *w = find_word(c, "Main");
+            CHECK(w && doc_frame_of_item(c, w - c->items) == 1);
+            w = find_word(c, "A");
+            CHECK(w && doc_frame_of_item(c, w - c->items) == 0);
+            CHECK(doc_frame_of_item(c, 0) == -1);      /* the outer table */
+        }
+        {
             /* every word can be found where it is drawn */
             Layout lo;
             memset(&lo, 0, sizeof(lo));
@@ -812,8 +819,50 @@ static void test_frames(void)
     doc_free(t);
 }
 
+static void test_image_maps(void)
+{
+    const char *src =
+        "<img src=map.gif usemap=\"#nav\" width=200 height=100>"
+        "<map name=nav>"
+        "<area shape=rect coords=\"0,0,50,50\" href=a.html>"
+        "<area shape=circle coords=\"100,50,20\" href=b.html target=main>"
+        "<area shape=poly coords=\"150,10, 190,10, 170,90\" href=c.html>"
+        "<area shape=rect coords=\"0,60,40,99\" nohref>"
+        "<area shape=default href=d.html>"
+        "<area shape=star coords=1,2,3 href=x.html>"
+        "<area shape=rect coords=1,2 href=y.html>"
+        "</map>"
+        "<a href=/cgi/map><img src=s.gif ismap></a>"
+        "<img src=n.gif usemap=#missing>";
+    Doc *d = doc_from_html(src, (long)strlen(src));
+    CHECK(d != NULL);
+    if (!d)
+        return;
+    CHECK(d->nimages == 3 && d->nareas == 5);
+    CHECK(strcmp(doc_str(d, d->images[0].usemap), "nav") == 0 && !d->images[0].ismap);
+    CHECK(d->images[1].ismap && d->images[1].usemap < 0);
+    CHECK(strcmp(doc_link(d, doc_map_link(d, 0, 10, 10)), "a.html") == 0);
+    CHECK(strcmp(doc_link(d, doc_map_link(d, 0, 50, 50)), "a.html") == 0);   /* edges count */
+    CHECK(strcmp(doc_link(d, doc_map_link(d, 0, 110, 60)), "b.html") == 0);
+    CHECK(strcmp(doc_link_target(d, doc_map_link(d, 0, 110, 60)), "main") == 0);
+    CHECK(strcmp(doc_link(d, doc_map_link(d, 0, 170, 30)), "c.html") == 0);
+    CHECK(strcmp(doc_link(d, doc_map_link(d, 0, 152, 80)), "d.html") == 0);  /* outside the triangle */
+    CHECK(doc_map_link(d, 0, 10, 70) == -1);                               /* nohref hides the default */
+    CHECK(strcmp(doc_link(d, doc_map_link(d, 0, 60, 5)), "d.html") == 0);
+    CHECK(doc_map_link(d, 1, 5, 5) == -1 && doc_map_link(d, 2, 5, 5) == -1 && doc_map_link(d, 9, 0, 0) == -1);
+    {
+        /* the ismap picture keeps its surrounding link */
+        long i;
+        for (i = 0; i < d->nitems; i++)
+            if (d->items[i].type == IT_IMAGE && d->items[i].image == 1)
+                CHECK(d->items[i].link >= 0 && strcmp(doc_link(d, d->items[i].link), "/cgi/map") == 0);
+    }
+    doc_free(d);
+}
+
 int main(void)
 {
+    test_image_maps();
     test_frames();
     test_css();
     test_refresh();

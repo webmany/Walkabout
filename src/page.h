@@ -119,6 +119,10 @@ long  page_height(const Page *pg);
 
 /* Link under a window point inside box, or -1. */
 int   page_link_at(const Page *pg, const struct IBox *box, int mx, int my);
+/* The document item drawn under the pointer, or -1. */
+long  page_item_at(const Page *pg, const struct IBox *box, int mx, int my);
+/* Over a linked picture with ismap: where (pixels into the picture). */
+BOOL  page_ismap_point(const Page *pg, const struct IBox *box, int mx, int my, int *x, int *y);
 
 /* Images. Decoding needs datatypes.library (DataTypesBase may be NULL). */
 int   page_image_count(const Page *pg);

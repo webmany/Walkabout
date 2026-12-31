@@ -1,0 +1,26 @@
+<html><head><title>Image maps and downloads</title></head><body>
+<h2>Client-side image map</h2>
+<p>The red square, blue circle and green triangle each go somewhere; the rest of the picture goes to the text page.</p>
+<img src="map.gif" usemap="#shapes" width=240 height=120 alt="Shapes">
+<map name="shapes">
+<area shape=rect coords="10,10,70,70" href="tables.html" alt="Square">
+<area shape=circle coords="100,60,30" href="forms.html" alt="Circle">
+<area shape=poly coords="150,100,190,15,230,100" href="css.html" alt="Triangle">
+<area shape=default href="text.html">
+</map>
+<h2>Server-side image map</h2>
+<p>This one sends where you clicked to the server:</p>
+<a href="/map"><img src="map.gif" ismap width=240 height=120 alt="Shapes"></a>
+<h2>Downloads</h2>
+<ul>
+<li><a href="/download?size=300000&amp;name=Walkabout-test.lha">A 300 KB file</a> (saved, not shown)
+<li><a href="/download?size=20000000&amp;name=Big.lha">A 20 MB file</a> (try Stop)
+<li><a href="swirl.jpg">A picture by itself</a>
+<li><a href="text.html">A text page</a>: Shift-click to save it instead
+</ul>
+<h2>Other kinds of link</h2>
+<ul>
+<li><a href="mailto:someone@example.com?subject=Hello">Send mail to someone@example.com</a>
+<li><a href="ftp://127.0.0.1:2121/">The test FTP server</a> (tools/test_ftp.py)
+</ul>
+</body></html>

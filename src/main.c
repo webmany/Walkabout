@@ -60,13 +60,19 @@
 #include "findwin.h"
 #include "bookmarks.h"
 #include "cookies.h"
+#include "handoff.h"
 #include <proto/locale.h>
+#include <proto/asl.h>
+#include <libraries/asl.h>
+#include <devices/clipboard.h>
+#include <libraries/iffparse.h>
+#include <dos/dostags.h>
 #include <proto/gadtools.h>
 #include <proto/keymap.h>
 #include <devices/inputevent.h>
 #include <devices/timer.h>
 
-#define VERSION_STR "0.7"
+#define VERSION_STR "0.8"
 static const char version_tag[] __attribute__((used)) = "$VER: Walkabout " VERSION_STR " (31.12.2026)";
 
 /* Programs started with Run get the Shell's stack (often only 4 KB).
@@ -119,12 +125,15 @@ static const struct { const char *label; const char *url; } directory[] = {
 
 enum {
     MID_OPEN = 1, MID_RELOAD, MID_QUIT, MID_SOURCE, MID_BACK, MID_FORWARD, MID_HOME,
-    MID_ABOUT, MID_AUTOIMG, MID_PREFS, MID_NETPREFS, MID_SAVEOPTS, MID_PRINT, MID_FIND, MID_FINDNEXT, MID_ADDBM, MID_VIEWBM, MID_DIR = 100, MID_BM = 200
+    MID_ABOUT, MID_AUTOIMG, MID_PREFS, MID_NETPREFS, MID_SAVEOPTS, MID_PRINT, MID_FIND, MID_FINDNEXT, MID_ADDBM, MID_VIEWBM,
+    MID_SAVEAS, MID_FRAMESOURCE, MID_SENDMAIL, MID_CHOOSEMAIL, MID_DIR = 100, MID_BM = 200
 };
 
 static struct NewMenu menus[] = {
     { NM_TITLE, (STRPTR)"File",                 NULL, 0, 0, NULL },
     { NM_ITEM,  (STRPTR)"Open Location...",     (STRPTR)"L", 0, 0, (APTR)MID_OPEN },
+    { NM_ITEM,  (STRPTR)"Save As...",           (STRPTR)"S", 0, 0, (APTR)MID_SAVEAS },
+    { NM_ITEM,  (STRPTR)"Send Mail...",         NULL, 0, 0, (APTR)MID_SENDMAIL },
     { NM_ITEM,  NM_BARLABEL,                    NULL, 0, 0, NULL },
     { NM_ITEM,  (STRPTR)"Print...",             (STRPTR)"P", 0, 0, (APTR)MID_PRINT },
     { NM_ITEM,  NM_BARLABEL,                    NULL, 0, 0, NULL },
@@ -135,6 +144,7 @@ static struct NewMenu menus[] = {
     { NM_TITLE, (STRPTR)"View",                 NULL, 0, 0, NULL },
     { NM_ITEM,  (STRPTR)"Reload",               (STRPTR)"R", 0, 0, (APTR)MID_RELOAD },
     { NM_ITEM,  (STRPTR)"Document Source",      (STRPTR)"U", CHECKIT | MENUTOGGLE, 0, (APTR)MID_SOURCE },
+    { NM_ITEM,  (STRPTR)"Frame Source",         NULL, CHECKIT | MENUTOGGLE | NM_ITEMDISABLED, 0, (APTR)MID_FRAMESOURCE },
     { NM_TITLE, (STRPTR)"Go",                   NULL, 0, 0, NULL },
     { NM_ITEM,  (STRPTR)"Back",                 (STRPTR)"[", 0, 0, (APTR)MID_BACK },
     { NM_ITEM,  (STRPTR)"Forward",              (STRPTR)"]", 0, 0, (APTR)MID_FORWARD },
@@ -142,6 +152,7 @@ static struct NewMenu menus[] = {
     { NM_TITLE, (STRPTR)"Options",              NULL, 0, 0, NULL },
     { NM_ITEM,  (STRPTR)"General Preferences...", NULL, 0, 0, (APTR)MID_PREFS },
     { NM_ITEM,  (STRPTR)"Network Preferences...", NULL, 0, 0, (APTR)MID_NETPREFS },
+    { NM_ITEM,  (STRPTR)"Choose Mail Program...", NULL, 0, 0, (APTR)MID_CHOOSEMAIL },
     { NM_ITEM,  NM_BARLABEL,                    NULL, 0, 0, NULL },
     { NM_ITEM,  (STRPTR)"Auto Load Images",     NULL, CHECKIT | MENUTOGGLE | CHECKED, 0, (APTR)MID_AUTOIMG },
     { NM_ITEM,  NM_BARLABEL,                    NULL, 0, 0, NULL },
@@ -172,10 +183,33 @@ static char *history[HISTORY_MAX];
 static int   hist_count, hist_pos = -1;
 static char  current_url[URL_MAX];
 
+static char save_drawer[256];   /* where the last file went */
+static UWORD last_qualifier;    /* of the last mouse click */
+static BOOL save_next;          /* save the next page instead of showing it */
+
+/* A page showing just the picture at url. */
+static void picture_html(const char *url, char *out, int outlen)
+{
+    char esc[URL_MAX * 2];
+    const char *name = strrchr(url, '/'), *p;
+    int n = 0;
+    for (p = url; *p && n < (int)sizeof(esc) - 7; p++) {
+        if (*p == '"') { strcpy(esc + n, "&quot;"); n += 6; }
+        else if (*p == '<') { strcpy(esc + n, "&lt;"); n += 4; }
+        else if (*p == '&') { strcpy(esc + n, "&amp;"); n += 5; }
+        else esc[n++] = *p;
+    }
+    esc[n] = '\0';
+    snprintf(out, (size_t)outlen, "<html><head><title>%s</title></head><body><img src=\"%s\"></body></html>",
+             name && name[1] && !strchr(name, '<') ? name + 1 : "Picture", esc);
+}
+
 static char *source;            /* the current page as received */
 static long  source_len;
 static BOOL  source_is_html;
 static BOOL  show_source;       /* View > Document Source */
+static BOOL  show_frame_source; /* View > Frame Source */
+static int   last_frame = -1;   /* the frame last clicked in */
 static char *page_css;          /* the text of the page's linked style sheets */
 static long  page_css_len;
 static char *next_css;          /* fetched for the page about to be shown */
@@ -238,6 +272,18 @@ static Object *tool(ULONG id)
         if (tools[i].id == id)
             return tool_gad[i];
     return NULL;
+}
+
+/* The busy pointer while loading. Set on the window itself: window.class's
+   WA_BusyPointer also blocks input, and then Stop can't be clicked. */
+static void set_busy(BOOL on)
+{
+    if (!win)
+        return;
+    if (on)
+        SetWindowPointer(win, WA_BusyPointer, TRUE, WA_PointerDelay, TRUE, TAG_END);
+    else
+        SetWindowPointer(win, TAG_END);
 }
 
 static BOOL gadget_box(Object *gad, struct IBox *box)
@@ -420,6 +466,10 @@ static void visited_add(const char *url)
 }
 
 static BOOL resolve_link(int link, char *out, int outlen);
+static BOOL ci_starts(const char *s, const char *w);
+static void set_menu_check(ULONG id, BOOL on);
+static void set_menu_enabled(ULONG id, BOOL on);
+static void apply_prefs(const Prefs *np, BOOL save);
 
 static void mark_visited_links(void)
 {
@@ -438,7 +488,7 @@ static BOOL resolve_href(const char *href, char *out, int outlen)
     const char *base;
     Url b, u;
 
-    if (strncmp(href, "about:", 6) == 0) {
+    if (strncmp(href, "about:", 6) == 0 || ci_starts(href, "mailto:")) {
         snprintf(out, (size_t)outlen, "%s", href);
         return TRUE;
     }
@@ -668,6 +718,9 @@ static struct Menu *make_menus(void)
             nm[n].nm_Flags = (UWORD)((src->nm_Flags & ~CHECKED) | (prefs.auto_images ? CHECKED : 0));
         if ((ULONG)src->nm_UserData == MID_SOURCE)
             nm[n].nm_Flags = (UWORD)((src->nm_Flags & ~CHECKED) | (show_source ? CHECKED : 0));
+        if ((ULONG)src->nm_UserData == MID_FRAMESOURCE)
+            nm[n].nm_Flags = (UWORD)((src->nm_Flags & ~(CHECKED | NM_ITEMDISABLED)) |
+                                     (show_frame_source ? CHECKED : 0) | (nframes ? 0 : NM_ITEMDISABLED));
         n++;
     }
     memset(&nm[n], 0, sizeof(nm[n]));
@@ -762,6 +815,21 @@ static const char *builtin_page(const char *url)
         return
             "<title>What's New</title>"
             "<h1>What's New in Walkabout</h1>"
+            "<h3>0.8</h3><ul>"
+            "<li>Downloads: files Walkabout can't show are saved to disk as they arrive, "
+            "with a file requester (Options &gt; General Preferences &gt; Apps sets the folder). "
+            "Shift-click a link to save it instead of opening it; File &gt; Save As saves the page"
+            "<li>Pictures on their own (a link straight to a GIF, JPEG or PNG) are shown"
+            "<li>Image maps: pictures whose parts go to different places, worked out by "
+            "Walkabout or (ismap) by the server"
+            "<li><tt>ftp://</tt> addresses: directory listings and files, anonymously or with "
+            "user:password@"
+            "<li><tt>mailto:</tt> links start your mail program. Choose it the first time you "
+            "click one, with Options &gt; Choose Mail Program, or on the Apps tab; File &gt; "
+            "Send Mail starts it with no address"
+            "<li>View &gt; Frame Source shows the HTML of the frame you last clicked in"
+            "<li>Stop now works while a page is loading"
+            "</ul>"
             "<h3>0.7</h3><ul>"
             "<li>Style sheets: linked sheets, <tt>&lt;style&gt;</tt> and <tt>style=</tt> set colours, "
             "backgrounds, fonts, sizes, alignment, widths and hidden parts of the page "
@@ -848,10 +916,25 @@ static const char *builtin_page(const char *url)
             "scrolling page. A link in a frame opens in that frame or the one it names; the "
             "Location bar keeps the frameset's address, and Back returns to the frameset as it "
             "first appeared."
+            "<dt><b>Saving files</b><dd>Files Walkabout can't show, such as archives, are "
+            "saved: a file requester asks where, starting in the folder set on the Apps tab of "
+            "General Preferences. Shift-click any link to save what it points to, and File &gt; "
+            "Save As (Right Amiga-S) saves the page you are looking at. Stop cancels a download "
+            "and removes the unfinished file."
+            "<dt><b>FTP</b><dd><tt>ftp://</tt> addresses show directories as lists of links; "
+            "files open or are saved like any other. Addresses starting with ftp. need no "
+            "<tt>ftp://</tt>. Log in with <tt>ftp://user:password@host/</tt>; otherwise "
+            "Walkabout logs in anonymously."
+            "<dt><b>Mail links</b><dd>The first time you click a <tt>mailto:</tt> link, "
+            "Walkabout asks which mail program to use (Options &gt; Choose Mail Program "
+            "changes it). YAM and SimpleMail are set up for you; for others, %s in the "
+            "Apps tab's Mail program setting stands for the address. File &gt; Send Mail "
+            "starts the mail program on its own."
             "<dt><b>Cookies</b><dd>Sites can store cookies to keep you signed in. Those meant to "
             "last are kept in PROGDIR:Cookies.txt when Walkabout quits. Network Preferences sets "
             "which are accepted and removes them all."
-            "<dt><b>View &gt; Document Source</b><dd>Show the HTML of the page."
+            "<dt><b>View &gt; Document Source</b><dd>Show the HTML of the page. On a page with "
+            "frames, View &gt; Frame Source shows the HTML of the frame you last clicked in."
             "<dt><b>Options &gt; General Preferences</b><dd>Toolbar style, home page, fonts, colours "
             "and images. Use tries the settings; Save keeps them after a reboot."
             "<dt><b>File &gt; Print</b><dd>Print the page on the printer chosen in Prefs/Printer, "
@@ -900,7 +983,20 @@ static void build_page(void)
     Doc *doc;
     if (!source)
         return;
-    if (source_is_html && !show_source) {
+    if (show_frame_source && nframes > 0) {
+        int k = last_frame;
+        if (k < 0 || k >= nframes || !frames[k].src) {
+            /* not clicked in one yet: the frame with the most in it */
+            int j;
+            for (k = 0, j = 1; j < nframes; j++)
+                if (frames[j].len > frames[k].len)
+                    k = j;
+        }
+        doc = doc_from_text(frames[k].src ? frames[k].src : "", frames[k].src ? frames[k].len : 0);
+        if (doc)
+            snprintf(doc->title, sizeof(doc->title), "Source of %s", frames[k].url);
+        set_status("Frame source: %s", frames[k].url);
+    } else if (source_is_html && !show_source) {
         int vw = win ? win->Width - win->BorderLeft - win->BorderRight - 40 : 640;
         doc = doc_from_html_css(source, source_len, page_css, page_css_len,
                                 prefs.use_css ? (vw > 200 ? vw : 640) : 0);
@@ -959,6 +1055,12 @@ static void show_content(const char *text, long len, BOOL is_html)
         }
         memcpy(frames, next_frames, sizeof(frames));
         nframes = next_nframes;
+        last_frame = -1;
+        if (!nframes && show_frame_source) {
+            show_frame_source = FALSE;
+            set_menu_check(MID_FRAMESOURCE, FALSE);
+        }
+        set_menu_enabled(MID_FRAMESOURCE, nframes > 0);
         memset(next_frames, 0, sizeof(next_frames));
         next_nframes = 0;
     }
@@ -1113,12 +1215,12 @@ static void print_document(void)
     loading = TRUE;
     stop_requested = FALSE;
     update_nav_buttons();
-    SetAttrs(win_obj, WA_BusyPointer, TRUE, TAG_END);
+    set_busy(TRUE);
     set_status("Printing...", NULL);
     page_layout(&page, box.Width);
     rc = print_page(&page, win->WScreen, box.Width, print_progress, NULL, err, sizeof(err));
     loading = FALSE;
-    SetAttrs(win_obj, WA_BusyPointer, FALSE, TAG_END);
+    set_busy(FALSE);
     pulse.frame = 0;
     draw_pulse(FALSE);
     if (quit_requested)
@@ -1285,9 +1387,17 @@ static void add_sheet(const char *text, long len, const char *sheet_url, int mod
 static void fetch_stylesheets(const char *html, long len, const char *page_url, int mode);
 static void refresh_cancel(void);
 
+static BOOL save_end(int rc, HttpResponse *resp, const char *err);
+static void save_begin(BOOL force);
+static int body_kind(const char *headers, char *disp, int displen);
+static void save_buffer(const char *url, const char *disp, const char *data, long len, const char *title);
+enum { KIND_TEXT, KIND_IMAGE, KIND_SAVE };
+
 /* Fetch one frame's page (and its style sheets) into f. Returns as
-   fetch() does; on an error the frame shows the message. */
-static int fetch_frame(FrameSrc *f, const char *url, int mode)
+   fetch() does; on an error the frame shows the message. With may_save,
+   a file that can't be shown is saved instead, and 2 is returned with f
+   untouched. */
+static int fetch_frame(FrameSrc *f, const char *url, int mode, BOOL may_save)
 {
     static char final_url[URL_MAX], err[300];
     HttpResponse resp;
@@ -1295,21 +1405,44 @@ static int fetch_frame(FrameSrc *f, const char *url, int mode)
     char type[100];
     int rc;
 
+    set_status("Loading frame %s...", url);
+    http_set_page_host(NULL);
+    final_url[0] = '\0';
+    if (may_save) {
+        BOOL force = save_next;
+        save_next = FALSE;
+        save_begin(force);
+        rc = fetch(url, mode, &resp, final_url, sizeof(final_url), err, sizeof(err), &cached);
+        if (save_end(rc, &resp, err))
+            return 2;
+        if (rc == 0) {
+            char disp[300];
+            if (force || body_kind(resp.headers, disp, sizeof(disp)) == KIND_SAVE) {
+                save_buffer(final_url[0] ? final_url : url, disp, resp.body, resp.body_len,
+                            force ? "Save Link As" : "Save File As");
+                http_free(&resp);
+                return 2;
+            }
+        }
+    } else {
+        rc = fetch(url, mode, &resp, final_url, sizeof(final_url), err, sizeof(err), &cached);
+    }
+    if (rc > 0)
+        return rc;
     free(f->src);
     free(f->css);
     memset(f, 0, sizeof(*f));
     snprintf(f->url, sizeof(f->url), "%s", url);
-    set_status("Loading frame %s...", url);
-    http_set_page_host(NULL);
-    final_url[0] = '\0';
-    rc = fetch(url, mode, &resp, final_url, sizeof(final_url), err, sizeof(err), &cached);
-    if (rc > 0)
-        return rc;
     if (rc == 0) {
         if (final_url[0])
             snprintf(f->url, sizeof(f->url), "%s", final_url);
         visited_add(f->url);
-        if (is_text_type(&resp, type, sizeof(type)) && (f->src = malloc((size_t)resp.body_len + 1))) {
+        if (!is_text_type(&resp, type, sizeof(type)) && strncmp(type, "image/", 6) == 0 && DataTypesBase &&
+            (f->src = malloc(URL_MAX * 3 + 200))) {
+            picture_html(f->url, f->src, URL_MAX * 3 + 200);
+            f->len = (long)strlen(f->src);
+            f->html = TRUE;
+        } else if (is_text_type(&resp, type, sizeof(type)) && (f->src = malloc((size_t)resp.body_len + 1))) {
             memcpy(f->src, resp.body, (size_t)resp.body_len);
             f->src[resp.body_len] = '\0';
             f->len = resp.body_len;
@@ -1367,7 +1500,7 @@ static void fetch_frames(const char *html, long len, const char *page_url, int m
             continue;                    /* an empty frame */
         }
         url_format(&u, abs, sizeof(abs));
-        if (stop_requested || fetch_frame(&next_frames[k], abs, mode == FETCH_RELOAD ? FETCH_RELOAD : FETCH_NORMAL) > 0)
+        if (stop_requested || fetch_frame(&next_frames[k], abs, mode == FETCH_RELOAD ? FETCH_RELOAD : FETCH_NORMAL, FALSE) > 0)
             snprintf(next_frames[k].url, sizeof(next_frames[k].url), "%s", abs);
     }
     next_nframes = n;
@@ -1387,16 +1520,21 @@ static void load_frame(int k, const char *url, int mode)
     loading = TRUE;
     stop_requested = FALSE;
     update_nav_buttons();
-    SetAttrs(win_obj, WA_BusyPointer, TRUE, TAG_END);
+    set_busy(TRUE);
     set_progress(0);
     draw_pulse(TRUE);
-    rc = fetch_frame(&frames[k], url, mode);
+    last_frame = k;
+    rc = fetch_frame(&frames[k], url, mode, TRUE);
     loading = FALSE;
-    SetAttrs(win_obj, WA_BusyPointer, FALSE, TAG_END);
+    set_busy(FALSE);
     pulse.frame = 0;
     draw_pulse(FALSE);
     if (quit_requested)
         return;
+    if (rc == 2) {
+        update_nav_buttons();
+        return;                          /* saved: the frame stays */
+    }
     if (rc > 0) {
         set_status("Transfer interrupted.", NULL);
         set_progress(0);
@@ -1474,7 +1612,7 @@ static int fetch(const char *url, int mode, HttpResponse *resp,
                    (snprintf(err, (size_t)errlen, "Out of memory."), -1);
         }
     }
-    if (resp->status == 200 && mode != FETCH_POST && cache_storable(resp->headers))
+    if (resp->status == 200 && mode != FETCH_POST && !resp->streamed && cache_storable(resp->headers))
         cache_store(url, final_url[0] ? final_url : url, 200, resp->headers,
                     (long)strlen(resp->headers), resp->body, resp->body_len);
     return 0;
@@ -1559,6 +1697,317 @@ static void refresh_due(void)
         navigate(refresh_target, TRUE);
 }
 
+/* ------------------------------------------------------------------ */
+/* Saving files                                                        */
+
+
+/* A requester with one line of text (no % codes taken from it). */
+static LONG ask(const char *text, const char *gadgets)
+{
+    struct EasyStruct es = { sizeof(struct EasyStruct), 0, (STRPTR)"Walkabout", (STRPTR)"%s", (STRPTR)gadgets };
+    return EasyRequest(win, &es, NULL, (ULONG)text);
+}
+
+/* What to do with a reply that has these headers. */
+static int body_kind(const char *headers, char *disp, int displen)
+{
+    char type[100], *c;
+    disp[0] = type[0] = '\0';
+    cache_header(headers, "Content-Disposition", disp, displen);
+    if (disposition_is_attachment(disp))
+        return KIND_SAVE;
+    if (cache_header(headers, "Content-Type", type, sizeof(type)) != 0 || !type[0])
+        return KIND_TEXT;
+    for (c = type; *c; c++)
+        *c = (char)tolower((unsigned char)*c);
+    if (strncmp(type, "image/", 6) == 0 && DataTypesBase)
+        return KIND_IMAGE;
+    if (strncmp(type, "text/", 5) == 0 || strstr(type, "html") || strstr(type, "xml") ||
+        strstr(type, "json") || strstr(type, "javascript"))
+        return KIND_TEXT;
+    return KIND_SAVE;
+}
+
+/* Ask where to save; 'name' is offered. FALSE if cancelled. */
+static BOOL ask_save_path(const char *title, const char *name, char *path, int pathlen)
+{
+    struct FileRequester *fr;
+    BOOL ok = FALSE;
+    if (!save_drawer[0])
+        snprintf(save_drawer, sizeof(save_drawer), "%s", prefs.download_dir);
+    fr = AllocAslRequestTags(ASL_FileRequest,
+                             ASLFR_Window, (ULONG)win,
+                             ASLFR_SleepWindow, TRUE,
+                             ASLFR_TitleText, (ULONG)title,
+                             ASLFR_InitialDrawer, (ULONG)save_drawer,
+                             ASLFR_InitialFile, (ULONG)name,
+                             ASLFR_DoSaveMode, TRUE,
+                             ASLFR_RejectIcons, TRUE,
+                             TAG_END);
+    if (!fr) {
+        ask("The file requester (asl.library) couldn't be opened.", "OK");
+        return FALSE;
+    }
+    if (AslRequestTags(fr, TAG_END) && fr->fr_File && fr->fr_File[0]) {
+        snprintf(save_drawer, sizeof(save_drawer), "%s", (const char *)fr->fr_Drawer);
+        snprintf(path, (size_t)pathlen, "%s", (const char *)fr->fr_Drawer);
+        ok = AddPart((STRPTR)path, fr->fr_File, (ULONG)pathlen) != 0;
+    }
+    FreeAslRequest(fr);
+    if (ok) {
+        BPTR lock = Lock((CONST_STRPTR)path, ACCESS_READ);
+        if (lock) {
+            char msg[600];
+            UnLock(lock);
+            snprintf(msg, sizeof(msg), "%s already exists.\nReplace it?", path);
+            ok = ask(msg, "Replace|Cancel") == 1;
+        }
+    }
+    return ok;
+}
+
+static void say_saved(const char *path, long bytes)
+{
+    char msg[600];
+    if (bytes < 10240)
+        snprintf(msg, sizeof(msg), "Saved %s (%ld bytes).", path, bytes);
+    else
+        snprintf(msg, sizeof(msg), "Saved %s (%ld KB).", path, (bytes + 512) / 1024);
+    set_status("%s", msg);
+}
+
+/* Write what is in memory to a file the user chooses. */
+static void save_buffer(const char *url, const char *disp, const char *data, long len, const char *title)
+{
+    char name[110], path[512];
+    BPTR fh;
+    suggest_filename(url, disp && disp[0] ? disp : NULL, name, sizeof(name));
+    if (!ask_save_path(title, name, path, sizeof(path))) {
+        set_status("Not saved.", NULL);
+        return;
+    }
+    fh = Open((CONST_STRPTR)path, MODE_NEWFILE);
+    if (!fh) {
+        char msg[600];
+        snprintf(msg, sizeof(msg), "Walkabout couldn't create %s.", path);
+        ask(msg, "OK");
+        return;
+    }
+    if (Write(fh, (APTR)data, len) != len) {
+        Close(fh);
+        DeleteFile((CONST_STRPTR)path);
+        ask("The file couldn't be written. Is the disk full?", "OK");
+        return;
+    }
+    Close(fh);
+    say_saved(path, len);
+}
+
+/* Downloads go straight to disk as they arrive. */
+typedef struct {
+    HttpSink base;
+    BOOL force;                         /* save whatever it is */
+    BPTR fh;
+    char path[512];
+} SaveSink;
+static SaveSink save_sink;
+
+static int save_want(HttpSink *s, const char *url, const char *headers)
+{
+    SaveSink *ss = (SaveSink *)s;
+    char disp[300], name[110];
+    if (body_kind(headers, disp, sizeof(disp)) != KIND_SAVE && !ss->force)
+        return 0;
+    suggest_filename(url, disp[0] ? disp : NULL, name, sizeof(name));
+    if (!ask_save_path(ss->force ? "Save Link As" : "Save File As", name, ss->path, sizeof(ss->path)))
+        return -1;
+    ss->fh = Open((CONST_STRPTR)ss->path, MODE_NEWFILE);
+    if (!ss->fh) {
+        char msg[600];
+        snprintf(msg, sizeof(msg), "Walkabout couldn't create %s.", ss->path);
+        ask(msg, "OK");
+        return -1;
+    }
+    set_status("Saving %s...", ss->path);
+    snprintf(progress_label, sizeof(progress_label), "Saving %.31s", FilePart((STRPTR)ss->path));
+    return 1;
+}
+
+static int save_write(HttpSink *s, const char *data, long len)
+{
+    SaveSink *ss = (SaveSink *)s;
+    return Write(ss->fh, (APTR)data, len) != len;
+}
+
+/* Offer the next fetch to the sink. */
+static void save_begin(BOOL force)
+{
+    memset(&save_sink, 0, sizeof(save_sink));
+    save_sink.base.want = save_want;
+    save_sink.base.write = save_write;
+    save_sink.force = force;
+    http_set_sink(&save_sink.base);
+}
+
+/* After the fetch: TRUE if it was a download (finished or not), which
+   leaves the page as it was. */
+static BOOL save_end(int rc, HttpResponse *resp, const char *err)
+{
+    http_set_sink(NULL);
+    snprintf(progress_label, sizeof(progress_label), "Document");
+    if (!save_sink.fh)
+        return FALSE;
+    Close(save_sink.fh);
+    save_sink.fh = 0;
+    if (rc == 0 && resp->streamed) {
+        say_saved(save_sink.path, save_sink.base.written);
+        http_free(resp);
+        set_progress(100);
+    } else {
+        DeleteFile((CONST_STRPTR)save_sink.path);
+        if (rc == 0)
+            http_free(resp);
+        set_status(rc > 0 ? "Download stopped; the unfinished file was removed." : "Download failed: %s", err);
+        set_progress(0);
+    }
+    return TRUE;
+}
+
+/* File > Save As: the page as received. */
+static void save_page(void)
+{
+    if (!source || loading) {
+        DisplayBeep(win ? win->WScreen : NULL);
+        return;
+    }
+    save_buffer(current_url, NULL, source, source_len, "Save Page As");
+}
+
+/* ------------------------------------------------------------------ */
+/* mailto: links                                                       */
+
+/* Put text on the clipboard (unit 0) as IFF FTXT. */
+static BOOL clip_write(const char *text)
+{
+    struct MsgPort *port = CreateMsgPort();
+    struct IOClipReq *io = port ? (struct IOClipReq *)CreateIORequest(port, sizeof(struct IOClipReq)) : NULL;
+    BOOL ok = FALSE;
+    if (io && OpenDevice((CONST_STRPTR)"clipboard.device", 0, (struct IORequest *)io, 0) == 0) {
+        ULONG len = (ULONG)strlen(text), pad = len & 1;
+        ULONG hdr[5];
+        hdr[0] = MAKE_ID('F', 'O', 'R', 'M');
+        hdr[1] = 4 + 8 + len + pad;
+        hdr[2] = MAKE_ID('F', 'T', 'X', 'T');
+        hdr[3] = MAKE_ID('C', 'H', 'R', 'S');
+        hdr[4] = len;
+        io->io_Offset = 0;
+        io->io_Error = 0;
+        io->io_ClipID = 0;
+        io->io_Command = CMD_WRITE;
+        io->io_Data = (STRPTR)hdr;
+        io->io_Length = sizeof(hdr);
+        DoIO((struct IORequest *)io);
+        io->io_Data = (STRPTR)text;
+        io->io_Length = len;
+        DoIO((struct IORequest *)io);
+        if (pad) {
+            io->io_Data = (STRPTR)"";
+            io->io_Length = 1;
+            DoIO((struct IORequest *)io);
+        }
+        io->io_Command = CMD_UPDATE;
+        DoIO((struct IORequest *)io);
+        ok = io->io_Error == 0;
+        CloseDevice((struct IORequest *)io);
+    }
+    if (io)
+        DeleteIORequest((struct IORequest *)io);
+    if (port)
+        DeleteMsgPort(port);
+    return ok;
+}
+
+/* Ask for the mail program and keep it (ENVARC: too). */
+static BOOL choose_mail_program(void)
+{
+    char prog[PREFS_URL_MAX];
+    Prefs np;
+    if (!pick_mail_program(win, prog, sizeof(prog)))
+        return FALSE;
+    np = prefs;
+    snprintf(np.mail_program, sizeof(np.mail_program), "%s", prog);
+    apply_prefs(&np, TRUE);
+    set_status("Mail program: %s", prog);
+    return TRUE;
+}
+
+/* Start a command in the background, with no window. */
+static BOOL run_async(const char *cmd)
+{
+    BPTR nil = Open((CONST_STRPTR)"NIL:", MODE_NEWFILE);
+    if (nil && SystemTags((CONST_STRPTR)cmd, SYS_Input, (ULONG)nil, SYS_Output, 0, SYS_Asynch, TRUE,
+                          NP_StackSize, 16384, TAG_END) != -1)
+        return TRUE;                    /* nil is closed when it finishes */
+    if (nil)
+        Close(nil);
+    return FALSE;
+}
+
+/* File > Send Mail: the mail program, with no address. */
+static void send_mail(void)
+{
+    char cmd[PREFS_URL_MAX + 8], msg[PREFS_URL_MAX + 80];
+    if (!prefs.mail_program[0] &&
+        (ask("No mail program has been chosen yet.\nChoose one now?", "Choose...|Cancel") != 1 ||
+         !choose_mail_program()))
+        return;
+    mail_command_plain(prefs.mail_program, cmd, sizeof(cmd));
+    if (run_async(cmd)) {
+        set_status("Starting the mail program.", NULL);
+    } else {
+        snprintf(msg, sizeof(msg), "The mail program couldn't be started:\n%s", cmd);
+        ask(msg, "OK");
+    }
+}
+
+static void open_mailto(const char *url)
+{
+    char addr[256], cmd[PREFS_URL_MAX + 600], msg[700];
+    if (mailto_address(url, addr, sizeof(addr)) != 0) {
+        snprintf(msg, sizeof(msg), "This mail link has an address Walkabout won't pass on:\n%s", addr[0] ? addr : url);
+        ask(msg, "OK");
+        return;
+    }
+    if (prefs.mail_program[0]) {
+        if (mail_command(prefs.mail_program, url, addr, cmd, sizeof(cmd)) == 0 && run_async(cmd)) {
+            set_status("Writing mail to %s.", addr);
+            return;
+        }
+        snprintf(msg, sizeof(msg), "The mail program couldn't be started:\n%s", prefs.mail_program);
+        ask(msg, "OK");
+        return;
+    }
+    snprintf(msg, sizeof(msg), "Send mail to %s\n\nWhich program should Walkabout use to write mail?\n"
+             "(You can change it later in Options > General Preferences > Apps.)", addr);
+    switch (ask(msg, "Choose Mail Program...|Copy Address|Cancel")) {
+    case 1:
+        if (choose_mail_program())
+            open_mailto(url);
+        break;
+    case 2:
+        if (clip_write(addr))
+            set_status("Copied %s to the clipboard.", addr);
+        break;
+    }
+}
+
+static void show_picture_page(const char *url)
+{
+    static char html[URL_MAX * 2 + 200 + URL_MAX];
+    picture_html(url, html, sizeof(html));
+    show_content(html, (long)strlen(html), TRUE);
+}
+
 static void go(const char *typed, BOOL add_history, int mode)
 {
     static char url[URL_MAX];
@@ -1572,6 +2021,11 @@ static void go(const char *typed, BOOL add_history, int mode)
         memmove(url, url + 1, strlen(url));
     if (!url[0])
         return;
+    if (ci_starts(url, "mailto:")) {
+        save_next = FALSE;
+        open_mailto(url);
+        return;
+    }
 
     builtin = builtin_page(url);
     if (builtin && strncmp(url, "about:bookmarks?", 16) == 0) {
@@ -1594,17 +2048,46 @@ static void go(const char *typed, BOOL add_history, int mode)
         loading = TRUE;
         stop_requested = FALSE;
         update_nav_buttons();
-        SetAttrs(win_obj, WA_BusyPointer, TRUE, TAG_END);
+        set_busy(TRUE);
         set_status("Connecting to %s...", url);
         set_progress(0);
         draw_pulse(TRUE);
 
         final_url[0] = '\0';
         http_set_page_host(NULL);            /* a page: its own cookies */
-        rc = fetch(url, mode, &resp, final_url, sizeof(final_url), err, sizeof(err), &cached);
+        {
+            BOOL force = save_next;
+            save_next = FALSE;
+            save_begin(force);
+            rc = fetch(url, mode, &resp, final_url, sizeof(final_url), err, sizeof(err), &cached);
+            if (save_end(rc, &resp, err)) {
+                loading = FALSE;
+                set_busy(FALSE);
+                pulse.frame = 0;
+                draw_pulse(FALSE);
+                update_nav_buttons();
+                return;                      /* a download: the page stays */
+            }
+            if (rc == 0 && !quit_requested) {
+                char disp[300];
+                int kind = body_kind(resp.headers, disp, sizeof(disp));
+                if (force || kind == KIND_SAVE) {
+                    /* it came from the cache, or Shift-click on a page */
+                    loading = FALSE;
+                    set_busy(FALSE);
+                    pulse.frame = 0;
+                    draw_pulse(FALSE);
+                    save_buffer(final_url[0] ? final_url : url, disp, resp.body, resp.body_len,
+                                force ? "Save Link As" : "Save File As");
+                    http_free(&resp);
+                    update_nav_buttons();
+                    return;
+                }
+            }
+        }
 
         loading = FALSE;
-        SetAttrs(win_obj, WA_BusyPointer, FALSE, TAG_END);
+        set_busy(FALSE);
         pulse.frame = 0;
         draw_pulse(FALSE);
 
@@ -1624,7 +2107,9 @@ static void go(const char *typed, BOOL add_history, int mode)
             visited_add(url);
             if (http_header(&resp, "Refresh", http_refresh, sizeof(http_refresh)) != 0)
                 http_refresh[0] = '\0';
-            if (is_text_type(&resp, type, sizeof(type))) {
+            if (!is_text_type(&resp, type, sizeof(type)) && strncmp(type, "image/", 6) == 0 && DataTypesBase) {
+                show_picture_page(url);
+            } else if (is_text_type(&resp, type, sizeof(type))) {
                 char ct[100];
                 /* forms send UTF-8 unless the page says it is Latin-1 */
                 page_utf8 = TRUE;
@@ -1699,12 +2184,17 @@ static void go_location_bar(void)
         navigate((const char *)text, TRUE);
 }
 
+static void ismap_suffix(char *out, int outlen);
+
 static void follow_link(int link)
 {
-    char url[URL_MAX];
+    char url[URL_MAX], where[24];
     int k;
     if (!resolve_link(link, url, sizeof(url)))
         return;
+    ismap_suffix(where, sizeof(where));
+    if (strlen(url) + strlen(where) < sizeof(url))
+        strcat(url, where);
     k = target_frame(doc_link_target(page.doc, link));
     if (k >= 0)
         navigate_frame(k, url, FETCH_NORMAL);
@@ -1747,7 +2237,8 @@ static void load_images(void)
         done++;
         src = doc_image_src(page.doc, i);
         if (!src || !resolve_href(src, url, sizeof(url)) ||
-            (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0)) {
+            (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0 &&
+             strncmp(url, "ftp://", 6) != 0)) {
             page_image_failed(&page, i);      /* data: and others aren't supported yet */
             continue;
         }
@@ -1851,16 +2342,31 @@ static int link_under_pointer(void)
     return page_link_at(&page, &box, win->MouseX, win->MouseY);
 }
 
+/* Over an ismap picture: "?x,y" for where the pointer is, else "". */
+static void ismap_suffix(char *out, int outlen)
+{
+    struct IBox box;
+    int x, y;
+    out[0] = '\0';
+    if (page_ok && gadget_box(page_gad, &box) && page_ismap_point(&page, &box, win->MouseX, win->MouseY, &x, &y))
+        snprintf(out, (size_t)outlen, "?%d,%d", x, y);
+}
+
 static void mouse_moved(void)
 {
     int link = link_under_pointer();
-    if (link == hover_link)
+    char where[24];
+    ismap_suffix(where, sizeof(where));
+    if (link == hover_link && !where[0])
         return;
     hover_link = link;
     if (link >= 0) {
         char url[URL_MAX];
-        if (resolve_link(link, url, sizeof(url)))
+        if (resolve_link(link, url, sizeof(url))) {
+            if (strlen(url) + strlen(where) < sizeof(url))
+                strcat(url, where);
             show_status(url);
+        }
     } else {
         show_status(idle_status);
     }
@@ -1875,6 +2381,8 @@ static ULONG idcmp_hook_func(struct Hook *hook __asm("a0"),
 {
     (void)hook;
     (void)obj;
+    if (msg->Class == IDCMP_MOUSEBUTTONS)
+        last_qualifier = msg->Qualifier;
     if (msg->Class == IDCMP_IDCMPUPDATE) {
         struct TagItem *tags = (struct TagItem *)msg->IAddress;
         if (GetTagData(GA_ID, 0, tags) == GID_SCROLL)
@@ -1961,7 +2469,7 @@ static Object *make_window(struct Screen *scr)
         WINDOW_Position, WPOS_CENTERSCREEN,
         WINDOW_MenuStrip, menu_strip,
         WINDOW_IDCMPHook, &idcmp_hook,
-        WINDOW_IDCMPHookBits, IDCMP_IDCMPUPDATE,
+        WINDOW_IDCMPHookBits, IDCMP_IDCMPUPDATE | IDCMP_MOUSEBUTTONS,
         WINDOW_ParentGroup, VLayoutObject,
             LAYOUT_SpaceOuter, TRUE,
             LAYOUT_DeferLayout, TRUE,
@@ -2452,6 +2960,28 @@ static void activate_location(void)
 }
 
 /* Tick or untick a menu item. */
+static void set_menu_enabled(ULONG id, BOOL on)
+{
+    struct Menu *m;
+    struct MenuItem *it;
+    if (!win || !win->MenuStrip)
+        return;
+    for (m = win->MenuStrip; m; m = m->NextMenu)
+        for (it = m->FirstItem; it; it = it->NextItem)
+            if ((ULONG)GTMENUITEM_USERDATA(it) == id) {
+                struct Menu *strip = win->MenuStrip;
+                if (!(it->Flags & ITEMENABLED) == !on)
+                    return;
+                ClearMenuStrip(win);
+                if (on)
+                    it->Flags |= ITEMENABLED;
+                else
+                    it->Flags &= ~ITEMENABLED;
+                ResetMenuStrip(win, strip);   /* ClearMenuStrip forgot it */
+                return;
+            }
+}
+
 static void set_menu_check(ULONG id, BOOL on)
 {
     struct Menu *m;
@@ -2461,12 +2991,13 @@ static void set_menu_check(ULONG id, BOOL on)
     for (m = win->MenuStrip; m; m = m->NextMenu)
         for (it = m->FirstItem; it; it = it->NextItem)
             if ((ULONG)GTMENUITEM_USERDATA(it) == id) {
+                struct Menu *strip = win->MenuStrip;
                 ClearMenuStrip(win);
                 if (on)
                     it->Flags |= CHECKED;
                 else
                     it->Flags &= ~CHECKED;
-                ResetMenuStrip(win, win->MenuStrip);
+                ResetMenuStrip(win, strip);   /* ClearMenuStrip forgot it */
                 return;
             }
 }
@@ -2493,6 +3024,8 @@ static void apply_prefs(const Prefs *np, BOOL save)
     page_prefs_changed(&page);
     if (old.use_css != prefs.use_css)
         build_page();                    /* parsed again, with or without CSS */
+    if (strcmp(old.download_dir, prefs.download_dir) != 0)
+        save_drawer[0] = '\0';          /* offer the new folder next time */
     refresh_page();
     update_nav_buttons();
 }
@@ -2507,6 +3040,9 @@ static void handle_menu(UWORD code)
         id = (ULONG)GTMENUITEM_USERDATA(item);
         switch (id) {
         case MID_OPEN:    activate_location(); break;
+        case MID_SAVEAS:  save_page(); break;
+        case MID_SENDMAIL: send_mail(); break;
+        case MID_CHOOSEMAIL: choose_mail_program(); break;
         case MID_PRINT:   print_document(); break;
         case MID_FIND:    open_find(); break;
         case MID_FINDNEXT: find_next(); break;
@@ -2514,8 +3050,25 @@ static void handle_menu(UWORD code)
         case MID_VIEWBM:  navigate("about:bookmarks", TRUE); break;
         case MID_RELOAD:  navigate_mode(current_url, FALSE, FETCH_RELOAD); break;
         case MID_QUIT:    quit_requested = TRUE; stop_requested = TRUE; break;
+        case MID_FRAMESOURCE:
+            show_frame_source = (item->Flags & CHECKED) != 0;
+            if (show_frame_source && show_source) {
+                show_source = FALSE;
+                set_menu_check(MID_SOURCE, FALSE);
+            }
+            if (loading_images) {
+                pending.kind = NAV_REBUILD;
+                stop_requested = TRUE;
+            } else if (!loading) {
+                rebuild();
+            }
+            break;
         case MID_SOURCE:
             show_source = (item->Flags & CHECKED) != 0;
+            if (show_source && show_frame_source) {
+                show_frame_source = FALSE;
+                set_menu_check(MID_FRAMESOURCE, FALSE);
+            }
             if (loading_images) {
                 pending.kind = NAV_REBUILD;   /* stop the images first */
                 stop_requested = TRUE;
@@ -2588,12 +3141,23 @@ static void handle_input(ULONG result, UWORD code)
 
     case WMHI_MOUSEBUTTONS:
         if (code == SELECTDOWN) {
+            if (nframes > 0 && page.doc && !show_frame_source) {
+                struct IBox box;
+                long item = page_ok && gadget_box(page_gad, &box)
+                            ? page_item_at(&page, &box, win->MouseX, win->MouseY) : -1;
+                int k = item >= 0 ? doc_frame_of_item(page.doc, item) : -1;
+                if (k >= 0)
+                    last_frame = k;
+            }
             pressed_link = control_press() ? -1 : link_under_pointer();
         } else if (code == SELECTUP) {
             int link = link_under_pointer();
             control_release();
-            if (link >= 0 && link == pressed_link)
+            if (link >= 0 && link == pressed_link) {
+                /* Shift-click: save what the link points to */
+                save_next = (last_qualifier & (IEQUALIFIER_LSHIFT | IEQUALIFIER_RSHIFT)) != 0;
                 follow_link(link);
+            }
             pressed_link = -1;
         }
         break;

@@ -2,6 +2,7 @@
  *
  *   Ptr X Y            move the pointer to (X, Y) on the front screen
  *   Ptr X Y CLICK      move there and click the left button
+ *   Ptr X Y SCLICK     the same with Shift held
  *   Ptr X Y RDOWN      move there and press the right (menu) button
  *   Ptr X Y RUP        move there and release it (picks a menu item)
  *
@@ -34,13 +35,13 @@ static void send(struct IOStdReq *io, struct InputEvent *ev)
     DoIO((struct IORequest *)io);
 }
 
-static void button(struct IOStdReq *io, UWORD code)
+static void button(struct IOStdReq *io, UWORD code, UWORD qual)
 {
     struct InputEvent ev;
     memset(&ev, 0, sizeof(ev));
     ev.ie_Class = IECLASS_RAWMOUSE;
     ev.ie_Code = code;
-    ev.ie_Qualifier = IEQUALIFIER_RELATIVEMOUSE;
+    ev.ie_Qualifier = IEQUALIFIER_RELATIVEMOUSE | qual;
     send(io, &ev);
 }
 
@@ -53,7 +54,7 @@ int main(int argc, char **argv)
     int rc = RETURN_FAIL;
 
     if (argc < 3) {
-        printf("Usage: Ptr X Y [CLICK|RDOWN|RUP]\n");
+        printf("Usage: Ptr X Y [CLICK|SCLICK|RDOWN|RUP]\n");
         return RETURN_ERROR;
     }
     if (!(port = CreateMsgPort()))
@@ -75,14 +76,15 @@ int main(int argc, char **argv)
             if (argc > 3) {
                 char a = argv[3][0] | 0x20, b = argv[3][1] | 0x20;
                 Delay(5);
-                if (a == 'c') {
-                    button(io, IECODE_LBUTTON);
+                if (a == 'c' || (a == 's' && b == 'c')) {
+                    UWORD q = a == 's' ? IEQUALIFIER_LSHIFT : 0;
+                    button(io, IECODE_LBUTTON, q);
                     Delay(5);
-                    button(io, IECODE_LBUTTON | IECODE_UP_PREFIX);
+                    button(io, IECODE_LBUTTON | IECODE_UP_PREFIX, q);
                 } else if (a == 'r' && b == 'd') {
-                    button(io, IECODE_RBUTTON);
+                    button(io, IECODE_RBUTTON, 0);
                 } else if (a == 'r' && b == 'u') {
-                    button(io, IECODE_RBUTTON | IECODE_UP_PREFIX);
+                    button(io, IECODE_RBUTTON | IECODE_UP_PREFIX, 0);
                 }
             }
             CloseDevice((struct IORequest *)io);

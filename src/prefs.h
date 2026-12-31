@@ -44,6 +44,9 @@ typedef struct Prefs {
     int  disk_cache_kb;                /* 0: off */
     char cache_dir[PREFS_URL_MAX];
     int  verify;                       /* VERIFY_ */
+
+    char download_dir[PREFS_URL_MAX];  /* where Save offers to put files */
+    char mail_program[PREFS_URL_MAX];  /* run for mailto: links; %s address, %u link */
 } Prefs;
 
 void prefs_defaults(Prefs *p);

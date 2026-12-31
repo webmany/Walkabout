@@ -342,9 +342,51 @@ BOOL page_scroll_to(Page *pg, long top, int view_height)
     return TRUE;
 }
 
+/* Over a picture with an image map: the link of the area there (or -1)
+   in *link, and TRUE. */
+static BOOL map_link_at(const Page *pg, const struct IBox *box, long f, int mx, int my, int *link)
+{
+    const DocItem *it = &pg->doc->items[pg->layout.frags[f].item];
+    int x, y;
+    if (it->type != IT_IMAGE || pg->doc->images[it->image].usemap < 0)
+        return FALSE;
+    page_picture_point((Page *)pg, box, f, mx, my, &x, &y);
+    *link = doc_map_link(pg->doc, it->image, x, y);
+    return TRUE;
+}
+
+long page_item_at(const Page *pg, const struct IBox *box, int mx, int my)
+{
+    long f;
+    if (!pg->doc || mx < box->Left || my < box->Top ||
+        mx >= box->Left + box->Width || my >= box->Top + box->Height)
+        return -1;
+    f = layout_hit(&pg->layout, mx - box->Left, my - box->Top + pg->top);
+    return f < 0 ? -1 : pg->layout.frags[f].item;
+}
+
+BOOL page_ismap_point(const Page *pg, const struct IBox *box, int mx, int my, int *x, int *y)
+{
+    long f;
+    const DocItem *it;
+    if (!pg->doc || mx < box->Left || my < box->Top ||
+        mx >= box->Left + box->Width || my >= box->Top + box->Height)
+        return FALSE;
+    f = layout_hit(&pg->layout, mx - box->Left, my - box->Top + pg->top);
+    if (f < 0)
+        return FALSE;
+    it = &pg->doc->items[pg->layout.frags[f].item];
+    if (it->type != IT_IMAGE || !pg->doc->images[it->image].ismap || it->link < 0 ||
+        pg->doc->images[it->image].usemap >= 0)
+        return FALSE;
+    page_picture_point((Page *)pg, box, f, mx, my, x, y);
+    return TRUE;
+}
+
 int page_link_at(const Page *pg, const struct IBox *box, int mx, int my)
 {
     long f;
+    int ml;
     if (!pg->doc || mx < box->Left || my < box->Top ||
         mx >= box->Left + box->Width || my >= box->Top + box->Height)
         return -1;
@@ -363,6 +405,8 @@ int page_link_at(const Page *pg, const struct IBox *box, int mx, int my)
         }
         return -1;
     }
+    if (map_link_at(pg, box, f, mx, my, &ml))
+        return ml;
     return pg->doc->items[pg->layout.frags[f].item].link;
 }
 

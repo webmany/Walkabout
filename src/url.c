@@ -8,6 +8,7 @@ static unsigned short default_port(const char *scheme)
 {
     if (strcmp(scheme, "https") == 0) return 443;
     if (strcmp(scheme, "gopher") == 0) return 70;
+    if (strcmp(scheme, "ftp") == 0) return 21;
     return 80;
 }
 
@@ -43,8 +44,26 @@ int url_parse(const char *in, Url *out)
             out->scheme[n] = (char)tolower((unsigned char)in[n]);
         p = sep + 3;
     } else {
-        strcpy(out->scheme, "http");
+        strcpy(out->scheme, (tolower((unsigned char)in[0]) == 'f' && tolower((unsigned char)in[1]) == 't' &&
+                             tolower((unsigned char)in[2]) == 'p' && in[3] == '.') ? "ftp" : "http");
         p = in;
+    }
+
+    /* user:password@ before the host */
+    {
+        const char *at = p, *end = p + strcspn(p, "/?#");
+        while (at < end && *at != '@')
+            at++;
+        if (at < end) {
+            const char *colon = memchr(p, ':', (size_t)(at - p));
+            const char *ue = colon ? colon : at;
+            if (ue - p >= (int)sizeof(out->user) || (colon && at - colon - 1 >= (int)sizeof(out->pass)))
+                return -1;
+            memcpy(out->user, p, (size_t)(ue - p));
+            if (colon)
+                memcpy(out->pass, colon + 1, (size_t)(at - colon - 1));
+            p = at + 1;
+        }
     }
 
     n = 0;
@@ -140,8 +159,12 @@ int url_resolve(const Url *base, const char *ref, Url *out)
 
 void url_format(const Url *u, char *buf, int buflen)
 {
+    char who[132];
+    who[0] = '\0';
+    if (u->user[0])
+        snprintf(who, sizeof(who), "%s%s%s@", u->user, u->pass[0] ? ":" : "", u->pass);
     if (u->port == default_port(u->scheme))
-        snprintf(buf, (size_t)buflen, "%s://%s%s", u->scheme, u->host, u->path);
+        snprintf(buf, (size_t)buflen, "%s://%s%s%s", u->scheme, who, u->host, u->path);
     else
-        snprintf(buf, (size_t)buflen, "%s://%s:%u%s", u->scheme, u->host, (unsigned)u->port, u->path);
+        snprintf(buf, (size_t)buflen, "%s://%s%s:%u%s", u->scheme, who, u->host, (unsigned)u->port, u->path);
 }

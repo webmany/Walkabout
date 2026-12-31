@@ -7,7 +7,19 @@ typedef struct {
     char *body;          /* points into data; body_len bytes, NUL-terminated */
     long  body_len;
     char *data;          /* the whole allocation; free with http_free() */
+    int   streamed;      /* the body went to a sink (body_len is 0) */
 } HttpResponse;
+
+/* Somewhere to send a reply's body instead of memory (downloads). */
+typedef struct HttpSink HttpSink;
+struct HttpSink {
+    /* A 2xx reply's headers have arrived from 'url'. Return 1 to send its
+       body to write(), 0 to keep it in memory, -1 to stop the transfer
+       (http_get then returns 1, as for Stop). */
+    int  (*want)(HttpSink *sink, const char *url, const char *headers);
+    int  (*write)(HttpSink *sink, const char *data, long len);   /* non-zero: failed */
+    long written;
+};
 
 /* Called while a page downloads. got = body bytes so far, total = expected
    body size or -1 if unknown. Return non-zero to cancel the download. */
@@ -32,6 +44,14 @@ void http_set_validators(const char *last_modified, const char *etag);
    urlencoded). The body is not copied: keep it until http_get returns.
    A 301/302/303 redirect after it is followed with a GET, as browsers do. */
 void http_set_post(const char *body, long len);
+
+/* Offer the next http_get's reply to 'sink' (see HttpSink). */
+void http_set_sink(HttpSink *sink);
+
+/* ftp:// addresses are fetched by http_get too: anonymously unless the
+   address has user:password@, through the HTTP proxy if one is set.
+   Directories come back as an HTML listing (Content-Type text/html), and
+   files with a Content-Type guessed from their name. */
 
 /* Proxy settings to use from now on (NULL: none). The pointer is kept. */
 struct Prefs;

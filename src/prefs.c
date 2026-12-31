@@ -29,6 +29,7 @@ void prefs_defaults(Prefs *p)
     p->mem_cache_kb = 1024;
     p->disk_cache_kb = 5000;
     strcpy(p->cache_dir, "PROGDIR:Cache");
+    strcpy(p->download_dir, "RAM:");
     p->verify = VERIFY_ONCE;
     p->cookies = COOKIES_ACCEPT;
 }
@@ -114,6 +115,8 @@ static const Field fields[] = {
     F("cache_dir",         T_STR,   cache_dir,         PREFS_URL_MAX, NULL),
     F("verify",            T_ENUM,  verify,            0, verify_names),
     F("cookies",           T_ENUM,  cookies,           0, cookie_names),
+    F("download_dir",      T_STR,   download_dir,      PREFS_URL_MAX, NULL),
+    F("mail_program",      T_STR,   mail_program,      PREFS_URL_MAX, NULL),
 };
 #define NFIELDS (sizeof(fields) / sizeof(fields[0]))
 

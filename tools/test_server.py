@@ -8,6 +8,11 @@ sending can be checked from the Amiga.
 
 /cookies shows the cookies the browser sent and has forms to set and
 remove them; POST /login sets a cookie on a 303 redirect back to it.
+
+/download?size=N&name=F sends N bytes as an attachment called F, slowly
+enough to watch (and Stop) the download; with inline=1 it is a slow
+text page instead. /map?x,y shows where an ismap
+picture was clicked.
 """
 import html
 import http.server
@@ -81,8 +86,43 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.echo('GET', query)
         elif path == '/cookies':
             self.cookies(query)
+        elif path == '/download':
+            self.download(query)
+        elif path == '/map':
+            body = ('<html><head><title>Map click</title></head><body><h2>You clicked at %s</h2>'
+                    '<p><a href=maps.html>Back to the map page</a></body></html>'
+                    % html.escape(query or '(nowhere)')).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         else:
             super().do_GET()
+
+    def download(self, query):
+        import time
+        q = dict(urllib.parse.parse_qsl(query))
+        size = min(int(q.get('size', '100000')), 20 * 1024 * 1024)
+        name = q.get('name', 'test.bin')
+        self.send_response(200)
+        if q.get('inline'):          # a slow text page instead (to try Stop)
+            self.send_header('Content-Type', 'text/plain')
+        else:
+            self.send_header('Content-Type', 'application/octet-stream')
+            self.send_header('Content-Disposition', 'attachment; filename="%s"' % name.replace('"', ''))
+        self.send_header('Content-Length', str(size))
+        self.end_headers()
+        chunk = (b'Slow text line for testing Stop.\n' * 248) if q.get('inline') else bytes(range(256)) * 32
+        sent = 0
+        try:
+            while sent < size:
+                n = min(len(chunk), size - sent)
+                self.wfile.write(chunk[:n])
+                sent += n
+                time.sleep(0.02)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_POST(self):
         path = self.path.partition('?')[0]

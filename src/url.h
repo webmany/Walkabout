@@ -9,9 +9,11 @@ typedef struct {
     char host[URL_HOST_MAX];
     unsigned short port;
     char path[URL_PATH_MAX];     /* always starts with '/', includes ?query, no #fragment */
+    char user[64], pass[64];     /* from user:password@ (ftp), else "" */
 } Url;
 
-/* Parse an address as typed by the user. "example.com" becomes http://example.com/.
+/* Parse an address as typed by the user. "example.com" becomes http://example.com/,
+   "ftp.example.com" ftp://ftp.example.com/.
    Returns 0 on success. */
 int url_parse(const char *in, Url *out);
 

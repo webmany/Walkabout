@@ -81,6 +81,7 @@ typedef struct {
     int in_structure;            /* adding a table item (no implicit cell) */
     int form;                    /* the open <form>, or -1 */
     int frameset;                /* the open <frameset>, or -1 */
+    long map;                    /* the open <map>'s name, or -1 */
     /* CSS */
     const CssSheet *css;
     int view_width;
@@ -277,6 +278,159 @@ static int pixel_attr(const char *a, int alen, const char *name)
     return n;
 }
 
+static void *grow_array(Parser *p, void **arr, long *cap, long n, size_t size);
+
+/* A link for href (target= from the tag's attributes); its index or -1. */
+static int new_link(Parser *p, const char *href, const char *a, int alen)
+{
+    Doc *d = p->doc;
+    char t[64];
+    if (d->nlinks >= 32000)
+        return -1;
+    if (d->nlinks == d->links_cap) {
+        long ncap = d->links_cap ? d->links_cap * 2 : 64;
+        long *nl = realloc(d->links, (size_t)ncap * sizeof(long));
+        long *nt;
+        if (!nl) {
+            p->failed = 1;
+            return -1;
+        }
+        d->links = nl;
+        nt = realloc(d->link_targets, (size_t)ncap * sizeof(long));
+        if (!nt) {
+            p->failed = 1;
+            return -1;
+        }
+        d->link_targets = nt;
+        d->links_cap = ncap;
+    }
+    d->links[d->nlinks] = pool_add(p, href, (long)strlen(href));
+    d->link_targets[d->nlinks] = get_attr(a, alen, "target", t, sizeof(t)) && t[0]
+                                 ? pool_add(p, t, (long)strlen(t)) : -1;
+    return (int)d->nlinks++;
+}
+
+#define MAX_AREA_COORDS 200
+
+/* <area shape coords href> in the open <map>. */
+static void add_area(Parser *p, const char *a, int alen)
+{
+    Doc *d = p->doc;
+    char v[URL_MAX_ATTR], shape[16];
+    DocArea *ar;
+    const char *c;
+    int n = 0;
+
+    if (d->nareas >= 4000)
+        return;
+    ar = grow_array(p, (void **)&d->areas, &d->areas_cap, d->nareas, sizeof(DocArea));
+    if (!ar)
+        return;
+    memset(ar, 0, sizeof(*ar));
+    ar->map = p->map;
+    ar->coords = d->ncoords;
+    ar->link = -1;
+    shape[0] = '\0';
+    get_attr(a, alen, "shape", shape, sizeof(shape));
+    if (!shape[0] || ci_eq(shape, "rect") || ci_eq(shape, "rectangle"))
+        ar->shape = AREA_RECT;
+    else if (ci_eq(shape, "circle") || ci_eq(shape, "circ"))
+        ar->shape = AREA_CIRCLE;
+    else if (ci_eq(shape, "poly") || ci_eq(shape, "polygon"))
+        ar->shape = AREA_POLY;
+    else if (ci_eq(shape, "default"))
+        ar->shape = AREA_DEFAULT;
+    else
+        return;                          /* unknown: not added */
+    if (get_attr(a, alen, "coords", v, sizeof(v))) {
+        for (c = v; *c && n < MAX_AREA_COORDS; ) {
+            long x = 0;
+            int neg = 0, digits = 0;
+            while (*c && !(*c >= '0' && *c <= '9') && *c != '-')
+                c++;
+            if (*c == '-') {
+                neg = 1;
+                c++;
+            }
+            while (*c >= '0' && *c <= '9') {
+                if (x < 100000)
+                    x = x * 10 + (*c - '0');
+                c++;
+                digits++;
+            }
+            if (*c == '.')               /* fractions: drop them */
+                while (*c == '.' || (*c >= '0' && *c <= '9'))
+                    c++;
+            if (!digits)
+                break;
+            {
+                short *sp = grow_array(p, (void **)&d->coords, &d->coords_cap, d->ncoords, sizeof(short));
+                if (!sp)
+                    return;
+                *sp = (short)(neg ? -x : (x > 32000 ? 32000 : x));
+                d->ncoords++;
+                n++;
+            }
+        }
+    }
+    ar->ncoords = (short)n;
+    if ((ar->shape == AREA_RECT && n < 4) || (ar->shape == AREA_CIRCLE && n < 3) ||
+        (ar->shape == AREA_POLY && n < 6)) {
+        d->ncoords -= n;                 /* not enough to be anything */
+        return;
+    }
+    if (get_attr(a, alen, "href", v, sizeof(v)) && !get_attr(a, alen, "nohref", shape, sizeof(shape)))
+        ar->link = (short)new_link(p, v, a, alen);
+    d->nareas++;
+}
+
+int doc_map_link(const Doc *d, int image, int x, int y)
+{
+    const char *name;
+    long i;
+    int dflt = -1;
+    if (image < 0 || image >= d->nimages || d->images[image].usemap < 0)
+        return -1;
+    name = d->pool + d->images[image].usemap;
+    for (i = 0; i < d->nareas; i++) {
+        const DocArea *ar = &d->areas[i];
+        const short *c = d->coords + ar->coords;
+        int in = 0;
+        if (!ci_eq(d->pool + ar->map, name))
+            continue;
+        switch (ar->shape) {
+        case AREA_RECT: {
+            int x1 = c[0] < c[2] ? c[0] : c[2], x2 = c[0] < c[2] ? c[2] : c[0];
+            int y1 = c[1] < c[3] ? c[1] : c[3], y2 = c[1] < c[3] ? c[3] : c[1];
+            in = x >= x1 && x <= x2 && y >= y1 && y <= y2;
+            break;
+        }
+        case AREA_CIRCLE: {
+            long dx = x - c[0], dy = y - c[1];
+            in = dx * dx + dy * dy <= (long)c[2] * c[2];
+            break;
+        }
+        case AREA_POLY: {
+            int k, j, n = ar->ncoords / 2;
+            for (k = 0, j = n - 1; k < n; j = k++) {
+                int xk = c[2 * k], yk = c[2 * k + 1], xj = c[2 * j], yj = c[2 * j + 1];
+                if (((yk > y) != (yj > y)) &&
+                    x < (long)(xj - xk) * (y - yk) / (yj - yk) + xk)
+                    in = !in;
+            }
+            break;
+        }
+        case AREA_DEFAULT:
+            if (dflt < 0)
+                dflt = ar->link >= 0 ? ar->link : -2;
+            break;
+        }
+        if (in)
+            return ar->link;
+    }
+    return dflt >= 0 ? dflt : -1;
+}
+
 static void add_image(Parser *p, const char *a, int alen)
 {
     Doc *d = p->doc;
@@ -317,6 +471,13 @@ static void add_image(Parser *p, const char *a, int alen)
     im->height = (short)pixel_attr(a, alen, "height");
     im->border = get_attr(a, alen, "border", v, sizeof(v)) ? (short)pixel_attr(a, alen, "border") : -1;
     im->control = -1;
+    im->usemap = -1;
+    if (get_attr(a, alen, "usemap", src, sizeof(src)) && src[0]) {
+        const char *m = strchr(src, '#') ? strchr(src, '#') + 1 : src;
+        if (*m)
+            im->usemap = pool_add(p, m, (long)strlen(m));
+    }
+    im->ismap = get_attr(a, alen, "ismap", v, sizeof(v)) != 0;
     p->pending_space = 0;
     p->at_line_start = 0;
 }
@@ -1183,35 +1344,16 @@ static const char *tag_action(Parser *p, const char *name, int closing,
             flush_word(p);
             p->link = -1;
         } else if (get_attr(a, alen, "href", v, sizeof(v))) {
-            Doc *d = p->doc;
             flush_word(p);
-            if (d->nlinks == d->links_cap) {
-                long ncap = d->links_cap ? d->links_cap * 2 : 64;
-                long *nl = realloc(d->links, (size_t)ncap * sizeof(long));
-                long *nt;
-                if (!nl) {
-                    p->failed = 1;
-                    return after;
-                }
-                d->links = nl;
-                nt = realloc(d->link_targets, (size_t)ncap * sizeof(long));
-                if (!nt) {
-                    p->failed = 1;
-                    return after;
-                }
-                d->link_targets = nt;
-                d->links_cap = ncap;
-            }
-            d->links[d->nlinks] = pool_add(p, v, (long)strlen(v));
-            {
-                char t[64];
-                d->link_targets[d->nlinks] = get_attr(a, alen, "target", t, sizeof(t)) && t[0]
-                                             ? pool_add(p, t, (long)strlen(t)) : -1;
-            }
-            p->link = (int)d->nlinks++;
-            if (p->link > 32000)
-                p->link = -1;
+            p->link = new_link(p, v, a, alen);
         }
+    } else if (name_is(name, "map")) {
+        p->map = -1;
+        if (!closing && (get_attr(a, alen, "name", v, sizeof(v)) || get_attr(a, alen, "id", v, sizeof(v))) && v[0])
+            p->map = pool_add(p, v[0] == '#' ? v + 1 : v, (long)strlen(v[0] == '#' ? v + 1 : v));
+    } else if (name_is(name, "area") && !closing) {
+        if (p->map >= 0)
+            add_area(p, a, alen);
 
     /* Line and block structure */
     } else if (name_is(name, "br")) {
@@ -1900,6 +2042,7 @@ static void init_parser(Parser *p, Doc *d)
     p->link = -1;
     p->form = -1;
     p->frameset = -1;
+    p->map = -1;
     p->para_align = -1;
     p->at_line_start = 1;
     p->eff_bold = p->eff_italic = p->eff_fixed = p->eff_underline = p->eff_size = CSS_UNSET;
@@ -2071,7 +2214,10 @@ void doc_free(Doc *doc)
     free(doc->pool);
     free(doc->links);
     free(doc->link_targets);
+    free(doc->areas);
+    free(doc->coords);
     free(doc->frames);
+    free(doc->frame_items);
     free(doc->images);
     free(doc->boxes);
     free(doc->forms);
@@ -2231,6 +2377,15 @@ long doc_find_pos(const Doc *doc, long item)
     return pos;
 }
 
+int doc_frame_of_item(const Doc *doc, long item)
+{
+    int k;
+    for (k = 0; k < doc->nframe_items; k++)
+        if (item >= doc->frame_items[2 * k] && item < doc->frame_items[2 * k + 1])
+            return k;
+    return -1;
+}
+
 const char *doc_link_target(const Doc *doc, int link)
 {
     if (link < 0 || link >= doc->nlinks || !doc->link_targets || doc->link_targets[link] < 0)
@@ -2373,9 +2528,31 @@ static void copy_doc(Composer *c, const Doc *f, int frame)
             return;
         *im = f->images[i];
         im->src = absolute(c, f, frame, f->images[i].src);
+        im->usemap = copy_str(c, f, f->images[i].usemap);
         if (im->control >= 0)
             im->control = (short)(im->control + base_ctl);
         d->nimages++;
+    }
+    {
+        long base_coord = d->ncoords;
+        for (i = 0; i < f->ncoords && !c->p.failed; i++) {
+            short *sp = grow_array(&c->p, (void **)&d->coords, &d->coords_cap, d->ncoords, sizeof(short));
+            if (!sp)
+                return;
+            *sp = f->coords[i];
+            d->ncoords++;
+        }
+        for (i = 0; i < f->nareas && !c->p.failed; i++) {
+            DocArea *ar = grow_array(&c->p, (void **)&d->areas, &d->areas_cap, d->nareas, sizeof(DocArea));
+            if (!ar)
+                return;
+            *ar = f->areas[i];
+            ar->map = copy_str(c, f, ar->map);
+            ar->coords += base_coord;
+            if (ar->link >= 0)
+                ar->link = (short)(ar->link + base_link);
+            d->nareas++;
+        }
     }
     for (i = 0; i < f->nboxes && !c->p.failed; i++) {
         DocBox *b = grow_array(&c->p, (void **)&d->boxes, &d->boxes_cap, d->nboxes, sizeof(DocBox));
@@ -2479,8 +2656,13 @@ static void place_frame(Composer *c, long node)
     if (!fr->is_set) {
         int k = c->leaf++;
         const Doc *f = k < c->ndocs ? c->docs[k] : NULL;
+        long first = c->p.doc->nitems;
         if (f && !f->nframes)
             copy_doc(c, f, k);
+        if (c->p.doc->frame_items && k < c->p.doc->nframe_items) {
+            c->p.doc->frame_items[2 * k] = first;
+            c->p.doc->frame_items[2 * k + 1] = c->p.doc->nitems;
+        }
         return;
     }
     b = struct_item(c, IT_TABLE);
@@ -2537,6 +2719,12 @@ Doc *doc_compose_frames(const Doc *top, Doc *const *docs, int ndocs, DocResolveF
     c.resolve = resolve;
     c.ctx = ctx;
     snprintf(d->title, sizeof(d->title), "%s", top->title);
+    d->frame_items = calloc((size_t)(ndocs > 0 ? ndocs : 1) * 2, sizeof(long));
+    if (!d->frame_items) {
+        doc_free(d);
+        return NULL;
+    }
+    d->nframe_items = ndocs;
     for (i = 0; i < top->nframes && !c.p.failed; i++)
         if (top->frames[i].parent < 0) {
             place_frame(&c, i);

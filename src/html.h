@@ -119,7 +119,19 @@ typedef struct {
     short width, height;    /* from the HTML, 0 if not given */
     short border;           /* border= in pixels, or -1 if not given */
     short control;          /* <input type=image>: its control, else -1 */
+    long  usemap;           /* usemap= (pool offset, without '#'), or -1 */
+    unsigned char ismap;    /* ismap: the link gets ?x,y of the click */
 } DocImage;
+
+/* An <area> of an image map. */
+enum { AREA_RECT, AREA_CIRCLE, AREA_POLY, AREA_DEFAULT };
+typedef struct {
+    long  map;              /* the <map>'s name (pool offset) */
+    unsigned char shape;    /* AREA_ */
+    short ncoords;
+    long  coords;           /* index of the first in doc->coords */
+    short link;             /* index into the link table, or -1 (nohref) */
+} DocArea;
 
 #define DOC_MAX_IMAGES 1000
 
@@ -143,8 +155,15 @@ typedef struct {
     long noptions, options_cap;
     long base;              /* pool offset of <base href>, or -1 */
     long base_target;       /* <base target>, or -1 */
+    DocArea *areas;
+    long nareas, areas_cap;
+    short *coords;
+    long ncoords, coords_cap;
     DocFrame *frames;
     long nframes, frames_cap;
+    long *frame_items;      /* composed frames: frame n's items are from
+                               frame_items[2n] up to frame_items[2n+1] */
+    int nframe_items;
     int  refresh_secs;      /* <meta http-equiv=refresh>: seconds, or -1 */
     long refresh_url;       /* where it goes (pool offset), or -1 for this page */
     char title[128];
@@ -177,6 +196,10 @@ const char *doc_image_src(const Doc *doc, int image);
 const char *doc_str(const Doc *doc, long offset);      /* "" for -1 */
 const char *doc_link_target(const Doc *doc, int link); /* "" if none */
 
+/* The link of image map area at x,y (pixels from the picture's top left)
+   on picture 'image', or -1 if none (or it has no map). */
+int  doc_map_link(const Doc *doc, int image, int x, int y);
+
 /* How many <frame>s a frameset page has (0: not a frameset page), and
    the address of the n-th ("" if it has none). */
 int  doc_frame_count(const Doc *doc);
@@ -195,6 +218,9 @@ typedef void (*DocResolveFn)(void *ctx, const char *base, int frame, const char 
    (its own frame, unless target= or <base target> names another).
    Returns NULL when out of memory. */
 Doc *doc_compose_frames(const Doc *top, Doc *const *docs, int ndocs, DocResolveFn resolve, void *ctx);
+
+/* In a composed document: which frame item 'item' came from, or -1. */
+int  doc_frame_of_item(const Doc *doc, long item);
 
 /* Find text on the page. The page's words are searched as one stream,
    with a single space between words and at line breaks. The search starts
