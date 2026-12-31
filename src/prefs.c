@@ -26,6 +26,7 @@ void prefs_defaults(Prefs *p)
     p->http_proxy_port = 8080;
     p->secure_proxy_port = 8080;
     strcpy(p->no_proxy, "localhost, 127.0.0.1");
+    p->connections = 4;
     p->nhelpers = helpers_defaults(p->helpers);
     p->mem_cache_kb = 1024;
     p->disk_cache_kb = 5000;
@@ -111,6 +112,7 @@ static const Field fields[] = {
     F("secure_proxy",      T_STR,   secure_proxy,      PREFS_HOST_MAX, NULL),
     F("secure_proxy_port", T_INT,   secure_proxy_port, 65535, NULL),
     F("no_proxy",          T_STR,   no_proxy,          PREFS_URL_MAX, NULL),
+    F("connections",       T_INT,   connections,       4, NULL),
     F("mem_cache_kb",      T_SIZE,  mem_cache_kb,      65536, NULL),
     F("disk_cache_kb",     T_SIZE,  disk_cache_kb,     1000000, NULL),
     F("cache_dir",         T_STR,   cache_dir,         PREFS_URL_MAX, NULL),

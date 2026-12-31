@@ -40,6 +40,7 @@ typedef struct Prefs {
     char secure_proxy[PREFS_HOST_MAX]; /* fetches https:// pages for us */
     int  secure_proxy_port;
     char no_proxy[PREFS_URL_MAX];      /* comma-separated hosts/domains */
+    int  connections;                  /* 1-4: connections kept open for reuse */
     int  cookies;                      /* COOKIES_ */
     /* Cache */
     int  mem_cache_kb;                 /* 0: off */

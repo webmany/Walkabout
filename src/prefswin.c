@@ -59,7 +59,7 @@ enum {
     G_TEXT, G_BG, G_LINK, G_FOLLOWED, G_MYCOLOURS,
     G_AUTOIMG, G_CSS,
     G_MEMCACHE, G_DISKCACHE, G_CACHEDIR, G_VERIFY, G_CLEARMEM, G_CLEARDISK,
-    G_HTTP, G_HTTPPORT, G_SECURE, G_SECUREPORT, G_NOPROXY, G_COOKIES, G_CLEARCOOKIES,
+    G_HTTP, G_HTTPPORT, G_SECURE, G_SECUREPORT, G_NOPROXY, G_CONNS, G_COOKIES, G_CLEARCOOKIES,
     G_DOWNLOADS, G_MAIL, G_MAILPICK,
     G_HLIST, G_HTYPE, G_HEXTS, G_HACTION, G_HPROG, G_HPICK, G_HNEW, G_HREMOVE,
     G_SAVE, G_USE, G_CANCEL, G_COUNT
@@ -584,8 +584,19 @@ static Object *make_window(struct Screen *scr, int tab)
                 STRINGA_TextVal, (ULONG)edit.no_proxy,
             End,
             CHILD_Label, label("No proxy for"),
+            LAYOUT_AddChild, gad[G_CONNS] = IntegerObject,
+                GA_ID, G_CONNS,
+                GA_TabCycle, TRUE,
+                INTEGER_Minimum, 1,
+                INTEGER_Maximum, 4,
+                INTEGER_MaxChars, 1,
+                INTEGER_Number, edit.connections < 1 ? 4 : edit.connections,
+            End,
+            CHILD_Label, label("Connections"),
+            CHILD_WeightedWidth, 20,
             LAYOUT_AddImage, label("Leave empty to connect directly."),
             LAYOUT_AddImage, label("A secure proxy fetches https:// pages."),
+            LAYOUT_AddImage, label("Connections: 1-4 kept open; fewer saves memory and CPU."),
             LAYOUT_AddChild, gad[G_COOKIES] = ChooserObject,
                 GA_ID, G_COOKIES,
                 CHOOSER_PopUp, TRUE,
@@ -746,6 +757,9 @@ static void collect(Prefs *p)
     copy_string(G_SECURE, p->secure_proxy, sizeof(p->secure_proxy));
     p->secure_proxy_port = (int)get(G_SECUREPORT, INTEGER_Number);
     copy_string(G_NOPROXY, p->no_proxy, sizeof(p->no_proxy));
+    p->connections = (int)get(G_CONNS, INTEGER_Number);
+    if (p->connections < 1 || p->connections > 4)
+        p->connections = 4;
     copy_string(G_DOWNLOADS, p->download_dir, sizeof(p->download_dir));
     if (!p->download_dir[0])
         strcpy(p->download_dir, "RAM:");

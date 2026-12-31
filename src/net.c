@@ -105,9 +105,13 @@ static void take_cookies(const Url *u, const char *headers)
     }
 }
 
+static int pool_limit = 4;               /* the Connections setting, 1-4 */
+
 void http_use_prefs(const struct Prefs *prefs)
 {
     net_prefs = prefs;
+    pool_limit = prefs && prefs->connections >= 1 && prefs->connections <= 4
+                 ? prefs->connections : 4;
 }
 
 /* The proxy for this address, if any. */
@@ -620,7 +624,16 @@ static long pool_take(const char *host, int port, int secure)
 /* Keep socket s (the current connection) for the next request there. */
 static void pool_put(long s, const char *host, int port, int secure)
 {
-    int i, slot = 0;
+    int i, slot = 0, open = 0;
+    for (i = 0; i < POOL_MAX; i++)
+        open += pool[i].open;
+    if (open >= pool_limit) {
+        /* at the limit: the oldest goes to make room */
+        for (i = 0; i < POOL_MAX; i++)
+            if (pool[i].open && (!pool[slot].open || pool[i].since < pool[slot].since))
+                slot = i;
+        pool_drop(&pool[slot]);
+    }
     for (i = 0; i < POOL_MAX; i++) {
         if (!pool[i].open) {
             slot = i;
