@@ -1,4 +1,8 @@
+#include <stdlib.h>
+#include <string.h>
+
 #include "text.h"
+#include "charsets_data.h"
 
 /* Length of a valid UTF-8 sequence starting at s (2..4), or 0 if invalid.
    Stores the decoded code point in *cp. */
@@ -31,86 +35,191 @@ static int utf8_seq(const unsigned char *s, long avail, unsigned long *cp)
    Latin-1 has control codes. */
 unsigned long text_cp1252(unsigned long c)
 {
-    static const unsigned short map[32] = {
-        0x20AC, '?', 0x201A, 'f', 0x201E, 0x2026, '+', '+', '^', '%', 'S', '<', 0x152, '?', 'Z', '?',
-        '?', 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, '~', 0x2122, 's', '>', 0x153, '?', 'z', 'Y'
-    };
     if (c >= 0x80 && c < 0xA0)
-        return map[c - 0x80];
+        return charset_high[0][c - 0x80];       /* the first table is Windows-1252 */
     return c;
 }
 
-/* Latin-1 for a code point; a few common characters outside Latin-1 get a
-   look-alike substitute. */
-unsigned char text_latin1_for(unsigned long cp)
+int text_charset(const char *name)
 {
-    if (cp < 0x80 || (cp >= 0xA0 && cp < 0x100))
-        return (unsigned char)cp;
-    switch (cp) {
-    case 0x2018: case 0x2019: case 0x201A: case 0x2032: return '\'';
-    case 0x201C: case 0x201D: case 0x201E: case 0x2033: return '"';
-    case 0x2013: case 0x2014: case 0x2212: return '-';
-    case 0x2022: return 0xB7;           /* bullet -> middle dot */
-    case 0x2026: return '.';            /* ellipsis (one dot; keeps length) */
-    case 0x20AC: return 'E';            /* euro */
-    case 0x2122: return 'T';
-    case 0x152: return 'O';             /* OE ligature */
-    case 0x153: return 'o';
-    default: return '?';
+    char n[32];
+    int i = 0, k;
+    while (*name == ' ' || *name == '"' || *name == '\'')
+        name++;
+    while (name[i] && name[i] != '"' && name[i] != '\'' && name[i] != ';' && name[i] != ' ' && i < 31) {
+        n[i] = (name[i] >= 'A' && name[i] <= 'Z') ? (char)(name[i] + 32) : name[i];
+        n[i] = n[i] == '_' && i > 2 && strncmp(n, "iso", 3) == 0 ? '-' : n[i];
+        i++;
     }
+    n[i] = '\0';
+    if (!strcmp(n, "utf-8") || !strcmp(n, "utf8") || !strcmp(n, "unicode-1-1-utf-8"))
+        return TEXT_UTF8;
+    for (k = 0; k < (int)(sizeof(charset_names) / sizeof(charset_names[0])); k++)
+        if (!strcmp(n, charset_names[k].name))
+            return charset_names[k].set;
+    return TEXT_AUTO;
 }
 
-long text_normalize(char *buf, long len)
+const char *text_sub(unsigned long cp, char out[5])
 {
-    unsigned char *s = (unsigned char *)buf;
-    long in = 0, out = 0;
+    int lo = 0, hi = TEXT_NSUBS - 1;
 
+    if (cp >= 0x80 && cp < 0xA0)
+        cp = text_cp1252(cp);
+    if (cp < 0x80 || (cp >= 0xA0 && cp < 0x100)) {
+        out[0] = (char)cp;
+        out[1] = '\0';
+        return out;
+    }
+    /* accents and variation selectors written separately: dropped */
+    if ((cp >= 0x300 && cp < 0x370) || (cp >= 0xFE00 && cp < 0xFE10) || (cp >= 0x1F3FB && cp < 0x1F400) ||
+        (cp >= 0xE0000 && cp < 0xE0080)) {
+        out[0] = '\0';
+        return out;
+    }
+    if (cp <= 0xFFFF) {
+        while (lo <= hi) {
+            int mid = (lo + hi) / 2;
+            if (sub_cp[mid] == cp) {
+                memcpy(out, sub_text[mid], 5);
+                return out;
+            }
+            if (sub_cp[mid] < cp)
+                lo = mid + 1;
+            else
+                hi = mid - 1;
+        }
+    }
+    out[0] = '?';
+    out[1] = '\0';
+    return out;
+}
+
+unsigned char text_latin1_for(unsigned long cp)
+{
+    char b[5];
+    text_sub(cp, b);
+    return b[0] ? (unsigned char)b[0] : ' ';
+}
+
+/* One pass of text_decode: counts when out is NULL. */
+static long decode_pass(const unsigned char *s, long len, int cs, unsigned char *out)
+{
+    long in = 0, o = 0;
+    char sub[5];
+
+    if (cs != TEXT_AUTO && cs != TEXT_UTF8 && (cs < 1 || cs > TEXT_NCHARSETS))
+        cs = TEXT_AUTO;
+    if ((cs == TEXT_AUTO || cs == TEXT_UTF8) && len >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF)
+        in = 3;                                     /* byte order mark */
     while (in < len) {
         unsigned char c = s[in];
+        unsigned long cp;
+        const char *t;
 
         if (c == '\r') {
-            s[out++] = '\n';
+            if (out)
+                out[o] = '\n';
+            o++;
             in++;
             if (in < len && s[in] == '\n')
                 in++;
             continue;
         }
-        if (c == '\n') {
-            s[out++] = c;
-            in++;
-            continue;
-        }
-        if (c == '\t') {
-            s[out++] = c;
-            in++;
-            continue;
-        }
-        if (c < 0x20 || c == 0x7F) {
-            s[out++] = ' ';
-            in++;
-            continue;
-        }
         if (c < 0x80) {
-            s[out++] = c;
+            if (out)
+                out[o] = (c < 0x20 && c != '\n' && c != '\t') || c == 0x7F ? ' ' : c;
+            o++;
             in++;
             continue;
         }
-
-        {
-            unsigned long cp;
+        if (cs == TEXT_AUTO || cs == TEXT_UTF8) {
             int n = utf8_seq(s + in, len - in, &cp);
             if (n) {
-                s[out++] = text_latin1_for(cp);
                 in += n;
-                continue;
+            } else {
+                /* not UTF-8: Latin-1, with 0x80-0x9F read as Windows-1252 */
+                cp = c;
+                in++;
+            }
+        } else {
+            cp = charset_high[cs - 1][c - 0x80];
+            in++;
+        }
+        for (t = text_sub(cp, sub); *t; t++) {
+            if (out)
+                out[o] = (unsigned char)*t;
+            o++;
+        }
+    }
+    return o;
+}
+
+char *text_decode(const char *src, long len, int charset, long *outlen)
+{
+    long n = decode_pass((const unsigned char *)src, len, charset, NULL);
+    char *out = malloc((size_t)n + 1);
+    if (!out)
+        return NULL;
+    decode_pass((const unsigned char *)src, len, charset, (unsigned char *)out);
+    out[n] = '\0';
+    if (outlen)
+        *outlen = n;
+    return out;
+}
+
+static int ci_eq(const char *a, const char *b, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        char c = a[i];
+        if (c >= 'A' && c <= 'Z')
+            c += 32;
+        if (c != b[i])
+            return 0;
+    }
+    return 1;
+}
+
+int text_meta_charset(const char *html, long len)
+{
+    const char *p = html, *end = html + (len > 4096 ? 4096 : len);
+
+    for (; p + 5 < end; p++) {
+        const char *gt, *q;
+        if (*p != '<' || !ci_eq(p + 1, "meta", 4))
+            continue;
+        for (gt = p; gt < end && *gt != '>'; gt++)
+            ;
+        for (q = p + 5; q + 7 < gt; q++) {
+            if (ci_eq(q, "charset", 7)) {
+                const char *v = q + 7;
+                char name[32];
+                int i = 0;
+                while (v < gt && (*v == ' ' || *v == '='))
+                    v++;
+                while (v < gt && (*v == '"' || *v == '\''))
+                    v++;
+                while (v < gt && i < 31 && *v != '"' && *v != '\'' && *v != ' ' && *v != ';' && *v != '/')
+                    name[i++] = *v++;
+                name[i] = '\0';
+                return text_charset(name);
             }
         }
-
-        /* Not UTF-8: treat as Latin-1, reading 0x80-0x9F (C1 controls in
-           Latin-1) as Windows-1252, which is what such pages mean. */
-        s[out++] = (c < 0xA0) ? text_latin1_for(text_cp1252(c)) : c;
-        in++;
+        p = gt;
     }
-    s[out] = '\0';
-    return out;
+    return TEXT_AUTO;
+}
+
+int text_type_charset(const char *content_type)
+{
+    const char *p;
+    for (p = content_type; *p; p++)
+        if (ci_eq(p, "charset", 7)) {
+            p += 7;
+            while (*p == ' ' || *p == '=')
+                p++;
+            return text_charset(p);
+        }
+    return TEXT_AUTO;
 }

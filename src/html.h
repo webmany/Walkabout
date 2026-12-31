@@ -171,6 +171,11 @@ typedef struct {
 } Doc;
 
 /* Parse HTML (any encoding the text module understands). NULL if out of memory. */
+/* The character set (TEXT_ values from text.h) the next pages are in, from
+   the server's Content-Type. TEXT_AUTO, the default, means look for
+   <meta charset> in the page, then guess UTF-8 or Windows-1252. */
+void doc_set_charset(int charset);
+
 Doc *doc_from_html(const char *src, long len);
 
 /* The same with style sheets: 'css' is the text of the page's linked

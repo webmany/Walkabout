@@ -715,12 +715,24 @@ static const struct { const char *name; unsigned long cp; } other_entities[] = {
     { "sbquo", 0x201A }, { "ldquo", 0x201C }, { "rdquo", 0x201D }, { "bdquo", 0x201E },
     { "hellip", 0x2026 }, { "bull", 0x2022 }, { "trade", 0x2122 }, { "euro", 0x20AC },
     { "minus", 0x2212 }, { "ensp", ' ' }, { "emsp", ' ' }, { "thinsp", ' ' },
-    { "prime", 0x2032 }, { "Prime", 0x2033 }, { "rarr", '>' }, { "larr", '<' },
+    { "prime", 0x2032 }, { "Prime", 0x2033 }, { "rarr", 0x2192 }, { "larr", 0x2190 },
+    { "uarr", 0x2191 }, { "darr", 0x2193 }, { "harr", 0x2194 }, { "rArr", 0x21D2 }, { "lArr", 0x21D0 },
+    { "OElig", 0x152 }, { "oelig", 0x153 }, { "Scaron", 0x160 }, { "scaron", 0x161 },
+    { "Yuml", 0x178 }, { "fnof", 0x192 }, { "circ", 0x2C6 }, { "tilde", 0x2DC },
+    { "dagger", 0x2020 }, { "Dagger", 0x2021 }, { "permil", 0x2030 }, { "lsaquo", 0x2039 },
+    { "rsaquo", 0x203A }, { "frasl", 0x2044 }, { "le", 0x2264 }, { "ge", 0x2265 }, { "ne", 0x2260 },
+    { "asymp", 0x2248 }, { "infin", 0x221E }, { "radic", 0x221A }, { "equiv", 0x2261 },
+    { "lowast", 0x2217 }, { "middot", 0xB7 }, { "zwj", 0x200D }, { "zwnj", 0x200C },
+    { "lrm", 0x200E }, { "rlm", 0x200F }, { "hearts", 0x2665 }, { "check", 0x2713 },
+    { "alpha", 0x3B1 }, { "beta", 0x3B2 }, { "gamma", 0x3B3 }, { "delta", 0x3B4 },
+    { "pi", 0x3C0 }, { "sigma", 0x3C3 }, { "omega", 0x3C9 }, { "mu", 0x3BC }, { "lambda", 0x3BB },
+    { "Delta", 0x394 }, { "Sigma", 0x3A3 }, { "Omega", 0x3A9 }, { "Pi", 0x3A0 },
 };
 
 /* Decode the entity at s (just after '&'). Returns the number of bytes used
-   (including a trailing ';') and stores the Latin-1 character, or 0. */
-static int decode_entity(const char *s, const char *end, unsigned char *out)
+   (including a trailing ';') and stores what to show in out (up to 4
+   Latin-1 characters, maybe none), or 0. */
+static int decode_entity(const char *s, const char *end, char out[5])
 {
     char name[12];
     int n = 0, i;
@@ -745,7 +757,7 @@ static int decode_entity(const char *s, const char *end, unsigned char *out)
             q++;
         if (cp >= 0x80 && cp < 0xA0)
             cp = text_cp1252(cp);           /* pages often mean Windows-1252 */
-        *out = text_latin1_for(cp);
+        text_sub(cp, out);
         return (int)(q - s);
     }
 
@@ -759,12 +771,13 @@ static int decode_entity(const char *s, const char *end, unsigned char *out)
 
     for (i = 0; i < 96; i++)
         if (strcmp(name, latin1_names[i]) == 0) {
-            *out = (unsigned char)(160 + i);
+            out[0] = (char)(160 + i);
+            out[1] = '\0';
             goto found;
         }
     for (i = 0; i < (int)(sizeof(other_entities) / sizeof(other_entities[0])); i++)
         if (strcmp(name, other_entities[i].name) == 0) {
-            *out = text_latin1_for(other_entities[i].cp);
+            text_sub(other_entities[i].cp, out);
             goto found;
         }
     return 0;
@@ -781,10 +794,11 @@ static void decode_into(const char *src, int srclen, char *out, int outlen)
     const char *s = src, *end = src + srclen;
     int n = 0;
     while (s < end && n < outlen - 1) {
-        unsigned char c;
-        int used;
-        if (*s == '&' && (used = decode_entity(s + 1, end, &c)) > 0) {
-            out[n++] = (char)c;
+        char c[5];
+        int used, k;
+        if (*s == '&' && (used = decode_entity(s + 1, end, c)) > 0) {
+            for (k = 0; c[k] && n < outlen - 1; k++)
+                out[n++] = c[k];
             s += used + 1;
         } else {
             out[n++] = *s++;
@@ -2068,6 +2082,13 @@ static Doc *finish(Parser *p, char *buf)
     return p->doc;
 }
 
+static int doc_charset = TEXT_AUTO;
+
+void doc_set_charset(int charset)
+{
+    doc_charset = charset;
+}
+
 Doc *doc_from_html(const char *src, long len)
 {
     return doc_from_html_css(src, len, NULL, 0, 640);
@@ -2082,13 +2103,11 @@ Doc *doc_from_html_css(const char *src, long len, const char *css, long css_len,
 
     if (!d)
         return NULL;
-    buf = malloc((size_t)len + 1);
+    buf = text_decode(src, len, doc_charset != TEXT_AUTO ? doc_charset : text_meta_charset(src, len), &len);
     if (!buf) {
         free(d);
         return NULL;
     }
-    memcpy(buf, src, (size_t)len);
-    len = text_normalize(buf, len);
     init_parser(&p, d);
     {
         long sl = 0;
@@ -2163,15 +2182,17 @@ Doc *doc_from_html_css(const char *src, long len, const char *css, long css_len,
         }
 
         if (c == '&') {
-            unsigned char ch;
-            int used = decode_entity(s + 1, end, &ch);
+            char ch[5];
+            int used = decode_entity(s + 1, end, ch), k;
             if (used > 0) {
                 /* A decoded character is never whitespace-collapsed, except
                    that &nbsp; (0xA0) stays a non-breaking space. */
-                if (p.pre && ch == '\n')
-                    text_char(&p, ch);
-                else
-                    add_char(&p, (char)ch);
+                for (k = 0; ch[k]; k++) {
+                    if (p.pre && ch[k] == '\n')
+                        text_char(&p, (unsigned char)ch[k]);
+                    else
+                        add_char(&p, ch[k]);
+                }
                 s += used + 1;
                 continue;
             }
@@ -2192,13 +2213,11 @@ Doc *doc_from_text(const char *src, long len)
 
     if (!d)
         return NULL;
-    buf = malloc((size_t)len + 1);
+    buf = text_decode(src, len, doc_charset, &len);
     if (!buf) {
         free(d);
         return NULL;
     }
-    memcpy(buf, src, (size_t)len);
-    len = text_normalize(buf, len);
     init_parser(&p, d);
     p.pre = 1;
     for (i = 0; i < len && !p.failed; i++)

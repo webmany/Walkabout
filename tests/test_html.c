@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "html.h"
+#include "text.h"
 #include "layout.h"
 
 static int failures, checks;
@@ -187,7 +188,25 @@ static void test_parser(void)
     /* entities */
     CHECK_STR(parse_flat("Fish &amp; chips &lt;3 &#65;&#x42; caf&eacute;"), "Fish & chips <3 AB caf\xe9");
     CHECK_STR(parse_flat("a&nbsp;b"), "a\xa0" "b");
-    CHECK_STR(parse_flat("&ldquo;q&rdquo; &unknown; &#8212;"), "\"q\" &unknown; -");
+    CHECK_STR(parse_flat("&ldquo;q&rdquo; &unknown; &#8212;"), "\"q\" &unknown; --");
+    CHECK_STR(parse_flat("&hellip; &euro;9 &rarr; &Scaron;koda &alpha;&#x3b2;"), "... EUR9 -> Skoda av");
+    {
+        const char *h = "<title>Caf&eacute; &mdash; &trade;</title>x";
+        Doc *t = doc_from_html(h, (long)strlen(h));
+        CHECK(t != NULL);
+        if (t)
+            CHECK_STR(t->title, "Caf\xe9 -- (TM)");
+        doc_free(t);
+        /* the server's character set, then <meta charset> */
+        doc_set_charset(text_charset("koi8-r"));
+        t = doc_from_html("<p>\xed\xcf\xd3\xcb\xd7\xc1", 9);
+        doc_set_charset(TEXT_AUTO);
+        CHECK(t != NULL);
+        if (t)
+            CHECK_STR(flat(t), "Moskva");
+        doc_free(t);
+        CHECK_STR(parse_flat("<meta charset=windows-1251><p>\xcc\xee\xf1\xea\xe2\xe0"), "Moskva");
+    }
     CHECK_STR(parse_flat("AT&T"), "AT&T");
 
     /* skipped and raw content */

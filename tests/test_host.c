@@ -1,3 +1,4 @@
+#include <stdlib.h>
 /* Host-side tests for the portable parts of Walkabout. Run with: make test */
 
 #include <stdio.h>
@@ -33,13 +34,18 @@ static const char *resolved(const char *base, const char *ref)
     return buf;
 }
 
-static const char *normalized(const char *in)
+static const char *decoded(const char *in, int cs)
 {
     static char buf[256];
-    long n = (long)strlen(in);
-    memcpy(buf, in, (size_t)n + 1);
-    text_normalize(buf, n);
+    char *d = text_decode(in, (long)strlen(in), cs, NULL);
+    snprintf(buf, sizeof(buf), "%s", d ? d : "(null)");
+    free(d);
     return buf;
+}
+
+static const char *normalized(const char *in)
+{
+    return decoded(in, TEXT_AUTO);
 }
 
 int main(void)
@@ -85,13 +91,50 @@ int main(void)
     CHECK_STR(normalized("caf\xe9"), "caf\xe9");                   /* already Latin-1 */
     CHECK_STR(normalized("\xe2\x80\x9cquote\xe2\x80\x9d"), "\"quote\"");
     CHECK_STR(normalized("snow\xe2\x98\x83man"), "snow?man");      /* not in Latin-1 */
-    CHECK_STR(normalized("x\x85y"), "x.y");                        /* Windows-1252 ellipsis */
+    CHECK_STR(normalized("x\x85y"), "x...y");                      /* Windows-1252 ellipsis */
     CHECK_STR(normalized("\x93hi\x94"), "\"hi\"");                 /* Windows-1252 quotes */
     CHECK_STR(normalized("\xf0\x9f\x98\x80!"), "?!");              /* emoji */
     {
-        char buf[8] = "ab\r\n";
-        CHECK(text_normalize(buf, 4) == 3);
+        long n = 0;
+        char *d = text_decode("ab\r\n", 4, TEXT_AUTO, &n);
+        CHECK(d && n == 3);
+        free(d);
     }
+
+    /* character sets */
+    CHECK(text_charset("utf-8") == TEXT_UTF8);
+    CHECK(text_charset("UTF8") == TEXT_UTF8);
+    CHECK(text_charset("ISO-8859-2") != TEXT_AUTO);
+    CHECK(text_charset("iso_8859-2") == text_charset("latin2"));
+    CHECK(text_charset("ISO-8859-1") == text_charset("windows-1252"));
+    CHECK(text_charset("\"koi8-r\"") != TEXT_AUTO);
+    CHECK(text_charset("klingon") == TEXT_AUTO);
+    CHECK(text_type_charset("text/html; charset=windows-1251") == text_charset("cp1251"));
+    CHECK(text_type_charset("text/html;Charset=\"UTF-8\"") == TEXT_UTF8);
+    CHECK(text_type_charset("text/html") == TEXT_AUTO);
+    CHECK(text_meta_charset("<head><meta charset=\"iso-8859-15\">", 33) == text_charset("latin9"));
+    {
+        const char *m = "<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=windows-1250\">";
+        CHECK(text_meta_charset(m, (long)strlen(m)) == text_charset("windows-1250"));
+    }
+    CHECK(text_meta_charset("<p>charset=utf-8</p>", 20) == TEXT_AUTO);
+    CHECK_STR(decoded("\xa3\xf3" "d\xbf", text_charset("iso-8859-2")), "L\xf3" "dz");    /* Polish */
+    CHECK_STR(decoded("\xcc\xee\xf1\xea\xe2\xe0", text_charset("windows-1251")), "Moskva");
+    CHECK_STR(decoded("\xed\xcf\xd3\xcb\xd7\xc1", text_charset("koi8-r")), "Moskva");
+    CHECK_STR(decoded("\xc1\xe8\xde\xed\xe1", text_charset("iso-8859-7")), "Athina");
+    CHECK_STR(decoded("\xa4", text_charset("iso-8859-15")), "EUR");
+    CHECK_STR(decoded("\xe9t\xe9", text_charset("iso-8859-1")), "\xe9t\xe9");
+    CHECK_STR(decoded("\xc9\xcd\xbb", text_charset("ibm437")), "+=+");        /* box lines */
+    CHECK_STR(decoded("\x8e", text_charset("macintosh")), "\xe9");
+    CHECK_STR(normalized("\xef\xbb\xbfhi"), "hi");                      /* byte order mark */
+    CHECK_STR(normalized("\xc5\x81\xc3\xb3" "d\xc5\xba"), "L\xf3" "dz");        /* UTF-8 Polish */
+    CHECK_STR(normalized("\xd0\x96\xd1\x83\xd0\xba"), "Zhuk");            /* UTF-8 Cyrillic */
+    CHECK_STR(normalized("e\xcc\x81"), "e");                              /* separate accent */
+    CHECK_STR(normalized("\xe2\x82\xac" "5 \xe2\x84\xa2"), "EUR5 (TM)");
+    CHECK_STR(normalized("a\xe2\x80\x94" "b"), "a--b");                      /* em dash */
+    CHECK_STR(normalized("\xe2\x94\x8c\xe2\x94\x80\xe2\x94\x90"), "+-+");
+    CHECK_STR(normalized("\xef\xac\x81le"), "file");                      /* fi ligature */
+    CHECK_STR(normalized("\xe2\x80\x8bx"), "x");                         /* zero-width space */
 
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

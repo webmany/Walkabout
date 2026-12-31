@@ -63,6 +63,7 @@
 #include "handoff.h"
 #include "helpers.h"
 #include "tls.h"
+#include "text.h"
 #include <proto/locale.h>
 #include <proto/asl.h>
 #include <libraries/asl.h>
@@ -227,9 +228,22 @@ typedef struct {
     BOOL  html;
     char *css;                  /* its linked style sheets */
     long  css_len;
+    int   charset;              /* from its Content-Type (TEXT_AUTO if none) */
 } FrameSrc;
 static FrameSrc frames[MAX_FRAMES], next_frames[MAX_FRAMES];
 static int nframes, next_nframes;
+
+/* the character set of 'source', and of the next page show_content gets */
+static int source_charset = TEXT_AUTO, next_charset = TEXT_AUTO;
+
+/* The character set a response's Content-Type names, or TEXT_AUTO. */
+static int resp_charset(HttpResponse *resp)
+{
+    char ct[100];
+    if (http_header(resp, "Content-Type", ct, sizeof(ct)) != 0)
+        return TEXT_AUTO;
+    return text_type_charset(ct);
+}
 
 static char  status_buf[2][300];
 static int   status_which;
@@ -1028,12 +1042,14 @@ static void build_page(void)
                 if (frames[j].len > frames[k].len)
                     k = j;
         }
+        doc_set_charset(frames[k].charset);
         doc = doc_from_text(frames[k].src ? frames[k].src : "", frames[k].src ? frames[k].len : 0);
         if (doc)
             snprintf(doc->title, sizeof(doc->title), "Source of %s", frames[k].url);
         set_status("Frame source: %s", frames[k].url);
     } else if (source_is_html && !show_source) {
         int vw = win ? win->Width - win->BorderLeft - win->BorderRight - 40 : 640;
+        doc_set_charset(source_charset);
         doc = doc_from_html_css(source, source_len, page_css, page_css_len,
                                 prefs.use_css ? (vw > 200 ? vw : 640) : 0);
         if (doc && nframes > 0 && doc_frame_count(doc) > 0) {
@@ -1042,6 +1058,7 @@ static void build_page(void)
             int k;
             for (k = 0; k < nframes; k++) {
                 const FrameSrc *f = &frames[k];
+                doc_set_charset(f->charset);
                 docs[k] = !f->src ? NULL
                           : f->html ? doc_from_html_css(f->src, f->len, f->css, f->css_len,
                                                         prefs.use_css ? (vw > 200 ? vw : 640) : 0)
@@ -1056,8 +1073,10 @@ static void build_page(void)
             }
         }
     } else {
+        doc_set_charset(source_charset);
         doc = doc_from_text(source, source_len);
     }
+    doc_set_charset(TEXT_AUTO);
     page_set_doc(&page, doc);
     mark_visited_links();
     refresh_page();
@@ -1076,6 +1095,8 @@ static void show_content(const char *text, long len, BOOL is_html)
     source = copy;
     source_len = len;
     source_is_html = is_html;
+    source_charset = next_charset;
+    next_charset = TEXT_AUTO;
     /* the sheets fetched for this page (none for built-in and error pages) */
     free(page_css);
     page_css = next_css;
@@ -1492,6 +1513,7 @@ static int fetch_frame(FrameSrc *f, const char *url, int mode, BOOL may_save)
             f->src[resp.body_len] = '\0';
             f->len = resp.body_len;
             f->html = looks_like_html(&resp);
+            f->charset = resp_charset(&resp);
             if (f->html && prefs.use_css) {
                 fetch_stylesheets(resp.body, resp.body_len, f->url, mode);
                 f->css = next_css;
@@ -2236,16 +2258,12 @@ static void go(const char *typed, BOOL add_history, int mode)
             if (!is_text_type(&resp, type, sizeof(type)) && strncmp(type, "image/", 6) == 0 && DataTypesBase) {
                 show_picture_page(url);
             } else if (is_text_type(&resp, type, sizeof(type))) {
-                char ct[100];
-                /* forms send UTF-8 unless the page says it is Latin-1 */
-                page_utf8 = TRUE;
-                if (http_header(&resp, "Content-Type", ct, sizeof(ct)) == 0) {
-                    char *q;
-                    for (q = ct; *q; q++)
-                        if (*q >= 'A' && *q <= 'Z')
-                            *q += 32;
-                    if (strstr(ct, "iso-8859") || strstr(ct, "windows-125") || strstr(ct, "latin"))
-                        page_utf8 = FALSE;
+                /* forms send UTF-8 unless the page is in a one-byte set */
+                next_charset = resp_charset(&resp);
+                {
+                    int cs = next_charset != TEXT_AUTO ? next_charset
+                             : looks_like_html(&resp) ? text_meta_charset(resp.body, resp.body_len) : TEXT_AUTO;
+                    page_utf8 = cs == TEXT_AUTO || cs == TEXT_UTF8;
                 }
                 if (looks_like_html(&resp)) {
                     fetch_frames(resp.body, resp.body_len, url, mode);
