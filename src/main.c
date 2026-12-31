@@ -274,6 +274,7 @@ enum { FETCH_NORMAL, FETCH_HISTORY, FETCH_RELOAD, FETCH_POST };
 
 static BOOL  page_utf8 = TRUE;          /* forms send text as UTF-8 */
 static char *post_data;                 /* body of the POST being sent */
+static char program_path[512];              /* this program, for New Window */
 static long post_data_len = -1;         /* its length if not a C string (multipart) */
 static BOOL post_multipart;
 static int page_mode = FETCH_NORMAL;      /* for the current page's images too */
@@ -1121,6 +1122,9 @@ static const char *builtin_page(const char *url)
             "<dt><b>Options &gt; Network Preferences</b><dd>Proxies. Walkabout opens <tt>https://</tt> "
             "pages itself when AmiSSL 6 is installed; a secure proxy, if you set one, is used instead "
             "(handy on machines without AmiSSL)."
+            "<dt><b>Downloads</b><dd>A file you save is fetched in its own small window, so you can "
+            "go on browsing. Its close gadget cancels it. (Files behind a password, and the replies "
+            "to forms, are still saved in the browser window.)"
             "<dt><b>Animated pictures</b><dd>Animated GIFs play. Options &gt; Animate Images turns "
             "this off, to save time on a slower Amiga (from the next page loaded)."
             "<dt><b>Copying text</b><dd>Drag over words with the mouse to select them (or "
@@ -2161,8 +2165,10 @@ typedef struct {
     BPTR fh;
     char path[512];
     int helper;                         /* >= 0: open it with this helper */
+    BOOL background;                    /* handed to a download process */
 } SaveSink;
 static SaveSink save_sink;
+static BOOL save_is_post;               /* the fetch being saved is a form's POST */
 
 static int save_want(HttpSink *s, const char *url, const char *headers)
 {
@@ -2177,6 +2183,21 @@ static int save_want(HttpSink *s, const char *url, const char *headers)
         temp_path(name, ss->path, sizeof(ss->path));
     } else if (!ask_save_path(ss->force ? "Save Link As" : "Save File As", name, ss->path, sizeof(ss->path))) {
         return -1;
+    }
+    if (kind != KIND_OPEN && program_path[0] && !strchr(url, '"') && !strchr(ss->path, '"') &&
+        strncmp(url, "file:", 5) != 0 && !save_is_post) {
+        /* Saved in the background by another Walkabout process, so
+           browsing can go on. (A page behind a password stays here:
+           the login isn't passed on.) */
+        static Url u;
+        if (url_parse(url, &u) != 0 || !http_has_login(u.host)) {
+            static char cmd[URL_MAX + 1200];
+            snprintf(cmd, sizeof(cmd), "\"%s\" DOWNLOAD \"%s\" \"%s\"", program_path, url, ss->path);
+            if (run_async(cmd)) {
+                ss->background = TRUE;
+                return -1;              /* this fetch stops; that one starts */
+            }
+        }
     }
     ss->fh = Open((CONST_STRPTR)ss->path, MODE_NEWFILE);
     if (!ss->fh) {
@@ -2204,6 +2225,7 @@ static void save_begin(BOOL force)
     save_sink.base.write = save_write;
     save_sink.force = force;
     save_sink.helper = -1;
+    save_is_post = post_data != NULL;
     http_set_sink(&save_sink.base);
 }
 
@@ -2213,6 +2235,13 @@ static BOOL save_end(int rc, HttpResponse *resp, const char *err)
 {
     http_set_sink(NULL);
     snprintf(progress_label, sizeof(progress_label), "Document");
+    if (save_sink.background) {
+        if (rc == 0)
+            http_free(resp);
+        set_status("Saving %s in its own window; you can go on browsing.", save_sink.path);
+        set_progress(0);
+        return TRUE;
+    }
     if (!save_sink.fh)
         return FALSE;
     Close(save_sink.fh);
@@ -2352,7 +2381,6 @@ static BOOL choose_mail_program(void)
 }
 
 /* Start a command in the background, with no window. */
-static char program_path[512];              /* this program, for New Window */
 
 /* File > New Window: another Walkabout, on this page. */
 static void new_window(void)
@@ -4138,6 +4166,142 @@ static void free_tool_images(void)
         }
 }
 
+/* ---- Download mode: "Walkabout DOWNLOAD url file", started by the
+   browser to save a file while you go on browsing ---- */
+
+typedef struct {
+    HttpSink base;
+    BPTR fh;
+} FileSink;
+
+static struct Window *dl_win;
+static char dl_name[64];
+
+static int dl_want(HttpSink *s, const char *url, const char *headers)
+{
+    (void)s; (void)url; (void)headers;
+    return 1;                            /* whatever it is */
+}
+
+static int dl_write(HttpSink *s, const char *data, long len)
+{
+    return Write(((FileSink *)s)->fh, (APTR)data, len) != len;
+}
+
+static void dl_show(long got, long total, const char *what)
+{
+    struct RastPort *rp;
+    char line[120];
+    int w, x0, y0, bw;
+    if (!dl_win)
+        return;
+    x0 = dl_win->BorderLeft + 8;
+    y0 = dl_win->BorderTop + 4;
+    bw = dl_win->Width - dl_win->BorderLeft - dl_win->BorderRight - 16;
+    rp = dl_win->RPort;
+    if (what)
+        snprintf(line, sizeof(line), "%s", what);
+    else if (total > 0)
+        snprintf(line, sizeof(line), "%s: %ld of %ld KB", dl_name, (got + 1023) / 1024, (total + 1023) / 1024);
+    else
+        snprintf(line, sizeof(line), "%s: %ld KB", dl_name, (got + 1023) / 1024);
+    SetAPen(rp, 0);
+    RectFill(rp, x0, y0, x0 + bw, y0 + rp->TxHeight + 1);
+    SetAPen(rp, 1);
+    Move(rp, x0, y0 + rp->TxBaseline + 1);
+    Text(rp, (STRPTR)line, (UWORD)strlen(line));
+    y0 += rp->TxHeight + 6;
+    SetAPen(rp, 1);
+    Move(rp, x0, y0); Draw(rp, x0 + bw, y0); Draw(rp, x0 + bw, y0 + 10);
+    Draw(rp, x0, y0 + 10); Draw(rp, x0, y0);
+    w = total > 0 ? (int)((double)got * (bw - 2) / total) : 0;
+    if (w > bw - 2)
+        w = bw - 2;
+    SetAPen(rp, 3);
+    if (w > 0)
+        RectFill(rp, x0 + 1, y0 + 1, x0 + w, y0 + 9);
+    SetAPen(rp, 0);
+    if (w < bw - 2)
+        RectFill(rp, x0 + 1 + (w > 0 ? w : 0), y0 + 1, x0 + bw - 1, y0 + 9);
+}
+
+/* Progress, and the close gadget as Cancel. */
+static int dl_progress(void *ud, long got, long total)
+{
+    struct IntuiMessage *m;
+    int stop = 0;
+    (void)ud;
+    while (dl_win && (m = (struct IntuiMessage *)GetMsg(dl_win->UserPort)) != NULL) {
+        if (m->Class == IDCMP_CLOSEWINDOW)
+            stop = 1;
+        ReplyMsg((struct Message *)m);
+    }
+    dl_show(got, total, NULL);
+    return stop;
+}
+
+static int download_mode(const char *url, const char *path)
+{
+    static char final_url[URL_MAX], err[300];
+    struct Screen *scr = LockPubScreen(NULL);
+    HttpResponse resp;
+    FileSink fs;
+    int rc;
+
+    snprintf(dl_name, sizeof(dl_name), "%.60s", FilePart((STRPTR)path));
+    if (scr) {
+        static char title[96];
+        snprintf(title, sizeof(title), "Walkabout: saving %.60s", dl_name);
+        dl_win = OpenWindowTags(NULL, WA_Title, (ULONG)title, WA_Width, 380,
+                                WA_Height, scr->WBorTop + scr->Font->ta_YSize + 1 + scr->RastPort.TxHeight + 34,
+                                WA_Left, (scr->Width - 380) / 2, WA_Top, scr->BarHeight + 40,
+                                WA_DragBar, TRUE, WA_DepthGadget, TRUE, WA_CloseGadget, TRUE,
+                                WA_IDCMP, IDCMP_CLOSEWINDOW, WA_PubScreen, (ULONG)scr,
+                                WA_NoCareRefresh, TRUE, WA_Activate, FALSE, TAG_END);
+        UnlockPubScreen(NULL, scr);
+    }
+    memset(&fs, 0, sizeof(fs));
+    if (!(fs.fh = Open((CONST_STRPTR)path, MODE_NEWFILE))) {
+        if (dl_win) {
+            dl_show(0, 0, "The file couldn't be created.");
+            Delay(150);
+        }
+        rc = -1;
+    } else {
+        fs.base.want = dl_want;
+        fs.base.write = dl_write;
+        http_set_sink(&fs.base);
+        dl_show(0, 0, NULL);
+        rc = http_get(url, &resp, final_url, sizeof(final_url), err, sizeof(err), dl_progress, NULL);
+        Close(fs.fh);
+        if (rc == 0 && resp.status < 400) {
+            char msg[120];
+            snprintf(msg, sizeof(msg), "%s: saved, %ld KB.", dl_name, (fs.base.written + 1023) / 1024);
+            dl_show(fs.base.written, fs.base.written, msg);
+            http_free(&resp);
+            Delay(100);                  /* long enough to read */
+        } else {
+            DeleteFile((CONST_STRPTR)path);
+            if (rc == 0)
+                http_free(&resp);
+            if (dl_win) {
+                char msg[160];
+                snprintf(msg, sizeof(msg), rc > 0 ? "Cancelled; the unfinished file was removed." :
+                         "Failed: %.120s", err);
+                dl_show(0, 0, msg);
+                Delay(rc > 0 ? 50 : 200);
+            }
+            rc = rc ? rc : -1;
+        }
+    }
+    if (dl_win)
+        CloseWindow(dl_win);
+    dl_win = NULL;
+    http_close_idle();
+    tls_cleanup();
+    return rc == 0 ? RETURN_OK : RETURN_WARN;
+}
+
 int main(int argc, char **argv)
 {
     int i;
@@ -4182,6 +4346,13 @@ int main(int argc, char **argv)
     }
     load_cookies();
     http_use_cookies(&cookie_jar, prefs.cookies);
+    if (argc == 4 && !strcmp(argv[1], "DOWNLOAD")) {
+        int r = download_mode(argv[2], argv[3]);
+        anim_cleanup();
+        timer_cleanup();
+        close_libs();
+        return r;
+    }
     cache_setup(prefs.mem_cache_kb, prefs.disk_cache_kb, prefs.cache_dir);
     {
         /* Start the Auto Load Images item ticked or not, from the settings. */
