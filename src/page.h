@@ -10,6 +10,7 @@
 
 #include "html.h"
 #include "layout.h"
+#include "prefs.h"
 
 /* The page area: owns the current Doc and its layout, the fonts and the
    colour pens, and draws the visible part into the window. */
@@ -38,7 +39,11 @@ typedef struct {
     int              mslot, mstyle;        /* font/style currently set in mrp */
     Measurer         measurer;
 
+    const Prefs *prefs;                    /* fonts, colours, link style */
+    char     font_key[2 * PREFS_NAME_MAX + 16];   /* fonts currently open */
+
     Doc     *doc;
+    unsigned char *visited;                /* per link: followed before */
     Layout   layout;
     BOOL     stale;                        /* needs a new layout */
     long     top;                          /* scroll position in pixels */
@@ -50,7 +55,14 @@ typedef struct {
     int      nimages;
 } Page;
 
-int   page_init(Page *pg, struct Screen *scr, struct DrawInfo *dri);
+/* Fonts and colours come from prefs, which must stay valid. */
+int   page_init(Page *pg, struct Screen *scr, struct DrawInfo *dri, const Prefs *prefs);
+
+/* Settings changed: reopen fonts if needed and lay out again. */
+void  page_prefs_changed(Page *pg);
+
+/* Show this link in the followed-link colour. */
+void  page_mark_visited(Page *pg, int link);
 void  page_free(Page *pg);
 
 /* Show a new document (the page takes ownership). Scrolls to the top. */

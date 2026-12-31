@@ -11,7 +11,7 @@
    BUTTON_RenderImage. */
 
 #define ICONA_Dummy  (TAG_USER + 0x4242000)
-#define ICONA_Which  (ICONA_Dummy + 1)   /* ICON_BACK ... (see icons_data.h) */
+#define ICONA_Which  (ICONA_Dummy + 1)   /* ICON_BACK ... (icons_data.h); -1 = label only */
 #define ICONA_Label  (ICONA_Dummy + 2)   /* STRPTR shown under the picture */
 #define ICONA_Font   (ICONA_Dummy + 3)   /* struct TextFont * for the label */
 

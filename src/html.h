@@ -62,7 +62,7 @@ typedef struct {
     long nimages, images_cap;
     long base;              /* pool offset of <base href>, or -1 */
     char title[128];
-    unsigned long bgcolor, text_color, link_color;   /* or COLOR_DEFAULT */
+    unsigned long bgcolor, text_color, link_color, vlink_color;   /* or COLOR_DEFAULT */
 } Doc;
 
 /* Parse HTML (any encoding the text module understands). NULL if out of memory. */

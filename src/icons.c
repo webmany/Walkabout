@@ -90,7 +90,8 @@ static ULONG do_draw(Class *cl, Object *o, struct impDraw *msg)
        silhouette as well looks muddy, so keep the colours. */
     (void)ghost;
 
-    draw_pixels(rp, d->which, x + (im->Width - ICON_W) / 2 + shift, y + shift, ghost);
+    if (d->which >= 0)
+        draw_pixels(rp, d->which, x + (im->Width - ICON_W) / 2 + shift, y + shift, ghost);
 
     if (d->label && d->font) {
         struct TextFont *old = rp->Font;
@@ -98,7 +99,8 @@ static ULONG do_draw(Class *cl, Object *o, struct impDraw *msg)
         SetFont(rp, d->font);
         SetDrMd(rp, JAM1);
         SetAPen(rp, dri ? dri->dri_Pens[disabled ? SHADOWPEN : TEXTPEN] : 1);
-        Move(rp, x + (im->Width - tw) / 2 + shift, y + ICON_H + 2 + d->font->tf_Baseline + shift);
+        Move(rp, x + (im->Width - tw) / 2 + shift,
+             y + (d->which >= 0 ? ICON_H + 2 : 1) + d->font->tf_Baseline + shift);
         Text(rp, (STRPTR)d->label, (UWORD)strlen(d->label));
         SetFont(rp, old);
     }
@@ -116,14 +118,19 @@ static ULONG dispatch(Class *cl __asm("a0"), Object *o __asm("a2"), Msg msg __as
             struct Image *im = (struct Image *)obj;
             int lw;
 
-            d->which = (int)GetTagData(ICONA_Which, 0, tags);
-            if (d->which < 0 || d->which >= ICON_COUNT)
-                d->which = 0;
+            d->which = (int)(LONG)GetTagData(ICONA_Which, 0, tags);
+            if (d->which >= ICON_COUNT)
+                d->which = 0;               /* -1: label only, no picture */
             d->label = (const char *)GetTagData(ICONA_Label, 0, tags);
             d->font = (struct TextFont *)GetTagData(ICONA_Font, 0, tags);
             lw = label_width(d);
-            im->Width = (lw > ICON_W ? lw : ICON_W) + 4;
-            im->Height = ICON_H + (d->font && d->label ? 2 + d->font->tf_YSize : 0);
+            if (d->which < 0) {
+                im->Width = lw + 8;
+                im->Height = (d->font ? d->font->tf_YSize : 8) + 2;
+            } else {
+                im->Width = (lw > ICON_W ? lw : ICON_W) + 4;
+                im->Height = ICON_H + (d->font && d->label ? 2 + d->font->tf_YSize : 0);
+            }
         }
         return (ULONG)obj;
     }

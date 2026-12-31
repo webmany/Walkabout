@@ -53,19 +53,23 @@
 #include "boing.h"
 #include "icons.h"
 #include "icons_data.h"
+#include "prefs.h"
+#include "prefswin.h"
 
-#define VERSION_STR "0.3"
+#define VERSION_STR "0.4"
 static const char version_tag[] __attribute__((used)) = "$VER: BoingBrowse " VERSION_STR " (31.12.2026)";
 
 /* Programs started with Run get the Shell's stack (often only 4 KB).
    libnix's startup code moves us onto a stack at least this big. */
 unsigned long __stack = 65536;
 
-#define HOME_URL    "about:home"
 #define URL_MAX     2048
 #define HISTORY_MAX 64
 #define BOING_SIZE  40
 #define LINE_STEP   16       /* pixels per cursor key / scroller arrow */
+#define PREFS_ENV    "ENV:BoingBrowse.prefs"
+#define PREFS_ENVARC "ENVARC:BoingBrowse.prefs"
+#define VISITED_MAX  500
 
 /* Libraries we open ourselves. exec, dos, intuition, graphics, layers and
    utility are opened automatically by libnix. */
@@ -105,7 +109,7 @@ static const struct { const char *label; const char *url; } directory[] = {
 
 enum {
     MID_OPEN = 1, MID_RELOAD, MID_QUIT, MID_SOURCE, MID_BACK, MID_FORWARD, MID_HOME,
-    MID_ABOUT, MID_AUTOIMG, MID_TOOLTEXT, MID_DIR = 100
+    MID_ABOUT, MID_AUTOIMG, MID_PREFS, MID_NETPREFS, MID_SAVEOPTS, MID_DIR = 100
 };
 
 static struct NewMenu menus[] = {
@@ -121,8 +125,12 @@ static struct NewMenu menus[] = {
     { NM_ITEM,  (STRPTR)"Forward",              (STRPTR)"]", 0, 0, (APTR)MID_FORWARD },
     { NM_ITEM,  (STRPTR)"Home",                 (STRPTR)"H", 0, 0, (APTR)MID_HOME },
     { NM_TITLE, (STRPTR)"Options",              NULL, 0, 0, NULL },
-    { NM_ITEM,  (STRPTR)"Show Toolbar Text",    NULL, CHECKIT | MENUTOGGLE, 0, (APTR)MID_TOOLTEXT },
+    { NM_ITEM,  (STRPTR)"General Preferences...", (STRPTR)"P", 0, 0, (APTR)MID_PREFS },
+    { NM_ITEM,  (STRPTR)"Network Preferences...", NULL, 0, 0, (APTR)MID_NETPREFS },
+    { NM_ITEM,  NM_BARLABEL,                    NULL, 0, 0, NULL },
     { NM_ITEM,  (STRPTR)"Auto Load Images",     NULL, CHECKIT | MENUTOGGLE | CHECKED, 0, (APTR)MID_AUTOIMG },
+    { NM_ITEM,  NM_BARLABEL,                    NULL, 0, 0, NULL },
+    { NM_ITEM,  (STRPTR)"Save Options",         NULL, 0, 0, (APTR)MID_SAVEOPTS },
     { NM_TITLE, (STRPTR)"Directory",            NULL, 0, 0, NULL },
     { NM_ITEM,  (STRPTR)"What's New?",          NULL, 0, 0, (APTR)(MID_DIR + 0) },
     { NM_ITEM,  (STRPTR)"Aminet",               NULL, 0, 0, (APTR)(MID_DIR + 1) },
@@ -163,8 +171,9 @@ static char  title_buf[300];
 
 static BOOL  loading, stop_requested, quit_requested;
 static BOOL  loading_images;
-static BOOL  auto_images = TRUE;          /* Options > Auto Load Images */
-static BOOL  toolbar_text = FALSE;        /* Options > Show Toolbar Text */
+static Prefs prefs;                       /* current settings */
+static char *visited[VISITED_MAX];        /* addresses seen this session */
+static int   nvisited, visited_next;
 static struct TextFont *label_font;       /* screen font, for toolbar labels */
 static char  progress_label[40] = "Document";
 
@@ -294,6 +303,90 @@ static void update_nav_buttons(void)
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* Settings file                                                       */
+
+static void load_prefs(void)
+{
+    static const char *const files[] = { PREFS_ENV, PREFS_ENVARC };
+    int i;
+    prefs_defaults(&prefs);
+    for (i = 0; i < 2; i++) {
+        BPTR fh = Open((CONST_STRPTR)files[i], MODE_OLDFILE);
+        if (fh) {
+            static char buf[4096];
+            LONG n = Read(fh, buf, sizeof(buf) - 1);
+            Close(fh);
+            if (n > 0) {
+                buf[n] = '\0';
+                prefs_parse(&prefs, buf, n);
+            }
+            return;
+        }
+    }
+}
+
+static BOOL write_file(const char *name, const char *data, LONG len)
+{
+    BPTR fh = Open((CONST_STRPTR)name, MODE_NEWFILE);
+    LONG n;
+    if (!fh)
+        return FALSE;
+    n = Write(fh, (APTR)data, len);
+    Close(fh);
+    return n == len;
+}
+
+/* Use: ENV: only. Save: ENV: and ENVARC:, so it lasts past a reboot. */
+static BOOL store_prefs(BOOL archive)
+{
+    static char buf[4096];
+    int n = prefs_format(&prefs, buf, sizeof(buf));
+    BOOL ok = write_file(PREFS_ENV, buf, n);
+    if (archive)
+        ok = write_file(PREFS_ENVARC, buf, n) && ok;
+    return ok;
+}
+
+/* ------------------------------------------------------------------ */
+/* Followed links                                                      */
+
+static BOOL is_visited(const char *url)
+{
+    int i;
+    for (i = 0; i < nvisited; i++)
+        if (strcmp(visited[i], url) == 0)
+            return TRUE;
+    return FALSE;
+}
+
+static void visited_add(const char *url)
+{
+    char *copy;
+    if (!url[0] || is_visited(url) || !(copy = strdup(url)))
+        return;
+    if (nvisited < VISITED_MAX) {
+        visited[nvisited++] = copy;
+    } else {                              /* full: replace the oldest */
+        free(visited[visited_next]);
+        visited[visited_next] = copy;
+        visited_next = (visited_next + 1) % VISITED_MAX;
+    }
+}
+
+static BOOL resolve_link(int link, char *out, int outlen);
+
+static void mark_visited_links(void)
+{
+    static char url[URL_MAX];
+    int i;
+    if (!page.doc)
+        return;
+    for (i = 0; i < page.doc->nlinks; i++)
+        if (resolve_link(i, url, sizeof(url)) && is_visited(url))
+            page_mark_visited(&page, i);
+}
+
 /* Resolve an address found on the current page to an absolute one. */
 static BOOL resolve_href(const char *href, char *out, int outlen)
 {
@@ -363,7 +456,8 @@ static const char *builtin_page(const char *url)
             "<p>A web browser for <b>AmigaOS 3.2</b>, built for PiStorm and Emu68 machines.</p>"
             "<p>This version renders HTML: headings, paragraphs, <b>bold</b>, <i>italic</i>, "
             "<tt>fixed width</tt>, lists, rules, simple tables and links you can click. "
-            "Pictures load after the text. Secure <tt>https://</tt> pages (through AmiSSL) are on the way.</p>"
+            "Pictures load after the text. Secure <tt>https://</tt> pages work through a secure proxy "
+            "(Options &gt; Network Preferences); built-in AmiSSL support is on the way.</p>"
             "<p>Type an address in the Location bar and press Return, or try one of these "
             "sites made for vintage computers:</p>"
             "<ul>"
@@ -377,6 +471,15 @@ static const char *builtin_page(const char *url)
         return
             "<title>What's New</title>"
             "<h1>What's New in BoingBrowse</h1>"
+            "<h3>0.4</h3><ul>"
+            "<li>Preferences, like Netscape's: toolbar as pictures, text or both; start page and "
+            "home page; underlined links; fonts and sizes; text, background, link and followed-link "
+            "colours; always use my colours; auto load images; HTTP and secure proxies"
+            "<li>Settings are kept in ENV:BoingBrowse.prefs (Use) and ENVARC: (Save)"
+            "<li>Helvetica is the default font: much easier to read than Times on Amiga screens"
+            "<li>Links you have followed this session show in their own colour"
+            "<li><tt>https://</tt> pages through a secure proxy such as WebOne or Squid"
+            "</ul>"
             "<h3>0.3</h3><ul>"
             "<li>Pictures: GIF, JPEG, PNG and anything else your datatypes understand, "
             "loaded after the page text, with transparency and scaling"
@@ -414,7 +517,10 @@ static const char *builtin_page(const char *url)
             "<dt><b>Images</b><dd>Load the page's pictures, if Options &gt; Auto Load Images is off "
             "or some failed."
             "<dt><b>View &gt; Document Source</b><dd>Show the HTML of the page."
-            "<dt><b>Options &gt; Show Toolbar Text</b><dd>Put labels under the toolbar icons."
+            "<dt><b>Options &gt; General Preferences</b><dd>Toolbar style, home page, fonts, colours "
+            "and images. Use tries the settings; Save keeps them after a reboot."
+            "<dt><b>Options &gt; Network Preferences</b><dd>Proxies. A secure proxy lets BoingBrowse "
+            "open <tt>https://</tt> pages until AmiSSL support arrives."
             "</dl>"
             "<p>Keys in the page: cursor up and down scroll, Space pages down, "
             "Backspace pages up.</p>"
@@ -435,6 +541,7 @@ static void build_page(void)
     doc = (source_is_html && !show_source) ? doc_from_html(source, source_len)
                                            : doc_from_text(source, source_len);
     page_set_doc(&page, doc);
+    mark_visited_links();
     refresh_page();
 }
 
@@ -561,6 +668,7 @@ static void go(const char *typed, BOOL add_history)
     builtin = builtin_page(url);
     if (builtin) {
         snprintf(current_url, sizeof(current_url), "%s", url);
+        visited_add(url);
         show_content(builtin, (long)strlen(builtin), TRUE);
         set_status("Document: Done.", NULL);
         set_progress(0);
@@ -598,6 +706,8 @@ static void go(const char *typed, BOOL add_history)
             char type[100];
             /* The base for relative links must be known before rendering. */
             snprintf(current_url, sizeof(current_url), "%s", url);
+            visited_add(typed);
+            visited_add(url);
             if (is_text_type(&resp, type, sizeof(type))) {
                 show_content(resp.body, resp.body_len, looks_like_html(&resp));
             } else {
@@ -633,7 +743,7 @@ static void go(const char *typed, BOOL add_history)
     if (add_history)
         history_push(current_url);
     update_nav_buttons();
-    if (auto_images)
+    if (prefs.auto_images)
         load_images();
 }
 
@@ -690,8 +800,9 @@ static void load_images(void)
             continue;
         done++;
         src = doc_image_src(page.doc, i);
-        if (!src || !resolve_href(src, url, sizeof(url)) || strncmp(url, "http://", 7) != 0) {
-            page_image_failed(&page, i);      /* https and data: aren't supported yet */
+        if (!src || !resolve_href(src, url, sizeof(url)) ||
+            (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0)) {
+            page_image_failed(&page, i);      /* data: and others aren't supported yet */
             continue;
         }
         urls[i] = strdup(url);
@@ -754,7 +865,7 @@ static void rebuild(void)
 {
     build_page();
     update_nav_buttons();
-    if (auto_images && !show_source)
+    if (prefs.auto_images && !show_source)
         load_images();
 }
 
@@ -830,20 +941,17 @@ static ULONG idcmp_hook_func(struct Hook *hook __asm("a0"),
 static Object *make_tool_image(unsigned i)
 {
     return NewObject(icons_class(), NULL,
-                     ICONA_Which, tools[i].icon,
-                     ICONA_Label, toolbar_text ? tools[i].label : NULL,
+                     ICONA_Which, prefs.toolbar == TB_TEXT ? -1 : tools[i].icon,
+                     ICONA_Label, prefs.toolbar == TB_PICTURES ? NULL : tools[i].label,
                      ICONA_Font, label_font,
                      TAG_END);
 }
 
-/* Options > Show Toolbar Text: swap the pictures and let the window
-   work out its new layout. */
-static void set_toolbar_text(BOOL on)
+/* Show toolbar as Pictures / Text / both: swap the button images and let
+   the window work out its new layout. */
+static void rebuild_toolbar(void)
 {
     unsigned i;
-    if (on == toolbar_text)
-        return;
-    toolbar_text = on;
     for (i = 0; i < NTOOLS; i++) {
         Object *img = make_tool_image(i), *old = tool_img[i];
         if (!img)
@@ -919,7 +1027,7 @@ static Object *make_window(struct Screen *scr)
                         GA_RelVerify, TRUE,
                         GA_TabCycle, TRUE,
                         STRINGA_MaxChars, URL_MAX - 1,
-                        STRINGA_TextVal, HOME_URL,
+                        STRINGA_TextVal, "",
                     End,
                     CHILD_Label, LabelObject, LABEL_Text, "_Location:", End,
                 End,
@@ -1008,6 +1116,48 @@ static void activate_location(void)
     ActivateGadget((struct Gadget *)url_gad, win, NULL);
 }
 
+/* Tick or untick a menu item. */
+static void set_menu_check(ULONG id, BOOL on)
+{
+    struct Menu *m;
+    struct MenuItem *it;
+    if (!win || !win->MenuStrip)
+        return;
+    for (m = win->MenuStrip; m; m = m->NextMenu)
+        for (it = m->FirstItem; it; it = it->NextItem)
+            if ((ULONG)GTMENUITEM_USERDATA(it) == id) {
+                ClearMenuStrip(win);
+                if (on)
+                    it->Flags |= CHECKED;
+                else
+                    it->Flags &= ~CHECKED;
+                ResetMenuStrip(win, win->MenuStrip);
+                return;
+            }
+}
+
+static void open_prefs(int tab)
+{
+    const char *why = NULL;
+    if (prefswin_open(win->WScreen, &prefs, tab, &why) != 0)
+        set_status("%s", why);
+}
+
+/* New settings from the Preferences window. */
+static void apply_prefs(const Prefs *np, BOOL save)
+{
+    Prefs old = prefs;
+    prefs = *np;
+    if (!store_prefs(save) && save)
+        set_status("Couldn't save the settings to ENVARC:.", NULL);
+    set_menu_check(MID_AUTOIMG, prefs.auto_images);
+    if (old.toolbar != prefs.toolbar)
+        rebuild_toolbar();
+    page_prefs_changed(&page);
+    refresh_page();
+    update_nav_buttons();
+}
+
 static void handle_menu(UWORD code)
 {
     while (code != MENUNULL && win) {
@@ -1031,11 +1181,13 @@ static void handle_menu(UWORD code)
             break;
         case MID_BACK:    navigate_history(-1); break;
         case MID_FORWARD: navigate_history(1); break;
-        case MID_HOME:    navigate(HOME_URL, TRUE); break;
+        case MID_HOME:    navigate(prefs.home, TRUE); break;
         case MID_ABOUT:   navigate("about:new", TRUE); break;
-        case MID_AUTOIMG: auto_images = (item->Flags & CHECKED) != 0; break;
-        case MID_TOOLTEXT:
-            set_toolbar_text((item->Flags & CHECKED) != 0);
+        case MID_AUTOIMG: prefs.auto_images = (item->Flags & CHECKED) != 0; break;
+        case MID_PREFS:    open_prefs(PTAB_APPEARANCE); break;
+        case MID_NETPREFS: open_prefs(PTAB_NETWORK); break;
+        case MID_SAVEOPTS:
+            set_status(store_prefs(TRUE) ? "Options saved." : "Couldn't save the options to ENVARC:.", NULL);
             break;
         default:
             if (id >= MID_DIR && id < MID_DIR + NDIR)
@@ -1063,7 +1215,7 @@ static void handle_input(ULONG result, UWORD code)
             break;
         case GID_BACK:    navigate_history(-1); break;
         case GID_FORWARD: navigate_history(1); break;
-        case GID_HOME:    navigate(HOME_URL, TRUE); break;
+        case GID_HOME:    navigate(prefs.home, TRUE); break;
         case GID_RELOAD:  navigate(current_url, FALSE); break;
         case GID_OPEN:    activate_location(); break;
         case GID_STOP:    stop_requested = TRUE; break;
@@ -1120,9 +1272,18 @@ static void event_loop(void)
     GetAttr(WINDOW_SigMask, win_obj, &sigmask);
 
     while (!quit_requested) {
-        sigs = Wait(sigmask | SIGBREAKF_CTRL_C);
+        ULONG psig = prefswin_sigmask();
+        sigs = Wait(sigmask | psig | SIGBREAKF_CTRL_C);
         if (sigs & SIGBREAKF_CTRL_C)
             break;
+
+        if (psig && (sigs & psig)) {
+            Prefs np;
+            switch (prefswin_handle(&np)) {
+            case PW_SAVE: apply_prefs(&np, TRUE); break;
+            case PW_USE:  apply_prefs(&np, FALSE); break;
+            }
+        }
 
         while (!quit_requested && (result = RA_HandleInput(win_obj, &code)) != WMHI_LASTMSG) {
             handle_input(result, code);
@@ -1196,6 +1357,20 @@ int main(int argc, char **argv)
 
     idcmp_hook.h_Entry = (void *)idcmp_hook_func;
 
+    load_prefs();
+    http_use_prefs(&prefs);
+    {
+        /* Start the Auto Load Images item ticked or not, from the settings. */
+        struct NewMenu *nm;
+        for (nm = menus; nm->nm_Type != NM_END; nm++)
+            if ((ULONG)nm->nm_UserData == MID_AUTOIMG) {
+                if (prefs.auto_images)
+                    nm->nm_Flags |= CHECKED;
+                else
+                    nm->nm_Flags &= ~CHECKED;
+            }
+    }
+
     scr = LockPubScreen(NULL);
     if (!scr) {
         close_libs();
@@ -1222,11 +1397,11 @@ int main(int argc, char **argv)
     UnlockPubScreen(NULL, scr);           /* the open window keeps the screen */
 
     dri = GetScreenDrawInfo(win->WScreen);
-    page_ok = page_init(&page, win->WScreen, dri) == 0;
+    page_ok = page_init(&page, win->WScreen, dri, &prefs) == 0;
     boing_ok = boing_init(&boing, win->WScreen, BOING_SIZE, dri->dri_Pens[BACKGROUNDPEN]) == 0;
     draw_boing(FALSE);
 
-    go(argc > 1 ? argv[1] : HOME_URL, TRUE);
+    go(argc > 1 ? argv[1] : prefs.start == START_BLANK ? "about:blank" : prefs.home, TRUE);
     process_pending();
     if (!SocketBase)
         set_status("No TCP/IP stack found. Only built-in pages will work.", NULL);
@@ -1242,7 +1417,10 @@ int main(int argc, char **argv)
     DisposeObject(win_obj);               /* closes the window and frees the gadgets */
     free_tool_images();
     icons_free();
+    prefswin_close();
     free(source);
+    for (i = 0; i < nvisited; i++)
+        free(visited[i]);
     for (i = 0; i < hist_count; i++)
         free(history[i]);
     close_libs();

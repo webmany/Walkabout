@@ -835,6 +835,7 @@ static const char *handle_tag(Parser *p, const char *name, int closing,
         if (get_attr(a, alen, "bgcolor", v, sizeof(v))) d->bgcolor = html_parse_color(v);
         if (get_attr(a, alen, "text", v, sizeof(v)))    d->text_color = html_parse_color(v);
         if (get_attr(a, alen, "link", v, sizeof(v)))    d->link_color = html_parse_color(v);
+        if (get_attr(a, alen, "vlink", v, sizeof(v)))   d->vlink_color = html_parse_color(v);
     } else if (name_is(name, "base") && !closing) {
         if (get_attr(a, alen, "href", v, sizeof(v)))
             p->doc->base = pool_add(p, v, (long)strlen(v));
@@ -857,7 +858,7 @@ static Doc *new_doc(void)
     if (!d)
         return NULL;
     d->base = -1;
-    d->bgcolor = d->text_color = d->link_color = COLOR_DEFAULT;
+    d->bgcolor = d->text_color = d->link_color = d->vlink_color = COLOR_DEFAULT;
     return d;
 }
 

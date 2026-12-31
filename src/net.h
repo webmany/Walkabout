@@ -23,6 +23,10 @@ int  http_get(const char *url, HttpResponse *resp,
 
 void http_free(HttpResponse *resp);
 
+/* Proxy settings to use from now on (NULL: none). The pointer is kept. */
+struct Prefs;
+void http_use_prefs(const struct Prefs *prefs);
+
 /* Find a header value (case-insensitive name). Copies it into out. */
 int  http_header(const HttpResponse *resp, const char *name, char *out, int outlen);
 

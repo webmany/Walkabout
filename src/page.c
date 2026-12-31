@@ -28,18 +28,7 @@ extern struct Library *DataTypesBase;   /* likewise */
 /* Biggest picture we are willing to keep, in pixels (about 3 MB at 8 bits). */
 #define MAX_IMAGE_PIXELS (1600L * 1200L)
 
-/* Netscape 3's defaults were a Times-like proportional font and a Courier-like
-   fixed one; both come with AmigaOS. Index: [fixed][size class]. */
-static const struct { const char *name; UWORD size; } font_spec[2][SZ_COUNT] = {
-    { { "times.font", 13 }, { "times.font", 24 }, { "times.font", 18 },
-      { "times.font", 15 }, { "times.font", 11 } },
-    { { "courier.font", 13 }, { "courier.font", 24 }, { "courier.font", 18 },
-      { "courier.font", 15 }, { "courier.font", 11 } },
-};
-
 #define DEFAULT_BG    0xFFFFFFUL
-#define DEFAULT_TEXT  0x000000UL
-#define DEFAULT_LINK  0x0000EEUL
 
 /* ------------------------------------------------------------------ */
 /* Measuring (used by the layout engine)                               */
@@ -143,15 +132,43 @@ static void release_pens(Page *pg)
 
 /* ------------------------------------------------------------------ */
 
-int page_init(Page *pg, struct Screen *scr, struct DrawInfo *dri)
+/* "helvetica" -> "helvetica.font" */
+static void font_file(char *out, int outlen, const char *name)
 {
-    int fixed, size;
+    int n = (int)strlen(name);
+    if (n > 5 && strcmp(name + n - 5, ".font") == 0)
+        snprintf(out, (size_t)outlen, "%s", name);
+    else
+        snprintf(out, (size_t)outlen, "%s.font", name);
+}
 
-    memset(pg, 0, sizeof(*pg));
-    pg->screen = scr;
-    pg->dri = dri;
-    InitRastPort(&pg->mrp);
+/* Size class -> steps from the chosen size (headings bigger, small smaller). */
+static const int size_steps[SZ_COUNT] = { 0, 3, 2, 1, -1 };
+
+static void close_fonts(Page *pg)
+{
+    int i;
+    for (i = 0; i < FONT_SLOTS; i++)
+        if (pg->opened[i] && pg->fonts[i])
+            CloseFont(pg->fonts[i]);
+    memset(pg->fonts, 0, sizeof(pg->fonts));
+    memset(pg->opened, 0, sizeof(pg->opened));
     pg->mslot = -1;
+    SetFont(&pg->mrp, pg->dri->dri_Font);
+}
+
+static void open_fonts(Page *pg)
+{
+    char names[2][PREFS_NAME_MAX + 8];
+    int base[2], fixed, size;
+    const Prefs *pr = pg->prefs;
+
+    font_file(names[0], sizeof(names[0]), pr->font[0] ? pr->font : "helvetica");
+    font_file(names[1], sizeof(names[1]), pr->fixed_font[0] ? pr->fixed_font : "courier");
+    base[0] = pr->font_size;
+    base[1] = pr->fixed_size;
+    snprintf(pg->font_key, sizeof(pg->font_key), "%s/%d/%s/%d", pr->font, pr->font_size,
+             pr->fixed_font, pr->fixed_size);
 
     for (fixed = 0; fixed < 2; fixed++) {
         for (size = 0; size < SZ_COUNT; size++) {
@@ -159,8 +176,8 @@ int page_init(Page *pg, struct Screen *scr, struct DrawInfo *dri)
             struct TextAttr ta;
             struct TextFont *f = NULL;
 
-            ta.ta_Name = (STRPTR)font_spec[fixed][size].name;
-            ta.ta_YSize = font_spec[fixed][size].size;
+            ta.ta_Name = (STRPTR)names[fixed];
+            ta.ta_YSize = (UWORD)prefs_size_step(base[fixed], size_steps[size]);
             ta.ta_Style = FS_NORMAL;
             ta.ta_Flags = 0;
             if (DiskfontBase)
@@ -170,11 +187,22 @@ int page_init(Page *pg, struct Screen *scr, struct DrawInfo *dri)
                 pg->opened[slot] = TRUE;
             } else {
                 /* Fall back to the screen's font. */
-                pg->fonts[slot] = dri->dri_Font;
+                pg->fonts[slot] = pg->dri->dri_Font;
                 pg->opened[slot] = FALSE;
             }
         }
     }
+}
+
+int page_init(Page *pg, struct Screen *scr, struct DrawInfo *dri, const Prefs *prefs)
+{
+    memset(pg, 0, sizeof(*pg));
+    pg->screen = scr;
+    pg->dri = dri;
+    pg->prefs = prefs;
+    InitRastPort(&pg->mrp);
+    pg->mslot = -1;
+    open_fonts(pg);
     pg->measurer.text_width = measure_width;
     pg->measurer.metrics = measure_metrics;
     pg->measurer.image_size = measure_image;
@@ -235,16 +263,33 @@ static void alloc_images(Page *pg)
 
 void page_free(Page *pg)
 {
-    int i;
     free_images(pg);
     release_pens(pg);
     doc_free(pg->doc);
     pg->doc = NULL;
+    free(pg->visited);
+    pg->visited = NULL;
     layout_free(&pg->layout);
-    for (i = 0; i < FONT_SLOTS; i++)
-        if (pg->opened[i] && pg->fonts[i])
-            CloseFont(pg->fonts[i]);
-    memset(pg->fonts, 0, sizeof(pg->fonts));
+    close_fonts(pg);
+}
+
+void page_prefs_changed(Page *pg)
+{
+    char key[sizeof(pg->font_key)];
+    const Prefs *pr = pg->prefs;
+    snprintf(key, sizeof(key), "%s/%d/%s/%d", pr->font, pr->font_size, pr->fixed_font, pr->fixed_size);
+    if (strcmp(key, pg->font_key) != 0) {
+        close_fonts(pg);
+        open_fonts(pg);
+    }
+    release_pens(pg);
+    pg->stale = TRUE;
+}
+
+void page_mark_visited(Page *pg, int link)
+{
+    if (pg->visited && pg->doc && link >= 0 && link < pg->doc->nlinks)
+        pg->visited[link] = 1;
 }
 
 void page_set_doc(Page *pg, Doc *doc)
@@ -253,6 +298,8 @@ void page_set_doc(Page *pg, Doc *doc)
     release_pens(pg);
     doc_free(pg->doc);
     pg->doc = doc;
+    free(pg->visited);
+    pg->visited = doc && doc->nlinks ? calloc((size_t)doc->nlinks, 1) : NULL;
     alloc_images(pg);
     pg->top = 0;
     pg->stale = TRUE;
@@ -426,7 +473,9 @@ static void draw_page(Page *pg, struct Window *win, const struct IBox *box, int 
     struct Region *region, *old;
     struct Rectangle r;
     Doc *doc = pg->doc;
-    LONG bg, text_pen, link_pen, shine, shadow;
+    LONG bg, text_pen, link_pen, vlink_pen, shine, shadow;
+    const Prefs *pr = pg->prefs;
+    BOOL mine = pr->always_my_colors || !doc;
     long i, bottom = pg->top + box->Height;
     int cur_slot = -1, cur_style = -1;
 
@@ -443,9 +492,10 @@ static void draw_page(Page *pg, struct Window *win, const struct IBox *box, int 
     OrRectRegion(region, &r);
     old = InstallClipRegion(win->WLayer, region);
 
-    bg = pen_for(pg, doc && doc->bgcolor != COLOR_DEFAULT ? doc->bgcolor : DEFAULT_BG);
-    text_pen = pen_for(pg, doc && doc->text_color != COLOR_DEFAULT ? doc->text_color : DEFAULT_TEXT);
-    link_pen = pen_for(pg, doc && doc->link_color != COLOR_DEFAULT ? doc->link_color : DEFAULT_LINK);
+    bg = pen_for(pg, !mine && doc->bgcolor != COLOR_DEFAULT ? doc->bgcolor : pr->bg_color);
+    text_pen = pen_for(pg, !mine && doc->text_color != COLOR_DEFAULT ? doc->text_color : pr->text_color);
+    link_pen = pen_for(pg, !mine && doc->link_color != COLOR_DEFAULT ? doc->link_color : pr->link_color);
+    vlink_pen = pen_for(pg, !mine && doc->vlink_color != COLOR_DEFAULT ? doc->vlink_color : pr->followed_color);
     shine = pg->dri->dri_Pens[SHINEPEN];
     shadow = pg->dri->dri_Pens[SHADOWPEN];
 
@@ -465,7 +515,8 @@ static void draw_page(Page *pg, struct Window *win, const struct IBox *box, int 
             int baseline = top + f->baseline;
             int slot = layout_font_slot(it);
             int style = it->style & ~ST_UNDERLINE;     /* underlines drawn by hand */
-            BOOL underline = (it->style & ST_UNDERLINE) || it->link >= 0;
+            BOOL underline = (it->style & ST_UNDERLINE) || (it->link >= 0 && pr->underline_links);
+            LONG lpen = it->link >= 0 && pg->visited && pg->visited[it->link] ? vlink_pen : link_pen;
             LONG pen;
             int iw, ih, ib;
 
@@ -477,8 +528,8 @@ static void draw_page(Page *pg, struct Window *win, const struct IBox *box, int 
                 if (it->image != only_image && pi->share != only_image)
                     continue;
             }
-            pen = it->color != COLOR_DEFAULT ? pen_for(pg, it->color)
-                : it->link >= 0 ? link_pen : text_pen;
+            pen = it->color != COLOR_DEFAULT && !pr->always_my_colors ? pen_for(pg, it->color)
+                : it->link >= 0 ? lpen : text_pen;
 
             switch (it->type) {
             case IT_IMAGE:
@@ -525,7 +576,7 @@ static void draw_page(Page *pg, struct Window *win, const struct IBox *box, int 
                         const Frag *n = &pg->layout.frags[i + 1];
                         const DocItem *nit = &doc->items[n->item];
                         if (n->top == f->top && nit->type == IT_TEXT &&
-                            ((it->link >= 0 && nit->link == it->link) ||
+                            ((it->link >= 0 && nit->link == it->link && pr->underline_links) ||
                              (it->link < 0 && (nit->style & ST_UNDERLINE) && nit->link < 0)))
                             x1 = box->Left + n->x - 1;
                     }
@@ -715,7 +766,8 @@ int page_image_decode(Page *pg, int image, const void *data, long len)
 
     /* A transparent colour becomes the page background: we have no
        background pictures yet, so this looks the same as a real mask. */
-    bg = pg->doc->bgcolor != COLOR_DEFAULT ? pg->doc->bgcolor : DEFAULT_BG;
+    bg = pg->doc->bgcolor != COLOR_DEFAULT && !pg->prefs->always_my_colors ? pg->doc->bgcolor
+                                                                            : pg->prefs->bg_color;
     if (bmh->bmh_Masking == mskHasTransparentColor && cregs && bmh->bmh_Transparent < ncolors) {
         ULONG *c = cregs + 3 * bmh->bmh_Transparent;
         c[0] = ((bg >> 16) & 0xFF) * 0x01010101UL;

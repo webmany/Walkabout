@@ -1,4 +1,6 @@
-/* Plain HTTP/1.0 over bsdsocket.library. HTTPS (AmiSSL) comes later. */
+/* Plain HTTP/1.0 over bsdsocket.library, directly or through a proxy.
+   HTTPS works only through a "secure proxy" that fetches it for us;
+   AmiSSL comes later. */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,13 +16,40 @@
 
 #include "net.h"
 #include "url.h"
+#include "prefs.h"
 
-#define USER_AGENT     "BoingBrowse/0.1 (AmigaOS 3.2; 68k)"
+#define USER_AGENT     "BoingBrowse/0.3 (AmigaOS 3.2; 68k)"
 #define MAX_REDIRECTS  5
 #define MAX_RESPONSE   (16L * 1024 * 1024)
 #define RECV_CHUNK     8192
 
 extern struct Library *SocketBase;     /* opened in main.c */
+
+static const Prefs *net_prefs;
+
+void http_use_prefs(const struct Prefs *prefs)
+{
+    net_prefs = prefs;
+}
+
+/* The proxy for this address, if any. */
+static int proxy_for(const Url *u, const char **host, int *port)
+{
+    const Prefs *p = net_prefs;
+    if (!p || prefs_bypass_proxy(p, u->host))
+        return 0;
+    if (strcmp(u->scheme, "https") == 0 && p->secure_proxy[0]) {
+        *host = p->secure_proxy;
+        *port = p->secure_proxy_port;
+        return 1;
+    }
+    if (strcmp(u->scheme, "http") == 0 && p->http_proxy[0]) {
+        *host = p->http_proxy;
+        *port = p->http_proxy_port;
+        return 1;
+    }
+    return 0;
+}
 
 static int ci_prefix(const char *s, const char *prefix)
 {
@@ -96,8 +125,12 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
 {
     struct hostent *he;
     struct sockaddr_in sa;
-    static char req[URL_PATH_MAX + URL_HOST_MAX + 256];
+    static char req[2 * URL_PATH_MAX + 2 * URL_HOST_MAX + 256];
     static char host[URL_HOST_MAX + 8];
+    static char target[URL_PATH_MAX + URL_HOST_MAX + 32];
+    const char *conn_host = u->host, *proxy_host = NULL;
+    int conn_port = u->port, proxy_port = 0;
+    int via_proxy = proxy_for(u, &proxy_host, &proxy_port);
     char *buf;
     long s, len = 0, cap = 64 * 1024, body_at = -1, total = -1;
     int reqlen;
@@ -109,9 +142,18 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
         return -1;
     }
 
-    he = gethostbyname((STRPTR)u->host);
+    if (via_proxy) {
+        conn_host = proxy_host;
+        conn_port = proxy_port;
+        url_format(u, target, sizeof(target));      /* proxies take the full address */
+    } else {
+        snprintf(target, sizeof(target), "%s", u->path);
+    }
+
+    he = gethostbyname((STRPTR)conn_host);
     if (!he) {
-        snprintf(err, (size_t)errlen, "Can't find the server \"%s\".", u->host);
+        snprintf(err, (size_t)errlen, via_proxy ? "Can't find the proxy server \"%s\"."
+                                                : "Can't find the server \"%s\".", conn_host);
         return -1;
     }
 
@@ -124,16 +166,17 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
     memset(&sa, 0, sizeof(sa));
     sa.sin_len = sizeof(sa);
     sa.sin_family = AF_INET;
-    sa.sin_port = htons(u->port);
+    sa.sin_port = htons(conn_port);
     memcpy(&sa.sin_addr, he->h_addr, (size_t)he->h_length);
 
     if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
         CloseSocket(s);
-        snprintf(err, (size_t)errlen, "Can't connect to %s port %u.", u->host, (unsigned)u->port);
+        snprintf(err, (size_t)errlen, via_proxy ? "Can't connect to the proxy %s port %u."
+                                                : "Can't connect to %s port %u.", conn_host, (unsigned)conn_port);
         return -1;
     }
 
-    if (u->port == 80)
+    if (u->port == (strcmp(u->scheme, "https") == 0 ? 443 : 80))
         snprintf(host, sizeof(host), "%s", u->host);
     else
         snprintf(host, sizeof(host), "%s:%u", u->host, (unsigned)u->port);
@@ -146,7 +189,7 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
                       "Accept-Charset: utf-8, iso-8859-1;q=0.8\r\n"
                       "Connection: close\r\n"
                       "\r\n",
-                      u->path, host);
+                      target, host);
 
     if (send_all(s, req, reqlen) < 0) {
         CloseSocket(s);
@@ -256,10 +299,13 @@ int http_get(const char *url, HttpResponse *resp,
     }
 
     for (redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
-        if (strcmp(u.scheme, "http") != 0) {
+        const char *ph;
+        int pp;
+        if (strcmp(u.scheme, "http") != 0 && !(strcmp(u.scheme, "https") == 0 && proxy_for(&u, &ph, &pp))) {
             url_format(&u, final_url, final_len);
             if (strcmp(u.scheme, "https") == 0)
-                snprintf(err, (size_t)errlen, "Secure (https://) pages aren't supported yet. That needs AmiSSL, which is coming in a later version.");
+                snprintf(err, (size_t)errlen, "Secure (https://) pages need AmiSSL, which is coming in a later version. "
+                         "Until then, a secure proxy (Options > Preferences > Network) can fetch them.");
             else
                 snprintf(err, (size_t)errlen, "BoingBrowse can't open %s:// addresses.", u.scheme);
             return -1;

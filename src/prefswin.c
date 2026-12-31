@@ -1,0 +1,482 @@
+#include <stdio.h>
+#include <string.h>
+
+#include <exec/types.h>
+#include <exec/lists.h>
+#include <intuition/intuition.h>
+#include <intuition/gadgetclass.h>
+#include <graphics/text.h>
+
+#include <proto/exec.h>
+#include <proto/intuition.h>
+#include <proto/utility.h>
+
+#include <classes/window.h>
+#include <gadgets/layout.h>
+#include <gadgets/button.h>
+#include <gadgets/string.h>
+#include <gadgets/space.h>
+#include <gadgets/clicktab.h>
+#include <gadgets/chooser.h>
+#include <gadgets/checkbox.h>
+#include <gadgets/getfont.h>
+#include <gadgets/getcolor.h>
+#include <gadgets/integer.h>
+#include <images/label.h>
+
+#include <proto/window.h>
+#include <proto/layout.h>
+#include <proto/button.h>
+#include <proto/string.h>
+#include <proto/space.h>
+#include <proto/clicktab.h>
+#include <proto/chooser.h>
+#include <proto/checkbox.h>
+#include <proto/getfont.h>
+#include <proto/getcolor.h>
+#include <proto/integer.h>
+#include <proto/label.h>
+
+#include <reaction/reaction_macros.h>
+#include <clib/alib_protos.h>
+
+#include "prefswin.h"
+
+/* Gadget classes only this window uses; opened when it first opens. */
+struct Library *ClickTabBase, *ChooserBase, *CheckBoxBase, *GetFontBase,
+               *GetColorBase, *IntegerBase;
+
+enum {
+    G_TABS = 1, G_TOOLBAR, G_START, G_HOME, G_UNDERLINE,
+    G_FONT, G_FIXED,
+    G_TEXT, G_BG, G_LINK, G_FOLLOWED, G_MYCOLOURS,
+    G_AUTOIMG,
+    G_HTTP, G_HTTPPORT, G_SECURE, G_SECUREPORT, G_NOPROXY,
+    G_SAVE, G_USE, G_CANCEL, G_COUNT
+};
+
+static Object *win_obj, *gad[G_COUNT];
+static struct Window *win;
+static struct List tab_list;
+static BOOL libs_ok;
+static Prefs edit;                       /* settings being edited */
+static struct TextAttr font_ta[2];
+static char font_name[2][PREFS_NAME_MAX + 8];
+
+static STRPTR toolbar_labels[] = { (STRPTR)"Pictures", (STRPTR)"Text", (STRPTR)"Pictures and Text", NULL };
+static STRPTR start_labels[] = { (STRPTR)"Home page", (STRPTR)"Blank page", NULL };
+static const char *tab_names[] = { "Appearance", "Fonts", "Colours", "Images", "Network" };
+#define NTABS 5
+
+static BOOL open_libs(void)
+{
+    if (libs_ok)
+        return TRUE;
+    ClickTabBase = OpenLibrary((CONST_STRPTR)"gadgets/clicktab.gadget", 44);
+    ChooserBase  = OpenLibrary((CONST_STRPTR)"gadgets/chooser.gadget", 45);
+    CheckBoxBase = OpenLibrary((CONST_STRPTR)"gadgets/checkbox.gadget", 44);
+    GetFontBase  = OpenLibrary((CONST_STRPTR)"gadgets/getfont.gadget", 44);
+    GetColorBase = OpenLibrary((CONST_STRPTR)"gadgets/getcolor.gadget", 44);
+    IntegerBase  = OpenLibrary((CONST_STRPTR)"gadgets/integer.gadget", 44);
+    libs_ok = ClickTabBase && ChooserBase && CheckBoxBase && GetFontBase && GetColorBase && IntegerBase;
+    return libs_ok;
+}
+
+/* Called from main.c's close_libs() via prefswin_close() at exit. */
+static void close_libs(void)
+{
+    if (IntegerBase)  CloseLibrary(IntegerBase);
+    if (GetColorBase) CloseLibrary(GetColorBase);
+    if (GetFontBase)  CloseLibrary(GetFontBase);
+    if (CheckBoxBase) CloseLibrary(CheckBoxBase);
+    if (ChooserBase)  CloseLibrary(ChooserBase);
+    if (ClickTabBase) CloseLibrary(ClickTabBase);
+    IntegerBase = GetColorBase = GetFontBase = CheckBoxBase = ChooserBase = ClickTabBase = NULL;
+    libs_ok = FALSE;
+}
+
+static void free_tabs(void)
+{
+    struct Node *n;
+    while ((n = RemHead(&tab_list)) != NULL)
+        FreeClickTabNode(n);
+}
+
+static BOOL make_tabs(void)
+{
+    int i;
+    NewList(&tab_list);
+    for (i = 0; i < NTABS; i++) {
+        struct Node *n = AllocClickTabNode(TNA_Text, (ULONG)tab_names[i], TNA_Number, (ULONG)i, TAG_END);
+        if (!n) {
+            free_tabs();
+            return FALSE;
+        }
+        AddTail(&tab_list, n);
+    }
+    return TRUE;
+}
+
+/* "helvetica" -> "helvetica.font" in a TextAttr the getfont gadget shows. */
+static struct TextAttr *font_attr(int which, const char *name, int size)
+{
+    int n = (int)strlen(name);
+    if (n > 5 && strcmp(name + n - 5, ".font") == 0)
+        snprintf(font_name[which], sizeof(font_name[which]), "%s", name);
+    else
+        snprintf(font_name[which], sizeof(font_name[which]), "%s.font", name);
+    font_ta[which].ta_Name = (STRPTR)font_name[which];
+    font_ta[which].ta_YSize = (UWORD)size;
+    font_ta[which].ta_Style = 0;
+    font_ta[which].ta_Flags = 0;
+    return &font_ta[which];
+}
+
+static Object *label(const char *text)
+{
+    return LabelObject, LABEL_Text, (ULONG)text, End;
+}
+
+static Object *colour_button(int id, unsigned long rgb, const char *title, struct Screen *scr)
+{
+    return gad[id] = NewObject(GETCOLOR_GetClass(), NULL,
+                               GA_ID, id,
+                               GA_RelVerify, TRUE,
+                               GETCOLOR_Screen, (ULONG)scr,
+                               GETCOLOR_TitleText, (ULONG)title,
+                               GETCOLOR_Color, rgb,
+                               TAG_END);
+}
+
+static Object *make_window(struct Screen *scr, int tab)
+{
+    Object *pages;
+
+    pages = PageObject,
+        /* Appearance */
+        PAGE_Add, VLayoutObject,
+            LAYOUT_SpaceOuter, TRUE,
+            LAYOUT_AddChild, gad[G_TOOLBAR] = ChooserObject,
+                GA_ID, G_TOOLBAR,
+                CHOOSER_PopUp, TRUE,
+                CHOOSER_LabelArray, (ULONG)toolbar_labels,
+                CHOOSER_Selected, edit.toolbar,
+            End,
+            CHILD_Label, label("Show toolbar as"),
+            LAYOUT_AddChild, gad[G_START] = ChooserObject,
+                GA_ID, G_START,
+                CHOOSER_PopUp, TRUE,
+                CHOOSER_LabelArray, (ULONG)start_labels,
+                CHOOSER_Selected, edit.start,
+            End,
+            CHILD_Label, label("Browser starts with"),
+            LAYOUT_AddChild, gad[G_HOME] = StringObject,
+                GA_ID, G_HOME,
+                GA_TabCycle, TRUE,
+                STRINGA_MaxChars, PREFS_URL_MAX - 1,
+                STRINGA_TextVal, (ULONG)edit.home,
+            End,
+            CHILD_Label, label("Home page"),
+            LAYOUT_AddChild, gad[G_UNDERLINE] = CheckBoxObject,
+                GA_ID, G_UNDERLINE,
+                GA_Text, (ULONG)"Underline links",
+                GA_Selected, edit.underline_links,
+            End,
+            LAYOUT_AddChild, SpaceObject, End,
+        End,
+        /* Fonts */
+        PAGE_Add, VLayoutObject,
+            LAYOUT_SpaceOuter, TRUE,
+            LAYOUT_AddChild, gad[G_FONT] = GetFontObject,
+                GA_ID, G_FONT,
+                GA_RelVerify, TRUE,
+                GETFONT_TitleText, (ULONG)"Proportional font",
+                GETFONT_MaxHeight, 36,
+                GETFONT_TextAttr, (ULONG)font_attr(0, edit.font, edit.font_size),
+            End,
+            CHILD_Label, label("Proportional font"),
+            LAYOUT_AddChild, gad[G_FIXED] = GetFontObject,
+                GA_ID, G_FIXED,
+                GA_RelVerify, TRUE,
+                GETFONT_TitleText, (ULONG)"Fixed width font",
+                GETFONT_FixedWidthOnly, TRUE,
+                GETFONT_MaxHeight, 36,
+                GETFONT_TextAttr, (ULONG)font_attr(1, edit.fixed_font, edit.fixed_size),
+            End,
+            CHILD_Label, label("Fixed width font"),
+            LAYOUT_AddImage, label("Headings use the next sizes up."),
+            LAYOUT_AddChild, SpaceObject, End,
+        End,
+        /* Colours */
+        PAGE_Add, VLayoutObject,
+            LAYOUT_SpaceOuter, TRUE,
+            LAYOUT_AddChild, colour_button(G_TEXT, edit.text_color, "Text colour", scr),
+            CHILD_Label, label("Text"),
+            LAYOUT_AddChild, colour_button(G_BG, edit.bg_color, "Background colour", scr),
+            CHILD_Label, label("Background"),
+            LAYOUT_AddChild, colour_button(G_LINK, edit.link_color, "Link colour", scr),
+            CHILD_Label, label("Links"),
+            LAYOUT_AddChild, colour_button(G_FOLLOWED, edit.followed_color, "Followed link colour", scr),
+            CHILD_Label, label("Followed links"),
+            LAYOUT_AddChild, gad[G_MYCOLOURS] = CheckBoxObject,
+                GA_ID, G_MYCOLOURS,
+                GA_Text, (ULONG)"Always use my colours, overriding the page",
+                GA_Selected, edit.always_my_colors,
+            End,
+            LAYOUT_AddChild, SpaceObject, End,
+        End,
+        /* Images */
+        PAGE_Add, VLayoutObject,
+            LAYOUT_SpaceOuter, TRUE,
+            LAYOUT_AddChild, gad[G_AUTOIMG] = CheckBoxObject,
+                GA_ID, G_AUTOIMG,
+                GA_Text, (ULONG)"Load images automatically",
+                GA_Selected, edit.auto_images,
+            End,
+            LAYOUT_AddImage, label("If off, the Images button loads them."),
+            LAYOUT_AddChild, SpaceObject, End,
+        End,
+        /* Network */
+        PAGE_Add, VLayoutObject,
+            LAYOUT_SpaceOuter, TRUE,
+            LAYOUT_AddChild, HLayoutObject,
+                LAYOUT_AddChild, gad[G_HTTP] = StringObject,
+                    GA_ID, G_HTTP,
+                    GA_TabCycle, TRUE,
+                    STRINGA_MaxChars, PREFS_HOST_MAX - 1,
+                    STRINGA_TextVal, (ULONG)edit.http_proxy,
+                End,
+                LAYOUT_AddChild, gad[G_HTTPPORT] = IntegerObject,
+                    GA_ID, G_HTTPPORT,
+                    GA_TabCycle, TRUE,
+                    INTEGER_Minimum, 1,
+                    INTEGER_Maximum, 65535,
+                    INTEGER_MaxChars, 5,
+                    INTEGER_Number, edit.http_proxy_port,
+                End,
+                CHILD_Label, label("Port"),
+                CHILD_WeightedWidth, 30,
+            End,
+            CHILD_Label, label("HTTP proxy"),
+            LAYOUT_AddChild, HLayoutObject,
+                LAYOUT_AddChild, gad[G_SECURE] = StringObject,
+                    GA_ID, G_SECURE,
+                    GA_TabCycle, TRUE,
+                    STRINGA_MaxChars, PREFS_HOST_MAX - 1,
+                    STRINGA_TextVal, (ULONG)edit.secure_proxy,
+                End,
+                LAYOUT_AddChild, gad[G_SECUREPORT] = IntegerObject,
+                    GA_ID, G_SECUREPORT,
+                    GA_TabCycle, TRUE,
+                    INTEGER_Minimum, 1,
+                    INTEGER_Maximum, 65535,
+                    INTEGER_MaxChars, 5,
+                    INTEGER_Number, edit.secure_proxy_port,
+                End,
+                CHILD_Label, label("Port"),
+                CHILD_WeightedWidth, 30,
+            End,
+            CHILD_Label, label("Secure proxy"),
+            LAYOUT_AddChild, gad[G_NOPROXY] = StringObject,
+                GA_ID, G_NOPROXY,
+                GA_TabCycle, TRUE,
+                STRINGA_MaxChars, PREFS_URL_MAX - 1,
+                STRINGA_TextVal, (ULONG)edit.no_proxy,
+            End,
+            CHILD_Label, label("No proxy for"),
+            LAYOUT_AddImage, label("Leave empty to connect directly."),
+            LAYOUT_AddImage, label("A secure proxy fetches https:// pages."),
+            LAYOUT_AddChild, SpaceObject, End,
+        End,
+        PAGE_Current, tab,
+    End;
+    if (!pages)
+        return NULL;
+
+    return WindowObject,
+        WA_Title, (ULONG)"BoingBrowse Preferences",
+        WA_PubScreen, (ULONG)scr,
+        WA_Activate, TRUE,
+        WA_DragBar, TRUE,
+        WA_CloseGadget, TRUE,
+        WA_DepthGadget, TRUE,
+        WA_SizeGadget, TRUE,
+        WINDOW_Position, WPOS_CENTERSCREEN,
+        WINDOW_ParentGroup, VLayoutObject,
+            LAYOUT_SpaceOuter, TRUE,
+            LAYOUT_AddChild, gad[G_TABS] = ClickTabObject,
+                GA_ID, G_TABS,
+                CLICKTAB_Labels, (ULONG)&tab_list,
+                CLICKTAB_Current, tab,
+                CLICKTAB_PageGroup, (ULONG)pages,
+            End,
+            CHILD_MinWidth, 520,        /* room for all five tabs and the Network page */
+            LAYOUT_AddChild, HLayoutObject,
+                LAYOUT_EvenSize, TRUE,
+                LAYOUT_AddChild, gad[G_SAVE] = ButtonObject,
+                    GA_ID, G_SAVE, GA_RelVerify, TRUE, GA_Text, (ULONG)"_Save",
+                End,
+                LAYOUT_AddChild, gad[G_USE] = ButtonObject,
+                    GA_ID, G_USE, GA_RelVerify, TRUE, GA_Text, (ULONG)"_Use",
+                End,
+                LAYOUT_AddChild, gad[G_CANCEL] = ButtonObject,
+                    GA_ID, G_CANCEL, GA_RelVerify, TRUE, GA_Text, (ULONG)"_Cancel",
+                End,
+            End,
+            CHILD_WeightedHeight, 0,
+        End,
+    End;
+}
+
+int prefswin_open(struct Screen *scr, const Prefs *current, int tab, const char **why)
+{
+    if (win_obj) {
+        if (win) {
+            WindowToFront(win);
+            ActivateWindow(win);
+        }
+        return 0;
+    }
+    if (!open_libs()) {
+        *why = "The Preferences window needs the ReAction gadgets of AmigaOS 3.2 "
+               "(clicktab, chooser, checkbox, getfont, getcolor, integer).";
+        return -1;
+    }
+    if (!make_tabs()) {
+        *why = "Out of memory.";
+        return -1;
+    }
+    edit = *current;
+    memset(gad, 0, sizeof(gad));
+    win_obj = make_window(scr, tab);
+    if (!win_obj || !(win = (struct Window *)RA_OpenWindow(win_obj))) {
+        if (win_obj)
+            DisposeObject(win_obj);
+        win_obj = NULL;
+        free_tabs();
+        *why = "Can't open the Preferences window.";
+        return -1;
+    }
+    return 0;
+}
+
+BOOL prefswin_is_open(void)
+{
+    return win_obj != NULL;
+}
+
+ULONG prefswin_sigmask(void)
+{
+    ULONG mask = 0;
+    if (win_obj)
+        GetAttr(WINDOW_SigMask, win_obj, &mask);
+    return mask;
+}
+
+static ULONG get(int id, ULONG attr)
+{
+    ULONG v = 0;
+    GetAttr(attr, gad[id], &v);
+    return v;
+}
+
+static void copy_string(int id, char *out, int outlen)
+{
+    STRPTR s = (STRPTR)get(id, STRINGA_TextVal);
+    char *e;
+    const char *b = s ? (const char *)s : "";
+    while (*b == ' ')
+        b++;
+    snprintf(out, (size_t)outlen, "%s", b);
+    for (e = out + strlen(out) - 1; e >= out && *e == ' '; e--)
+        *e = '\0';
+}
+
+static void read_font(int id, char *name, int namelen, int *size)
+{
+    struct TextAttr *ta = (struct TextAttr *)get(id, GETFONT_TextAttr);
+    int n;
+    if (!ta || !ta->ta_Name)
+        return;
+    snprintf(name, (size_t)namelen, "%s", (const char *)ta->ta_Name);
+    n = (int)strlen(name);
+    if (n > 5 && strcmp(name + n - 5, ".font") == 0)
+        name[n - 5] = '\0';
+    if (ta->ta_YSize > 0)
+        *size = ta->ta_YSize;
+}
+
+static void collect(Prefs *p)
+{
+    *p = edit;
+    p->toolbar = (int)get(G_TOOLBAR, CHOOSER_Selected);
+    p->start = (int)get(G_START, CHOOSER_Selected);
+    copy_string(G_HOME, p->home, sizeof(p->home));
+    if (!p->home[0])
+        strcpy(p->home, "about:home");
+    p->underline_links = get(G_UNDERLINE, GA_Selected) != 0;
+    read_font(G_FONT, p->font, sizeof(p->font), &p->font_size);
+    read_font(G_FIXED, p->fixed_font, sizeof(p->fixed_font), &p->fixed_size);
+    p->text_color = get(G_TEXT, GETCOLOR_Color) & 0xFFFFFF;
+    p->bg_color = get(G_BG, GETCOLOR_Color) & 0xFFFFFF;
+    p->link_color = get(G_LINK, GETCOLOR_Color) & 0xFFFFFF;
+    p->followed_color = get(G_FOLLOWED, GETCOLOR_Color) & 0xFFFFFF;
+    p->always_my_colors = get(G_MYCOLOURS, GA_Selected) != 0;
+    p->auto_images = get(G_AUTOIMG, GA_Selected) != 0;
+    copy_string(G_HTTP, p->http_proxy, sizeof(p->http_proxy));
+    p->http_proxy_port = (int)get(G_HTTPPORT, INTEGER_Number);
+    copy_string(G_SECURE, p->secure_proxy, sizeof(p->secure_proxy));
+    p->secure_proxy_port = (int)get(G_SECUREPORT, INTEGER_Number);
+    copy_string(G_NOPROXY, p->no_proxy, sizeof(p->no_proxy));
+}
+
+int prefswin_handle(Prefs *out)
+{
+    ULONG result;
+    UWORD code;
+    int done = PW_NONE;
+
+    if (!win_obj)
+        return PW_NONE;
+    while (done == PW_NONE && (result = RA_HandleInput(win_obj, &code)) != WMHI_LASTMSG) {
+        switch (result & WMHI_CLASSMASK) {
+        case WMHI_CLOSEWINDOW:
+            done = PW_CANCEL;
+            break;
+        case WMHI_GADGETUP:
+            switch (result & WMHI_GADGETMASK) {
+            case G_FONT:
+            case G_FIXED:
+                DoMethod(gad[result & WMHI_GADGETMASK], GFONT_REQUEST, (ULONG)win);
+                break;
+            case G_TEXT: case G_BG: case G_LINK: case G_FOLLOWED:
+                DoMethod(gad[result & WMHI_GADGETMASK], GCOLOR_REQUEST, (ULONG)win);
+                break;
+            case G_SAVE:   done = PW_SAVE; break;
+            case G_USE:    done = PW_USE; break;
+            case G_CANCEL: done = PW_CANCEL; break;
+            }
+            break;
+        }
+    }
+    if (done == PW_SAVE || done == PW_USE)
+        collect(out);
+    if (done != PW_NONE) {
+        DisposeObject(win_obj);
+        win_obj = NULL;
+        win = NULL;
+        free_tabs();
+    }
+    return done;
+}
+
+void prefswin_close(void)
+{
+    if (win_obj) {
+        DisposeObject(win_obj);
+        win_obj = NULL;
+        win = NULL;
+        free_tabs();
+    }
+    close_libs();
+}
