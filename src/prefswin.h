@@ -24,4 +24,8 @@ int   prefswin_handle(Prefs *out);
 
 void  prefswin_close(void);
 
+/* Open the gadget classes this window uses (the Find window needs some of
+   them too). Closed by prefswin_close(). */
+BOOL  prefswin_open_classes(void);
+
 #endif

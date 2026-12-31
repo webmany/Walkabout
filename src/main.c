@@ -57,6 +57,7 @@
 #include "prefswin.h"
 #include "cache.h"
 #include "print.h"
+#include "findwin.h"
 
 #define VERSION_STR "0.5"
 static const char version_tag[] __attribute__((used)) = "$VER: Walkabout " VERSION_STR " (31.12.2026)";
@@ -111,7 +112,7 @@ static const struct { const char *label; const char *url; } directory[] = {
 
 enum {
     MID_OPEN = 1, MID_RELOAD, MID_QUIT, MID_SOURCE, MID_BACK, MID_FORWARD, MID_HOME,
-    MID_ABOUT, MID_AUTOIMG, MID_PREFS, MID_NETPREFS, MID_SAVEOPTS, MID_PRINT, MID_DIR = 100
+    MID_ABOUT, MID_AUTOIMG, MID_PREFS, MID_NETPREFS, MID_SAVEOPTS, MID_PRINT, MID_FIND, MID_FINDNEXT, MID_DIR = 100
 };
 
 static struct NewMenu menus[] = {
@@ -121,6 +122,9 @@ static struct NewMenu menus[] = {
     { NM_ITEM,  (STRPTR)"Print...",             (STRPTR)"P", 0, 0, (APTR)MID_PRINT },
     { NM_ITEM,  NM_BARLABEL,                    NULL, 0, 0, NULL },
     { NM_ITEM,  (STRPTR)"Quit",                 (STRPTR)"Q", 0, 0, (APTR)MID_QUIT },
+    { NM_TITLE, (STRPTR)"Edit",                 NULL, 0, 0, NULL },
+    { NM_ITEM,  (STRPTR)"Find...",              (STRPTR)"F", 0, 0, (APTR)MID_FIND },
+    { NM_ITEM,  (STRPTR)"Find Again",           (STRPTR)"G", 0, 0, (APTR)MID_FINDNEXT },
     { NM_TITLE, (STRPTR)"View",                 NULL, 0, 0, NULL },
     { NM_ITEM,  (STRPTR)"Reload",               (STRPTR)"R", 0, 0, (APTR)MID_RELOAD },
     { NM_ITEM,  (STRPTR)"Document Source",      (STRPTR)"U", CHECKIT | MENUTOGGLE, 0, (APTR)MID_SOURCE },
@@ -303,6 +307,7 @@ static void update_nav_buttons(void)
     SetGadgetAttrs((struct Gadget *)tool(GID_FORWARD), win, NULL, GA_Disabled, hist_pos >= hist_count - 1, TAG_END);
     SetGadgetAttrs((struct Gadget *)tool(GID_STOP), win, NULL, GA_Disabled, !loading, TAG_END);
     SetGadgetAttrs((struct Gadget *)tool(GID_PRINT), win, NULL, GA_Disabled, loading || !page.doc, TAG_END);
+    SetGadgetAttrs((struct Gadget *)tool(GID_FIND), win, NULL, GA_Disabled, !page.doc, TAG_END);
     {
         int i, missing = 0;
         for (i = 0; i < page_image_count(&page); i++)
@@ -670,6 +675,61 @@ static int print_progress(void *ud, long done, long total, int sheet)
     show_status(tmp);
     set_progress(done * 100 / total);
     return poll_input();
+}
+
+/* ------------------------------------------------------------------ */
+/* Find                                                                */
+
+static char find_text[201];
+static BOOL find_case;
+static long find_pos = -1;              /* stream position of the shown match */
+
+static void open_find(void)
+{
+    const char *why = NULL;
+    if (findwin_open(win->WScreen, find_text, find_case, &why) != 0)
+        set_status("%s", why);
+}
+
+/* Find the next match after the one shown, or from the top of the view. */
+static void find_next(void)
+{
+    struct IBox box;
+    DocMatch m;
+    long from, top;
+    BOOL wrapped = FALSE;
+
+    if (!page.doc || !page_ok || !gadget_box(page_gad, &box))
+        return;
+    if (!find_text[0]) {
+        open_find();
+        return;
+    }
+    if (page.hl_first >= 0 && find_pos >= 0) {
+        from = find_pos + 1;
+    } else {
+        long f = layout_first_visible(&page.layout, page.top);
+        from = f < page.layout.nfrags ? doc_find_pos(page.doc, page.layout.frags[f].item) : 0;
+    }
+    if (!doc_find(page.doc, find_text, find_case, from, &m)) {
+        if (from == 0 || !doc_find(page.doc, find_text, find_case, 0, &m)) {
+            page_set_highlight(&page, -1, -1);
+            find_pos = -1;
+            refresh_page();
+            set_status("\"%s\" was not found.", find_text);
+            return;
+        }
+        wrapped = TRUE;
+    }
+    find_pos = m.pos;
+    page_set_highlight(&page, m.first, m.last);
+    top = page_item_top(&page, m.first);
+    if (top >= 0 && (top < page.top || top + 24 > page.top + box.Height)) {
+        page_scroll_to(&page, top - box.Height / 3, box.Height);
+        SetGadgetAttrs((struct Gadget *)scroll_gad, win, NULL, SCROLLER_Top, page.top, TAG_END);
+    }
+    refresh_page();
+    set_status(wrapped ? "Found (search started again from the top)." : "Found.", NULL);
 }
 
 static void print_document(void)
@@ -1310,6 +1370,8 @@ static void handle_menu(UWORD code)
         switch (id) {
         case MID_OPEN:    activate_location(); break;
         case MID_PRINT:   print_document(); break;
+        case MID_FIND:    open_find(); break;
+        case MID_FINDNEXT: find_next(); break;
         case MID_RELOAD:  navigate_mode(current_url, FALSE, FETCH_RELOAD); break;
         case MID_QUIT:    quit_requested = TRUE; stop_requested = TRUE; break;
         case MID_SOURCE:
@@ -1361,6 +1423,7 @@ static void handle_input(ULONG result, UWORD code)
         case GID_RELOAD:  navigate_mode(current_url, FALSE, FETCH_RELOAD); break;
         case GID_OPEN:    activate_location(); break;
         case GID_PRINT:   print_document(); break;
+        case GID_FIND:    open_find(); break;
         case GID_STOP:    stop_requested = TRUE; break;
         case GID_IMAGES:
             if (!loading) {
@@ -1415,11 +1478,23 @@ static void event_loop(void)
     GetAttr(WINDOW_SigMask, win_obj, &sigmask);
 
     while (!quit_requested) {
-        ULONG psig = prefswin_sigmask();
-        sigs = Wait(sigmask | psig | SIGBREAKF_CTRL_C);
+        ULONG psig = prefswin_sigmask(), fsig = findwin_sigmask();
+        sigs = Wait(sigmask | psig | fsig | SIGBREAKF_CTRL_C);
         if (sigs & SIGBREAKF_CTRL_C)
             break;
 
+        if (fsig && (sigs & fsig)) {
+            char old_text[sizeof(find_text)];
+            BOOL old_case = find_case;
+            strcpy(old_text, find_text);
+            if (findwin_handle(find_text, sizeof(find_text), &find_case) == FW_FIND) {
+                if (strcmp(old_text, find_text) != 0 || old_case != find_case) {
+                    find_pos = -1;            /* new search: from the view */
+                    page_set_highlight(&page, -1, -1);
+                }
+                find_next();
+            }
+        }
         if (psig && (sigs & psig)) {
             Prefs np;
             switch (prefswin_handle(&np)) {
@@ -1561,6 +1636,7 @@ int main(int argc, char **argv)
     DisposeObject(win_obj);               /* closes the window and frees the gadgets */
     free_tool_images();
     icons_free();
+    findwin_close();
     prefswin_close();
     cache_shutdown();
     free(source);

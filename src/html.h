@@ -78,6 +78,19 @@ const char *doc_link(const Doc *doc, int link);
 const char *doc_base(const Doc *doc);   /* NULL if none */
 const char *doc_image_src(const Doc *doc, int image);
 
+/* Find text on the page. The page's words are searched as one stream,
+   with a single space between words and at line breaks. The search starts
+   at stream position 'from' (0 = the top; a match's pos + 1 to find the
+   next). Returns 1 and fills m if found. */
+typedef struct {
+    long pos;               /* where the match starts in the stream */
+    long first, last;       /* the items it covers */
+} DocMatch;
+int doc_find(const Doc *doc, const char *needle, int match_case, long from, DocMatch *m);
+
+/* Stream position where the item starts (for searching from a place). */
+long doc_find_pos(const Doc *doc, long item);
+
 /* Parse "#rrggbb", "rrggbb" or a colour name. COLOR_DEFAULT if unknown. */
 unsigned long html_parse_color(const char *s);
 

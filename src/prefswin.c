@@ -71,7 +71,7 @@ static STRPTR verify_labels[] = { (STRPTR)"Once per session", (STRPTR)"Every tim
 static const char *tab_names[] = { "Appearance", "Fonts", "Colours", "Images", "Cache", "Network" };
 #define NTABS 6
 
-static BOOL open_libs(void)
+BOOL prefswin_open_classes(void)
 {
     if (libs_ok)
         return TRUE;
@@ -388,7 +388,7 @@ int prefswin_open(struct Screen *scr, const Prefs *current, int tab, const char 
         }
         return 0;
     }
-    if (!open_libs()) {
+    if (!prefswin_open_classes()) {
         *why = "The Preferences window needs the ReAction gadgets of AmigaOS 3.2 "
                "(clicktab, chooser, checkbox, getfont, getcolor, integer).";
         return -1;

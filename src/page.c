@@ -197,6 +197,7 @@ static void open_fonts(Page *pg)
 int page_init(Page *pg, struct Screen *scr, struct DrawInfo *dri, const Prefs *prefs)
 {
     memset(pg, 0, sizeof(*pg));
+    pg->hl_first = pg->hl_last = -1;
     pg->screen = scr;
     pg->dri = dri;
     pg->prefs = prefs;
@@ -302,6 +303,7 @@ void page_set_doc(Page *pg, Doc *doc)
     pg->visited = doc && doc->nlinks ? calloc((size_t)doc->nlinks, 1) : NULL;
     alloc_images(pg);
     pg->top = 0;
+    pg->hl_first = pg->hl_last = -1;
     pg->stale = TRUE;
 }
 
@@ -535,6 +537,20 @@ static void draw_page(Page *pg, struct RastPort *rp, struct Layer *layer, const 
             pen = it->color != COLOR_DEFAULT && !mine ? pen_for(pg, it->color)
                 : it->link >= 0 ? lpen : text_pen;
 
+            if (!print && f->item >= pg->hl_first && f->item <= pg->hl_last && pg->hl_first >= 0 &&
+                only_image < 0) {
+                /* Find: the match drawn selected, spaces between its words too */
+                int x1 = x + f->w - 1;
+                if (i + 1 < pg->layout.nfrags) {
+                    const Frag *n = &pg->layout.frags[i + 1];
+                    if (n->top == f->top && n->item <= pg->hl_last)
+                        x1 = box->Left + n->x - 1;
+                }
+                SetAPen(rp, pg->dri->dri_Pens[FILLPEN]);
+                RectFill(rp, x, top, x1, top + f->height - 1);
+                pen = pg->dri->dri_Pens[FILLTEXTPEN];
+            }
+
             switch (it->type) {
             case IT_IMAGE:
                 if (slot != cur_slot || style != cur_style) {
@@ -633,6 +649,21 @@ void page_draw_image(Page *pg, struct Window *win, const struct IBox *box, int i
 {
     if (pg->doc && image >= 0 && image < pg->nimages)
         draw_page(pg, win->RPort, win->WLayer, box, pg->top, image, FALSE, 0);
+}
+
+void page_set_highlight(Page *pg, long first, long last)
+{
+    pg->hl_first = first;
+    pg->hl_last = last;
+}
+
+long page_item_top(const Page *pg, long item)
+{
+    long i;
+    for (i = 0; i < pg->layout.nfrags; i++)
+        if (pg->layout.frags[i].item >= item)
+            return pg->layout.frags[i].top;
+    return -1;
 }
 
 void page_render(Page *pg, struct RastPort *rp, struct Layer *layer, int width, long top, int height, long stop)

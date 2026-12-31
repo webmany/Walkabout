@@ -1041,3 +1041,125 @@ const char *doc_base(const Doc *doc)
 {
     return doc->base >= 0 ? doc->pool + doc->base : NULL;
 }
+
+/* ------------------------------------------------------------------ */
+/* Find                                                                */
+
+static int fold(int c, int match_case)
+{
+    c &= 0xFF;
+    if (match_case)
+        return c;
+    if ((c >= 'A' && c <= 'Z') || (c >= 0xC0 && c <= 0xDE && c != 0xD7))
+        return c + 32;                       /* ASCII and Latin-1 capitals */
+    return c;
+}
+
+/* Build the searchable stream: text plus, for each char, the item it
+   came from. */
+static long build_stream(const Doc *doc, char **text, long **owner)
+{
+    long i, n = 0, cap = 0;
+    char *t = NULL;
+    long *o = NULL;
+    for (i = 0; i < doc->nitems; i++) {
+        const DocItem *it = &doc->items[i];
+        int is_text = it->type == IT_TEXT || it->type == IT_BOX;
+        long need = n + (is_text ? it->len : 0) + 2;
+        if (need > cap) {
+            long nc = cap ? cap * 2 : 4096;
+            char *nt;
+            long *no;
+            while (nc < need)
+                nc *= 2;
+            nt = realloc(t, (size_t)nc);
+            if (!nt)
+                break;
+            t = nt;
+            no = realloc(o, (size_t)nc * sizeof(long));
+            if (!no)
+                break;
+            o = no;
+            cap = nc;
+        }
+        if (is_text) {
+            if (it->space && n && t[n - 1] != ' ') {
+                t[n] = ' ';
+                o[n++] = i;
+            }
+            memcpy(t + n, doc_text(doc, it), (size_t)it->len);
+            {
+                long k;
+                for (k = 0; k < it->len; k++)
+                    o[n + k] = i;
+            }
+            n += it->len;
+        } else if (n && t[n - 1] != ' ') {
+            t[n] = ' ';                      /* line breaks count as spaces */
+            o[n++] = i;
+        }
+    }
+    *text = t;
+    *owner = o;
+    return n;
+}
+
+int doc_find(const Doc *doc, const char *needle, int match_case, long from, DocMatch *m)
+{
+    char nd[256];
+    char *t;
+    long *o, n, i;
+    int nl = 0, found = 0;
+
+    /* the needle, with runs of spaces made single and the ends trimmed */
+    while (*needle == ' ')
+        needle++;
+    for (; *needle && nl < (int)sizeof(nd) - 1; needle++)
+        if (*needle != ' ' || (nl && nd[nl - 1] != ' '))
+            nd[nl++] = *needle;
+    while (nl && nd[nl - 1] == ' ')
+        nl--;
+    nd[nl] = '\0';
+    if (!nl || !doc)
+        return 0;
+
+    n = build_stream(doc, &t, &o);
+    if (from < 0)
+        from = 0;
+    for (i = from; t && i + nl <= n; i++) {
+        int k;
+        for (k = 0; k < nl; k++)
+            if (fold((unsigned char)t[i + k], match_case) != fold((unsigned char)nd[k], match_case))
+                break;
+        if (k == nl) {
+            long a = i, b = i + nl - 1;
+            while (a < b && t[a] == ' ')
+                a++;
+            m->pos = i;
+            m->first = o[a];
+            m->last = o[b];
+            found = 1;
+            break;
+        }
+    }
+    free(t);
+    free(o);
+    return found;
+}
+
+long doc_find_pos(const Doc *doc, long item)
+{
+    char *t;
+    long *o, n, i, pos = 0;
+    n = build_stream(doc, &t, &o);
+    for (i = 0; i < n; i++)
+        if (o[i] >= item) {
+            pos = i;
+            break;
+        }
+    if (i == n)
+        pos = n;
+    free(t);
+    free(o);
+    return pos;
+}

@@ -318,8 +318,41 @@ static void test_layout(void)
     layout_free(&lo);
 }
 
+static void test_find(void)
+{
+    const char *src = "<h1>Walkabout Help</h1><p>The <b>quick</b> brown fox. The QUICK one.</p>"
+                      "<p>Bo<i>ld</i> move</p><ul><li>caf\xe9 CAF\xc9</ul>";
+    Doc *d = doc_from_html(src, (long)strlen(src));
+    DocMatch m, m2;
+    CHECK(d != NULL);
+    if (!d)
+        return;
+    CHECK(doc_find(d, "quick brown", 0, 0, &m));
+    CHECK_STR(doc_text(d, &d->items[m.first]), "quick");
+    CHECK_STR(doc_text(d, &d->items[m.last]), "brown");
+    /* next match, case-insensitive */
+    CHECK(doc_find(d, "quick", 0, m.pos + 1, &m2) && m2.pos > m.pos);
+    CHECK_STR(doc_text(d, &d->items[m2.first]), "QUICK");
+    CHECK(!doc_find(d, "quick", 0, m2.pos + 1, &m2));
+    /* case-sensitive */
+    CHECK(doc_find(d, "QUICK", 1, 0, &m) && strcmp(doc_text(d, &d->items[m.first]), "QUICK") == 0);
+    /* across a heading/paragraph break and extra spaces in the needle */
+    CHECK(doc_find(d, "  help   the ", 0, 0, &m));
+    CHECK_STR(doc_text(d, &d->items[m.first]), "Help");
+    /* a word split by a tag has no space inside */
+    CHECK(doc_find(d, "bold move", 0, 0, &m));
+    CHECK(!doc_find(d, "bo ld", 0, 0, &m));
+    /* Latin-1 letters fold too */
+    CHECK(doc_find(d, "caf\xc9", 0, 0, &m) && doc_find(d, "caf\xe9", 0, m.pos + 1, &m2));
+    CHECK(!doc_find(d, "", 0, 0, &m) && !doc_find(d, "zebra", 0, 0, &m));
+    /* starting from an item */
+    CHECK(doc_find(d, "the", 0, doc_find_pos(d, m.first), &m2) == 0);
+    doc_free(d);
+}
+
 int main(void)
 {
+    test_find();
     test_images();
     test_parser();
     test_layout();

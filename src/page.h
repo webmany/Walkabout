@@ -53,6 +53,7 @@ typedef struct {
 
     PageImage *images;                     /* one per doc->images entry */
     int      nimages;
+    long     hl_first, hl_last;            /* Find: items shown selected, or -1 */
 } Page;
 
 /* Fonts and colours come from prefs, which must stay valid. */
@@ -84,6 +85,12 @@ void  page_render(Page *pg, struct RastPort *rp, struct Layer *layer, int width,
 
 /* Where to end a printed page near y without cutting a line in half. */
 long  page_break_before(const Page *pg, long y);
+
+/* Find: show items first..last selected (-1: none). */
+void  page_set_highlight(Page *pg, long first, long last);
+
+/* Top of the line holding this item (or the next one shown), or -1. */
+long  page_item_top(const Page *pg, long item);
 
 /* Clamp and set the scroll position. TRUE if it changed. */
 BOOL  page_scroll_to(Page *pg, long top, int view_height);
