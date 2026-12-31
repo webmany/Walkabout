@@ -22,6 +22,7 @@
 #include <gadgets/getfont.h>
 #include <gadgets/getcolor.h>
 #include <gadgets/integer.h>
+#include <gadgets/listbrowser.h>
 #include <images/label.h>
 
 #include <proto/window.h>
@@ -35,6 +36,7 @@
 #include <proto/getfont.h>
 #include <proto/getcolor.h>
 #include <proto/integer.h>
+#include <proto/listbrowser.h>
 #include <proto/label.h>
 
 #include <reaction/reaction_macros.h>
@@ -49,7 +51,7 @@
 
 /* Gadget classes only this window uses; opened when it first opens. */
 struct Library *ClickTabBase, *ChooserBase, *CheckBoxBase, *GetFontBase,
-               *GetColorBase, *IntegerBase;
+               *GetColorBase, *IntegerBase, *ListBrowserBase;
 
 enum {
     G_TABS = 1, G_TOOLBAR, G_START, G_HOME, G_UNDERLINE,
@@ -59,6 +61,7 @@ enum {
     G_MEMCACHE, G_DISKCACHE, G_CACHEDIR, G_VERIFY, G_CLEARMEM, G_CLEARDISK,
     G_HTTP, G_HTTPPORT, G_SECURE, G_SECUREPORT, G_NOPROXY, G_COOKIES, G_CLEARCOOKIES,
     G_DOWNLOADS, G_MAIL, G_MAILPICK,
+    G_HLIST, G_HTYPE, G_HEXTS, G_HACTION, G_HPROG, G_HPICK, G_HNEW, G_HREMOVE,
     G_SAVE, G_USE, G_CANCEL, G_COUNT
 };
 
@@ -78,8 +81,17 @@ static STRPTR cookie_labels[] = { (STRPTR)"Accept all cookies",
                                   (STRPTR)"Never accept cookies", NULL };
 
 void forget_cookies(void);               /* main.c */
-static const char *tab_names[] = { "Appearance", "Fonts", "Colours", "Images", "Apps", "Cache", "Network" };
-#define NTABS 7
+static const char *tab_names[] = { "Appearance", "Fonts", "Colours", "Images", "Apps", "Helpers", "Cache", "Network" };
+#define NTABS 8
+
+/* Helpers tab */
+static STRPTR action_labels[] = { (STRPTR)"Let Walkabout handle it", (STRPTR)"Save it to disk",
+                                  (STRPTR)"Open it with a program", NULL };
+static struct ColumnInfo helper_cols[] = {
+    { 30, (STRPTR)"Type", 0 }, { 25, (STRPTR)"Extensions", 0 }, { 45, (STRPTR)"Action", 0 }, { -1, NULL, 0 }
+};
+static struct List helper_list;
+static int helper_sel = -1;
 
 BOOL pick_mail_program(struct Window *w, char *out, int outlen)
 {
@@ -118,13 +130,17 @@ BOOL prefswin_open_classes(void)
     GetFontBase  = OpenLibrary((CONST_STRPTR)"gadgets/getfont.gadget", 44);
     GetColorBase = OpenLibrary((CONST_STRPTR)"gadgets/getcolor.gadget", 44);
     IntegerBase  = OpenLibrary((CONST_STRPTR)"gadgets/integer.gadget", 44);
-    libs_ok = ClickTabBase && ChooserBase && CheckBoxBase && GetFontBase && GetColorBase && IntegerBase;
+    ListBrowserBase = OpenLibrary((CONST_STRPTR)"gadgets/listbrowser.gadget", 44);
+    libs_ok = ClickTabBase && ChooserBase && CheckBoxBase && GetFontBase && GetColorBase && IntegerBase &&
+              ListBrowserBase;
     return libs_ok;
 }
 
 /* Called from main.c's close_libs() via prefswin_close() at exit. */
 static void close_libs(void)
 {
+    if (ListBrowserBase) CloseLibrary(ListBrowserBase);
+    ListBrowserBase = NULL;
     if (IntegerBase)  CloseLibrary(IntegerBase);
     if (GetColorBase) CloseLibrary(GetColorBase);
     if (GetFontBase)  CloseLibrary(GetFontBase);
@@ -186,6 +202,114 @@ static Object *colour_button(int id, unsigned long rgb, const char *title, struc
                                GETCOLOR_TitleText, (ULONG)title,
                                GETCOLOR_Color, rgb,
                                TAG_END);
+}
+
+static void free_helper_list(void)
+{
+    struct Node *n;
+    while ((n = RemHead(&helper_list)) != NULL)
+        FreeListBrowserNode(n);
+}
+
+/* The list's rows from edit.helpers. */
+static void build_helper_list(void)
+{
+    int i;
+    NewList(&helper_list);
+    for (i = 0; i < edit.nhelpers; i++) {
+        const Helper *h = &edit.helpers[i];
+        char act[HELPER_PROG_MAX + 8];
+        struct Node *n;
+        if (h->action == HELP_OPEN)
+            snprintf(act, sizeof(act), "Open: %s", h->program);
+        else
+            snprintf(act, sizeof(act), "%s", h->action == HELP_SAVE ? "Save" : "Walkabout");
+        n = AllocListBrowserNode(3,
+            LBNA_Column, 0, LBNCA_CopyText, TRUE, LBNCA_Text, (ULONG)(h->type[0] ? h->type : "-"),
+            LBNA_Column, 1, LBNCA_CopyText, TRUE, LBNCA_Text, (ULONG)(h->exts[0] ? h->exts : "-"),
+            LBNA_Column, 2, LBNCA_CopyText, TRUE, LBNCA_Text, (ULONG)act,
+            TAG_END);
+        if (n)
+            AddTail(&helper_list, n);
+    }
+}
+
+static void refresh_helper_list(void)
+{
+    SetGadgetAttrs((struct Gadget *)gad[G_HLIST], win, NULL, LISTBROWSER_Labels, ~0UL, TAG_END);
+    free_helper_list();
+    build_helper_list();
+    SetGadgetAttrs((struct Gadget *)gad[G_HLIST], win, NULL, LISTBROWSER_Labels, (ULONG)&helper_list,
+                   LISTBROWSER_Selected, (ULONG)(LONG)helper_sel, TAG_END);
+}
+
+/* Show the selected helper in the fields below the list. */
+static void show_helper(void)
+{
+    static const Helper none;
+    const Helper *h = helper_sel >= 0 ? &edit.helpers[helper_sel] : &none;
+    BOOL off = helper_sel < 0;
+    SetGadgetAttrs((struct Gadget *)gad[G_HTYPE], win, NULL, STRINGA_TextVal, (ULONG)h->type, GA_Disabled, off, TAG_END);
+    SetGadgetAttrs((struct Gadget *)gad[G_HEXTS], win, NULL, STRINGA_TextVal, (ULONG)h->exts, GA_Disabled, off, TAG_END);
+    SetGadgetAttrs((struct Gadget *)gad[G_HACTION], win, NULL, CHOOSER_Selected, (ULONG)h->action, GA_Disabled, off, TAG_END);
+    SetGadgetAttrs((struct Gadget *)gad[G_HPROG], win, NULL, STRINGA_TextVal, (ULONG)h->program,
+                   GA_Disabled, off || h->action != HELP_OPEN, TAG_END);
+    SetGadgetAttrs((struct Gadget *)gad[G_HPICK], win, NULL, GA_Disabled, off || h->action != HELP_OPEN, TAG_END);
+    SetGadgetAttrs((struct Gadget *)gad[G_HREMOVE], win, NULL, GA_Disabled, off, TAG_END);
+}
+
+static ULONG get(int id, ULONG attr);
+static void copy_string(int id, char *out, int outlen);
+
+/* Copy the fields back into the selected helper. */
+static void store_helper(void)
+{
+    Helper *h;
+    char *c;
+    if (helper_sel < 0 || helper_sel >= edit.nhelpers)
+        return;
+    h = &edit.helpers[helper_sel];
+    copy_string(G_HTYPE, h->type, sizeof(h->type));
+    copy_string(G_HEXTS, h->exts, sizeof(h->exts));
+    copy_string(G_HPROG, h->program, sizeof(h->program));
+    h->action = (int)get(G_HACTION, CHOOSER_Selected);
+    for (c = h->type; *c; c++) {
+        if (*c >= 'A' && *c <= 'Z')
+            *c += 'a' - 'A';
+        if (*c == ';')
+            *c = ' ';
+    }
+    for (c = h->exts; *c; c++) {
+        if (*c >= 'A' && *c <= 'Z')
+            *c += 'a' - 'A';
+        if (*c == ',' || *c == '.' || *c == ';')
+            *c = ' ';
+    }
+}
+
+/* Pick any program; 'out' gets its path, quoted if it has spaces, then " %s". */
+static BOOL pick_program(struct Window *w, char *out, int outlen)
+{
+    static char drawer[256] = "SYS:Utilities";
+    char path[512];
+    BOOL ok = FALSE;
+    struct FileRequester *fr = AllocAslRequestTags(ASL_FileRequest,
+        ASLFR_Window, (ULONG)w, ASLFR_SleepWindow, TRUE,
+        ASLFR_TitleText, (ULONG)"Choose the program to open these files",
+        ASLFR_PositiveText, (ULONG)"Choose",
+        ASLFR_InitialDrawer, (ULONG)drawer, ASLFR_RejectIcons, TRUE, TAG_END);
+    if (!fr)
+        return FALSE;
+    if (AslRequestTags(fr, TAG_END) && fr->fr_File && fr->fr_File[0]) {
+        snprintf(drawer, sizeof(drawer), "%s", (const char *)fr->fr_Drawer);
+        snprintf(path, sizeof(path), "%s", (const char *)fr->fr_Drawer);
+        if (AddPart((STRPTR)path, fr->fr_File, sizeof(path))) {
+            snprintf(out, (size_t)outlen, strchr(path, ' ') ? "\"%s\" %%s" : "%s %%s", path);
+            ok = TRUE;
+        }
+    }
+    FreeAslRequest(fr);
+    return ok;
 }
 
 static Object *make_window(struct Screen *scr, int tab)
@@ -309,6 +433,60 @@ static Object *make_window(struct Screen *scr, int tab)
             LAYOUT_AddImage, label("Run for mailto: links: %s is the address, %u the whole link."),
             LAYOUT_AddImage, label("Choose... picks the program; YAM and SimpleMail are set up for you."),
             LAYOUT_AddChild, SpaceObject, End,
+        End,
+        /* Helpers */
+        PAGE_Add, VLayoutObject,
+            LAYOUT_SpaceOuter, TRUE,
+            LAYOUT_AddImage, label("What to do with each kind of file:"),
+            LAYOUT_AddChild, gad[G_HLIST] = ListBrowserObject,
+                GA_ID, G_HLIST, GA_RelVerify, TRUE,
+                LISTBROWSER_ColumnInfo, (ULONG)helper_cols,
+                LISTBROWSER_ColumnTitles, TRUE,
+                LISTBROWSER_Labels, (ULONG)&helper_list,
+                LISTBROWSER_ShowSelected, TRUE,
+            End,
+            CHILD_MinHeight, 80,
+            LAYOUT_AddChild, HLayoutObject,
+                LAYOUT_AddChild, gad[G_HNEW] = ButtonObject,
+                    GA_ID, G_HNEW, GA_RelVerify, TRUE, GA_Text, (ULONG)"_New",
+                End,
+                LAYOUT_AddChild, gad[G_HREMOVE] = ButtonObject,
+                    GA_ID, G_HREMOVE, GA_RelVerify, TRUE, GA_Text, (ULONG)"_Remove", GA_Disabled, TRUE,
+                End,
+            End,
+            CHILD_WeightedHeight, 0,
+            LAYOUT_AddChild, gad[G_HTYPE] = StringObject,
+                GA_ID, G_HTYPE, GA_RelVerify, TRUE, GA_TabCycle, TRUE, GA_Disabled, TRUE,
+                STRINGA_MaxChars, HELPER_TYPE_MAX - 1,
+            End,
+            CHILD_Label, label("Type"),
+            CHILD_WeightedHeight, 0,
+            LAYOUT_AddChild, gad[G_HEXTS] = StringObject,
+                GA_ID, G_HEXTS, GA_RelVerify, TRUE, GA_TabCycle, TRUE, GA_Disabled, TRUE,
+                STRINGA_MaxChars, HELPER_EXTS_MAX - 1,
+            End,
+            CHILD_Label, label("Extensions"),
+            CHILD_WeightedHeight, 0,
+            LAYOUT_AddChild, gad[G_HACTION] = ChooserObject,
+                GA_ID, G_HACTION, GA_RelVerify, TRUE, GA_Disabled, TRUE,
+                CHOOSER_LabelArray, (ULONG)action_labels,
+            End,
+            CHILD_Label, label("Action"),
+            CHILD_WeightedHeight, 0,
+            LAYOUT_AddChild, HLayoutObject,
+                LAYOUT_AddChild, gad[G_HPROG] = StringObject,
+                    GA_ID, G_HPROG, GA_RelVerify, TRUE, GA_TabCycle, TRUE, GA_Disabled, TRUE,
+                    STRINGA_MaxChars, HELPER_PROG_MAX - 1,
+                End,
+                LAYOUT_AddChild, gad[G_HPICK] = ButtonObject,
+                    GA_ID, G_HPICK, GA_RelVerify, TRUE, GA_Text, (ULONG)"Ch_oose...", GA_Disabled, TRUE,
+                End,
+                CHILD_WeightedWidth, 0,
+            End,
+            CHILD_Label, label("Program"),
+            CHILD_WeightedHeight, 0,
+            LAYOUT_AddImage, label("Extensions are checked first, then the type (audio/* is any audio)."),
+            LAYOUT_AddImage, label("In Program, %s stands for the file, which is saved in T: first."),
         End,
         /* Cache */
         PAGE_Add, VLayoutObject,
@@ -446,7 +624,7 @@ static Object *make_window(struct Screen *scr, int tab)
                 CLICKTAB_Current, tab,
                 CLICKTAB_PageGroup, (ULONG)pages,
             End,
-            CHILD_MinWidth, 620,        /* room for all seven tabs and the Network page */
+            CHILD_MinWidth, 620,        /* room for all eight tabs and the Network page */
             LAYOUT_AddChild, HLayoutObject,
                 LAYOUT_EvenSize, TRUE,
                 LAYOUT_AddChild, gad[G_SAVE] = ButtonObject,
@@ -475,7 +653,7 @@ int prefswin_open(struct Screen *scr, const Prefs *current, int tab, const char 
     }
     if (!prefswin_open_classes()) {
         *why = "The Preferences window needs the ReAction gadgets of AmigaOS 3.2 "
-               "(clicktab, chooser, checkbox, getfont, getcolor, integer).";
+               "(clicktab, chooser, checkbox, getfont, getcolor, integer, listbrowser).";
         return -1;
     }
     if (!make_tabs()) {
@@ -484,12 +662,15 @@ int prefswin_open(struct Screen *scr, const Prefs *current, int tab, const char 
     }
     edit = *current;
     memset(gad, 0, sizeof(gad));
+    helper_sel = -1;
+    build_helper_list();
     win_obj = make_window(scr, tab);
     if (!win_obj || !(win = (struct Window *)RA_OpenWindow(win_obj))) {
         if (win_obj)
             DisposeObject(win_obj);
         win_obj = NULL;
         free_tabs();
+        free_helper_list();
         *why = "Can't open the Preferences window.";
         return -1;
     }
@@ -576,6 +757,20 @@ static void collect(Prefs *p)
     if (!p->cache_dir[0])
         strcpy(p->cache_dir, "PROGDIR:Cache");
     p->verify = (int)get(G_VERIFY, CHOOSER_Selected);
+    store_helper();
+    {
+        /* keep only helpers that can match something; Open needs a program */
+        int i, n = 0;
+        for (i = 0; i < edit.nhelpers; i++) {
+            Helper h = edit.helpers[i];
+            if (!h.type[0] && !h.exts[0])
+                continue;
+            if (h.action == HELP_OPEN && !h.program[0])
+                h.action = HELP_SAVE;
+            p->helpers[n++] = h;
+        }
+        p->nhelpers = n;
+    }
 }
 
 int prefswin_handle(Prefs *out)
@@ -625,6 +820,51 @@ int prefswin_handle(Prefs *out)
                     SetGadgetAttrs((struct Gadget *)gad[G_MAIL], win, NULL, STRINGA_TextVal, (ULONG)cmd, TAG_END);
                 break;
             }
+            case G_HLIST:
+                store_helper();
+                helper_sel = (int)(LONG)get(G_HLIST, LISTBROWSER_Selected);
+                if (helper_sel >= edit.nhelpers)
+                    helper_sel = -1;
+                refresh_helper_list();
+                show_helper();
+                break;
+            case G_HTYPE: case G_HEXTS: case G_HPROG: case G_HACTION:
+                store_helper();
+                refresh_helper_list();
+                show_helper();
+                break;
+            case G_HPICK: {
+                char cmd[HELPER_PROG_MAX];
+                if (helper_sel >= 0 && pick_program(win, cmd, sizeof(cmd))) {
+                    SetGadgetAttrs((struct Gadget *)gad[G_HPROG], win, NULL, STRINGA_TextVal, (ULONG)cmd, TAG_END);
+                    store_helper();
+                    refresh_helper_list();
+                }
+                break;
+            }
+            case G_HNEW:
+                store_helper();
+                if (edit.nhelpers < HELPERS_MAX) {
+                    Helper *h = &edit.helpers[edit.nhelpers];
+                    memset(h, 0, sizeof(*h));
+                    h->action = HELP_SAVE;
+                    helper_sel = edit.nhelpers++;
+                    refresh_helper_list();
+                    show_helper();
+                } else {
+                    DisplayBeep(win->WScreen);
+                }
+                break;
+            case G_HREMOVE:
+                if (helper_sel >= 0 && helper_sel < edit.nhelpers) {
+                    memmove(&edit.helpers[helper_sel], &edit.helpers[helper_sel + 1],
+                            sizeof(Helper) * (size_t)(edit.nhelpers - helper_sel - 1));
+                    edit.nhelpers--;
+                    helper_sel = -1;
+                    refresh_helper_list();
+                    show_helper();
+                }
+                break;
             case G_SAVE:   done = PW_SAVE; break;
             case G_USE:    done = PW_USE; break;
             case G_CANCEL: done = PW_CANCEL; break;
@@ -639,6 +879,7 @@ int prefswin_handle(Prefs *out)
         win_obj = NULL;
         win = NULL;
         free_tabs();
+        free_helper_list();
     }
     return done;
 }
@@ -650,6 +891,7 @@ void prefswin_close(void)
         win_obj = NULL;
         win = NULL;
         free_tabs();
+        free_helper_list();
     }
     close_libs();
 }

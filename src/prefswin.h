@@ -7,9 +7,9 @@
 #include "prefs.h"
 
 /* The Preferences window: tabs for Appearance, Fonts, Colours, Images,
-   Apps, Cache and Network, with Save, Use and Cancel like other AmigaOS preferences. */
+   Apps, Helpers, Cache and Network, with Save, Use and Cancel like other AmigaOS preferences. */
 
-enum { PTAB_APPEARANCE, PTAB_FONTS, PTAB_COLOURS, PTAB_IMAGES, PTAB_APPS, PTAB_CACHE, PTAB_NETWORK };
+enum { PTAB_APPEARANCE, PTAB_FONTS, PTAB_COLOURS, PTAB_IMAGES, PTAB_APPS, PTAB_HELPERS, PTAB_CACHE, PTAB_NETWORK };
 enum { PW_NONE, PW_SAVE, PW_USE, PW_CANCEL };
 
 /* Open it (or bring it to the front) showing these settings. 0 on success;

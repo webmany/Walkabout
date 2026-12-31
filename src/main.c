@@ -61,6 +61,7 @@
 #include "bookmarks.h"
 #include "cookies.h"
 #include "handoff.h"
+#include "helpers.h"
 #include <proto/locale.h>
 #include <proto/asl.h>
 #include <libraries/asl.h>
@@ -72,7 +73,7 @@
 #include <devices/inputevent.h>
 #include <devices/timer.h>
 
-#define VERSION_STR "0.8"
+#define VERSION_STR "0.9"
 static const char version_tag[] __attribute__((used)) = "$VER: Walkabout " VERSION_STR " (31.12.2026)";
 
 /* Programs started with Run get the Shell's stack (often only 4 KB).
@@ -431,7 +432,7 @@ static BOOL write_file(const char *name, const char *data, LONG len)
 /* Use: ENV: only. Save: ENV: and ENVARC:, so it lasts past a reboot. */
 static BOOL store_prefs(BOOL archive)
 {
-    static char buf[4096];
+    static char buf[10000];
     int n = prefs_format(&prefs, buf, sizeof(buf));
     BOOL ok = write_file(PREFS_ENV, buf, n);
     if (archive)
@@ -828,7 +829,11 @@ static const char *builtin_page(const char *url)
             "click one, with Options &gt; Choose Mail Program, or on the Apps tab; File &gt; "
             "Send Mail starts it with no address"
             "<li>View &gt; Frame Source shows the HTML of the frame you last clicked in"
+            "</ul>"
+            "<h3>0.9</h3><ul>"
             "<li><tt>gopher://</tt> menus, text, pictures, searches and downloads"
+            "<li>Helpers: choose what happens to each kind of file - let Walkabout show it, save "
+            "it, or open it in another program (Options &gt; General Preferences &gt; Helpers)"
             "<li>Stop now works while a page is loading"
             "</ul>"
             "<h3>0.7</h3><ul>"
@@ -926,6 +931,11 @@ static const char *builtin_page(const char *url)
             "files open or are saved like any other. Addresses starting with ftp. need no "
             "<tt>ftp://</tt>. Log in with <tt>ftp://user:password@host/</tt>; otherwise "
             "Walkabout logs in anonymously."
+            "<dt><b>Helpers</b><dd>The Helpers tab of General Preferences says what to do with "
+            "each kind of file, found by its extension (such as <tt>mod</tt>) or its type (such as "
+            "<tt>audio/x-mod</tt>, or <tt>audio/*</tt> for any sound). A file for a program is "
+            "saved in T: and the program started with it, %s standing for the file. Tracker "
+            "modules have their own entry: point it at your player."
             "<dt><b>Gopher</b><dd><tt>gopher://</tt> menus are shown as lists marked [DIR], "
             "[TXT], [IMG], [BIN] and so on. Text and pictures open, other files are saved, "
             "and [ ? ] items ask what to search for. Addresses starting with gopher. need no "
@@ -1394,9 +1404,14 @@ static void refresh_cancel(void);
 
 static BOOL save_end(int rc, HttpResponse *resp, const char *err);
 static void save_begin(BOOL force);
-static int body_kind(const char *headers, char *disp, int displen);
+static int body_kind(const char *url, const char *headers, char *disp, int displen);
+static BOOL run_async(const char *cmd);
+static void open_buffer(const char *url, const char *disp, const char *data, long len);
+static void launch_helper(int h, const char *path);
+static void temp_path(const char *name, char *out, int outlen);
 static void save_buffer(const char *url, const char *disp, const char *data, long len, const char *title);
-enum { KIND_TEXT, KIND_IMAGE, KIND_SAVE };
+enum { KIND_TEXT, KIND_IMAGE, KIND_SAVE, KIND_OPEN };
+static int body_helper = -1;                /* KIND_OPEN: which helper */
 
 /* Fetch one frame's page (and its style sheets) into f. Returns as
    fetch() does; on an error the frame shows the message. With may_save,
@@ -1422,9 +1437,13 @@ static int fetch_frame(FrameSrc *f, const char *url, int mode, BOOL may_save)
             return 2;
         if (rc == 0) {
             char disp[300];
-            if (force || body_kind(resp.headers, disp, sizeof(disp)) == KIND_SAVE) {
-                save_buffer(final_url[0] ? final_url : url, disp, resp.body, resp.body_len,
-                            force ? "Save Link As" : "Save File As");
+            int kind = body_kind(final_url[0] ? final_url : url, resp.headers, disp, sizeof(disp));
+            if (force || kind == KIND_SAVE || kind == KIND_OPEN) {
+                if (!force && kind == KIND_OPEN)
+                    open_buffer(final_url[0] ? final_url : url, disp, resp.body, resp.body_len);
+                else
+                    save_buffer(final_url[0] ? final_url : url, disp, resp.body, resp.body_len,
+                                force ? "Save Link As" : "Save File As");
                 http_free(&resp);
                 return 2;
             }
@@ -1714,14 +1733,26 @@ static LONG ask(const char *text, const char *gadgets)
 }
 
 /* What to do with a reply that has these headers. */
-static int body_kind(const char *headers, char *disp, int displen)
+static int body_kind(const char *url, const char *headers, char *disp, int displen)
 {
-    char type[100], *c;
+    char type[100], name[110], *c;
+    int h;
     disp[0] = type[0] = '\0';
+    body_helper = -1;
     cache_header(headers, "Content-Disposition", disp, displen);
+    cache_header(headers, "Content-Type", type, sizeof(type));
+    /* the Helpers table first */
+    suggest_filename(url, disp[0] ? disp : NULL, name, sizeof(name));
+    h = helper_match(prefs.helpers, prefs.nhelpers, type, name);
+    if (h >= 0 && prefs.helpers[h].action == HELP_SAVE)
+        return KIND_SAVE;
+    if (h >= 0 && prefs.helpers[h].action == HELP_OPEN) {
+        body_helper = h;
+        return KIND_OPEN;
+    }
     if (disposition_is_attachment(disp))
         return KIND_SAVE;
-    if (cache_header(headers, "Content-Type", type, sizeof(type)) != 0 || !type[0])
+    if (!type[0])
         return KIND_TEXT;
     for (c = type; *c; c++)
         *c = (char)tolower((unsigned char)*c);
@@ -1814,6 +1845,7 @@ typedef struct {
     BOOL force;                         /* save whatever it is */
     BPTR fh;
     char path[512];
+    int helper;                         /* >= 0: open it with this helper */
 } SaveSink;
 static SaveSink save_sink;
 
@@ -1821,11 +1853,16 @@ static int save_want(HttpSink *s, const char *url, const char *headers)
 {
     SaveSink *ss = (SaveSink *)s;
     char disp[300], name[110];
-    if (body_kind(headers, disp, sizeof(disp)) != KIND_SAVE && !ss->force)
+    int kind = body_kind(url, headers, disp, sizeof(disp));
+    if (kind != KIND_SAVE && kind != KIND_OPEN && !ss->force)
         return 0;
     suggest_filename(url, disp[0] ? disp : NULL, name, sizeof(name));
-    if (!ask_save_path(ss->force ? "Save Link As" : "Save File As", name, ss->path, sizeof(ss->path)))
+    if (kind == KIND_OPEN && !ss->force) {
+        ss->helper = body_helper;       /* to T: without asking, then opened */
+        temp_path(name, ss->path, sizeof(ss->path));
+    } else if (!ask_save_path(ss->force ? "Save Link As" : "Save File As", name, ss->path, sizeof(ss->path))) {
         return -1;
+    }
     ss->fh = Open((CONST_STRPTR)ss->path, MODE_NEWFILE);
     if (!ss->fh) {
         char msg[600];
@@ -1851,6 +1888,7 @@ static void save_begin(BOOL force)
     save_sink.base.want = save_want;
     save_sink.base.write = save_write;
     save_sink.force = force;
+    save_sink.helper = -1;
     http_set_sink(&save_sink.base);
 }
 
@@ -1865,7 +1903,10 @@ static BOOL save_end(int rc, HttpResponse *resp, const char *err)
     Close(save_sink.fh);
     save_sink.fh = 0;
     if (rc == 0 && resp->streamed) {
-        say_saved(save_sink.path, save_sink.base.written);
+        if (save_sink.helper >= 0)
+            launch_helper(save_sink.helper, save_sink.path);
+        else
+            say_saved(save_sink.path, save_sink.base.written);
         http_free(resp);
         set_progress(100);
     } else {
@@ -1876,6 +1917,55 @@ static BOOL save_end(int rc, HttpResponse *resp, const char *err)
         set_progress(0);
     }
     return TRUE;
+}
+
+/* Where a file for a helper goes: T: (or RAM: without it). */
+static void temp_path(const char *name, char *out, int outlen)
+{
+    BPTR l = Lock((CONST_STRPTR)"T:", ACCESS_READ);
+    snprintf(out, (size_t)outlen, "%s", l ? "T:" : "RAM:");
+    if (l)
+        UnLock(l);
+    AddPart((STRPTR)out, (CONST_STRPTR)name, (ULONG)outlen);
+}
+
+/* Start helper h on a saved file. */
+static void launch_helper(int h, const char *path)
+{
+    char cmd[HELPER_PROG_MAX + 600], msg[HELPER_PROG_MAX + 700];
+    if (h < 0 || h >= prefs.nhelpers)
+        return;
+    if (helper_command(prefs.helpers[h].program, path, cmd, sizeof(cmd)) == 0 && run_async(cmd)) {
+        char what[HELPER_PROG_MAX + 140];
+        snprintf(what, sizeof(what), "Opened %.100s with %s.", (const char *)FilePart((STRPTR)path),
+                 prefs.helpers[h].program);
+        set_status("%s", what);
+        return;
+    }
+    snprintf(msg, sizeof(msg), "The helper program couldn't be started:\n%s\n\n"
+             "The file is in %s.\n(Options > General Preferences > Helpers)", prefs.helpers[h].program, path);
+    ask(msg, "OK");
+}
+
+/* A file already in memory (from the cache, say) for a helper. */
+static void open_buffer(const char *url, const char *disp, const char *data, long len)
+{
+    char name[110], path[512];
+    BPTR fh;
+    int h = body_helper;
+    suggest_filename(url, disp && disp[0] ? disp : NULL, name, sizeof(name));
+    temp_path(name, path, sizeof(path));
+    fh = Open((CONST_STRPTR)path, MODE_NEWFILE);
+    if (!fh || Write(fh, (APTR)data, len) != len) {
+        if (fh) {
+            Close(fh);
+            DeleteFile((CONST_STRPTR)path);
+        }
+        set_status("Walkabout couldn't write %s.", path);
+        return;
+    }
+    Close(fh);
+    launch_helper(h, path);
 }
 
 /* File > Save As: the page as received. */
@@ -2075,7 +2165,17 @@ static void go(const char *typed, BOOL add_history, int mode)
             }
             if (rc == 0 && !quit_requested) {
                 char disp[300];
-                int kind = body_kind(resp.headers, disp, sizeof(disp));
+                int kind = body_kind(final_url[0] ? final_url : url, resp.headers, disp, sizeof(disp));
+                if (!force && kind == KIND_OPEN) {
+                    loading = FALSE;
+                    set_busy(FALSE);
+                    pulse.frame = 0;
+                    draw_pulse(FALSE);
+                    open_buffer(final_url[0] ? final_url : url, disp, resp.body, resp.body_len);
+                    http_free(&resp);
+                    update_nav_buttons();
+                    return;
+                }
                 if (force || kind == KIND_SAVE) {
                     /* it came from the cache, or Shift-click on a page */
                     loading = FALSE;

@@ -26,6 +26,7 @@ void prefs_defaults(Prefs *p)
     p->http_proxy_port = 8080;
     p->secure_proxy_port = 8080;
     strcpy(p->no_proxy, "localhost, 127.0.0.1");
+    p->nhelpers = helpers_defaults(p->helpers);
     p->mem_cache_kb = 1024;
     p->disk_cache_kb = 5000;
     strcpy(p->cache_dir, "PROGDIR:Cache");
@@ -187,6 +188,15 @@ void prefs_parse(Prefs *p, const char *text, long len)
         for (e = v + strlen(v) - 1; e >= v && (*e == ' ' || *e == '\t'); e--)
             *e = '\0';
 
+        if (strcmp(k, "helpers") == 0) {
+            p->nhelpers = 0;            /* the list that follows replaces ours */
+            continue;
+        }
+        if (strcmp(k, "helper") == 0) {
+            if (p->nhelpers < HELPERS_MAX && helper_parse(v, &p->helpers[p->nhelpers]) == 0)
+                p->nhelpers++;
+            continue;
+        }
         for (j = 0; j < NFIELDS; j++)
             if (strcmp(k, fields[j].key) == 0)
                 set_field(p, &fields[j], v);
@@ -220,6 +230,12 @@ int prefs_format(const Prefs *p, char *out, int outlen)
             break;
         }
         }
+    }
+    ADD("helpers=custom\n");
+    for (j = 0; j < (unsigned)p->nhelpers; j++) {
+        char h[HELPER_TYPE_MAX + HELPER_EXTS_MAX + HELPER_PROG_MAX + 16];
+        helper_format(&p->helpers[j], h, sizeof(h));
+        ADD("helper=%s\n", h);
     }
 #undef ADD
     return n;

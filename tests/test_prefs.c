@@ -13,7 +13,7 @@ static int failures, checks;
 int main(void)
 {
     Prefs p, q;
-    char buf[4096];
+    char buf[10000];
     unsigned long c;
     const char *text;
 
@@ -38,6 +38,21 @@ int main(void)
     prefs_defaults(&q);
     prefs_parse(&q, buf, (long)strlen(buf));
     CHECK(memcmp(&p, &q, sizeof(p)) == 0);
+
+    /* helpers: kept, replaced by a saved list, emptied */
+    CHECK(p.nhelpers == 5);
+    prefs_defaults(&p);
+    p.nhelpers = 1;
+    helper_parse("audio/x-mod;mod;open;Work:Play %s", &p.helpers[0]);
+    prefs_format(&p, buf, sizeof(buf));
+    prefs_defaults(&q);
+    prefs_parse(&q, buf, (long)strlen(buf));
+    CHECK(q.nhelpers == 1 && strcmp(q.helpers[0].program, "Work:Play %s") == 0);
+    prefs_defaults(&q);
+    prefs_parse(&q, "font=times\n", 11);
+    CHECK(q.nhelpers == 5);
+    prefs_parse(&q, "helpers=custom\nhelper=junk\n", 27);
+    CHECK(q.nhelpers == 0);
 
     /* tolerant parsing: spaces, CRLF, comments, junk, bad values ignored */
     prefs_defaults(&q);

@@ -11,6 +11,8 @@ enum { START_HOME, START_BLANK };                 /* browser starts with */
 enum { VERIFY_ONCE, VERIFY_EVERY, VERIFY_NEVER }; /* check cached pages */
 enum { COOKIES_ACCEPT, COOKIES_SAME_SITE, COOKIES_NEVER };
 
+#include "helpers.h"
+
 #define PREFS_URL_MAX  512
 #define PREFS_NAME_MAX 64
 #define PREFS_HOST_MAX 128
@@ -47,6 +49,9 @@ typedef struct Prefs {
 
     char download_dir[PREFS_URL_MAX];  /* where Save offers to put files */
     char mail_program[PREFS_URL_MAX];  /* run for mailto: links; %s address, %u link */
+    /* Helpers: "helpers=custom" then one "helper=" line each */
+    Helper helpers[HELPERS_MAX];
+    int  nhelpers;
 } Prefs;
 
 void prefs_defaults(Prefs *p);
