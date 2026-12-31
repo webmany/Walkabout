@@ -287,6 +287,7 @@ static void add_image(Parser *p, const char *a, int alen)
     im->width = (short)pixel_attr(a, alen, "width");
     im->height = (short)pixel_attr(a, alen, "height");
     im->border = get_attr(a, alen, "border", v, sizeof(v)) ? (short)pixel_attr(a, alen, "border") : -1;
+    im->control = -1;
     p->pending_space = 0;
     p->at_line_start = 0;
 }
@@ -976,6 +977,18 @@ static void input_box(Parser *p, const char *a, int alen)
         break;
     }
     c->value = pool_add(p, val, (long)strlen(val));
+    if (t == FC_SUBMIT && c->image) {
+        /* a picture that sends the form: shown like <img> once it loads */
+        long before = p->doc->nimages;
+        char src[8];
+        if (get_attr(a, alen, "src", src, sizeof(src)) && src[0]) {
+            add_image(p, a, alen);
+            if (p->doc->nimages > before) {
+                p->doc->images[before].control = (short)ci;
+                return;
+            }
+        }
+    }
     if (t != FC_HIDDEN)
         control_item(p, ci, label);
 }
@@ -1023,6 +1036,10 @@ static void select_control(Parser *p, const char *a, int alen, const char *body,
     if (ci < 0)
         return;
     c->opt_first = d->noptions;
+    {
+        char tmp[8];
+        c->multiple = get_attr(a, alen, "multiple", tmp, sizeof(tmp)) ? 1 : 0;
+    }
     while (s < after) {
         const char *gt, *te;
         char attrs[512], text[256], val[256], tmp[8];
@@ -1053,7 +1070,8 @@ static void select_control(Parser *p, const char *a, int alen, const char *body,
             break;
         o->text = pool_add(p, text, (long)strlen(text));
         o->value = get_attr(attrs, an, "value", val, sizeof(val)) ? pool_add(p, val, (long)strlen(val)) : o->text;
-        if (get_attr(attrs, an, "selected", tmp, sizeof(tmp)))
+        o->selected = get_attr(attrs, an, "selected", tmp, sizeof(tmp)) ? 1 : 0;
+        if (o->selected)
             c->selected = (short)(d->noptions - c->opt_first);
         d->noptions++;
         if (++c->nopts >= 1000)

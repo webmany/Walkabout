@@ -365,9 +365,11 @@ int page_control_at(const Page *pg, const struct IBox *box, int mx, int my, long
     if (f < 0)
         return -1;
     it = &pg->doc->items[pg->layout.frags[f].item];
+    *frag = f;
+    if (it->type == IT_IMAGE && pg->doc->images[it->image].control >= 0)
+        return pg->doc->images[it->image].control;      /* an image submit button */
     if (it->type != IT_CONTROL)
         return -1;
-    *frag = f;
     return it->image;
 }
 
@@ -661,26 +663,31 @@ static void draw_control(Page *pg, struct RastPort *rp, const DocItem *it, int x
                 from = len;
             field_line(rp, v, len, from, cur, ix, baseline, iw, y0 + 2, y1 - 2, black);
         } else {
-            /* lines split at newlines; the cursor's line kept in view */
+            /* wrapped lines; the cursor's line kept in view */
+            static int starts[2000];
             struct TextFont *tf = pg->fonts[FIELD_SLOT];
-            int lh = tf->tf_YSize + 1, row = 0, first = 0, cur_row = 0, k, start;
-            for (k = 0; fs && k < fs->cursor && k < len; k++)
-                if (v[k] == '\n')
-                    cur_row++;
-            if (focus && cur_row >= c->rows)
-                first = cur_row - c->rows + 1;
-            start = 0;
-            for (k = 0; k <= len; k++) {
-                if (k == len || v[k] == '\n') {
-                    if (row >= first && row < first + c->rows) {
-                        int by = y0 + 2 + (row - first) * lh + tf->tf_Baseline;
-                        int cur = focus && fs && fs->cursor >= start && fs->cursor <= k ? fs->cursor - start : -1;
-                        field_line(rp, v + start, k - start, 0, cur, ix, by, iw,
-                                   by - tf->tf_Baseline, by - tf->tf_Baseline + tf->tf_YSize - 1, black);
-                    }
-                    row++;
-                    start = k + 1;
-                }
+            int lh = tf->tf_YSize + 1, n, r, cur_row = 0, first;
+            n = forms_wrap(v, len, c->cols, starts, 2000);
+            if (fs)
+                cur_row = forms_wrap_row(starts, n, fs->cursor);
+            first = fs ? fs->scroll : 0;
+            if (focus) {
+                if (cur_row < first)
+                    first = cur_row;
+                if (cur_row >= first + c->rows)
+                    first = cur_row - c->rows + 1;
+                fs->scroll = first;
+            }
+            if (first > n - 1)
+                first = n > 0 ? n - 1 : 0;
+            for (r = first; r < n && r < first + c->rows; r++) {
+                int a = starts[r], e = r + 1 < n ? starts[r + 1] : len;
+                int by = y0 + 2 + (r - first) * lh + tf->tf_Baseline;
+                int cur = focus && r == cur_row ? fs->cursor - a : -1;
+                if (e > a && v[e - 1] == '\n')
+                    e--;
+                field_line(rp, v + a, e - a, 0, cur, ix, by, iw,
+                           by - tf->tf_Baseline, by - tf->tf_Baseline + tf->tf_YSize - 1, black);
             }
         }
         break;
@@ -744,7 +751,20 @@ static void draw_control(Page *pg, struct RastPort *rp, const DocItem *it, int x
         set_font(rp, pg, slot, it->style);
         if (c->type == FC_SELECT) {
             int gx = x1 - 14, gy = (y0 + y1) / 2, k;
-            if (c->nopts > 0 && fs && fs->selected >= 0 && fs->selected < c->nopts) {
+            static char many[80];
+            if (c->multiple && fs) {
+                /* the first option chosen, and how many more */
+                int first, n = forms_options_on(&pg->forms, doc, ci, &first);
+                if (n == 0)
+                    snprintf(many, sizeof(many), "(none)");
+                else if (n == 1)
+                    snprintf(many, sizeof(many), "%s", doc_str(doc, doc->options[c->opt_first + first].text));
+                else
+                    snprintf(many, sizeof(many), "%.60s +%d", doc_str(doc, doc->options[c->opt_first + first].text),
+                             n - 1);
+                t = many;
+                tl = (int)strlen(t);
+            } else if (c->nopts > 0 && fs && fs->selected >= 0 && fs->selected < c->nopts) {
                 t = doc_str(doc, doc->options[c->opt_first + fs->selected].text);
                 tl = (int)strlen(t);
             } else {
@@ -994,6 +1014,68 @@ void page_draw_frag(Page *pg, struct Window *win, const struct IBox *box, long f
     r.MaxY = (WORD)(box->Top + (f->top + f->height - pg->top) > 30000 ? 30000
                     : box->Top + (f->top + f->height - pg->top) - 1);
     draw_page(pg, win->RPort, win->WLayer, box, pg->top, -1, FALSE, 0, &r);
+}
+
+int page_field_point(Page *pg, const struct IBox *box, long frag, int mx, int my)
+{
+    static int starts[2000];
+    const Frag *f = &pg->layout.frags[frag];
+    const DocItem *it = &pg->doc->items[f->item];
+    const DocControl *c = &pg->doc->controls[it->image];
+    FieldState *fs = &pg->forms.f[it->image];
+    struct TextFont *tf = pg->fonts[FIELD_SLOT];
+    struct RastPort rp;
+    struct TextExtent te;
+    int w, above, below, x, y0, a, e, n, row, dx;
+    const char *v = fs->value ? fs->value : "";
+    char stars[256];
+
+    layout_control_size(pg->doc, &pg->measurer, it, &w, &above, &below);
+    x = box->Left + f->x + 1 + BOX_PAD;
+    y0 = box->Top + (int)(f->top - pg->top) + f->baseline - above;
+    InitRastPort(&rp);
+    SetFont(&rp, tf);
+
+    if (c->type == FC_TEXTAREA) {
+        n = forms_wrap(v, fs->len, c->cols, starts, 2000);
+        row = fs->scroll + (my - y0 - 2) / (tf->tf_YSize + 1);
+        if (row < 0) row = 0;
+        if (row > n - 1) row = n - 1;
+        a = starts[row];
+        e = row + 1 < n ? starts[row + 1] : fs->len;
+        if (e > a && row + 1 < n)
+            e--;                        /* not past the newline or the wrap point */
+    } else {
+        a = fs->scroll < fs->len ? fs->scroll : 0;
+        e = fs->len;
+        if (c->type == FC_PASSWORD) {
+            int k;
+            for (k = 0; k < (int)sizeof(stars) - 1 && k < fs->len; k++)
+                stars[k] = '*';
+            stars[k] = '\0';
+            v = stars;
+            if (e > k) e = k;
+        }
+    }
+    dx = mx - x + tf->tf_XSize / 2;     /* nearer the next character past its middle */
+    if (dx <= 0 || e <= a)
+        return a;
+    return a + (int)TextFit(&rp, (STRPTR)(v + a), (UWORD)(e - a), &te, NULL, 1, (UWORD)dx, 32767);
+}
+
+void page_picture_point(Page *pg, const struct IBox *box, long frag, int mx, int my, int *x, int *y)
+{
+    const Frag *f = &pg->layout.frags[frag];
+    const DocItem *it = &pg->doc->items[f->item];
+    int iw = 0, ih = 0, b = 0;
+    long top;
+    if (it->type != IT_IMAGE || !layout_image_box(pg->doc, &pg->measurer, it, &iw, &ih, &b))
+        ih = f->baseline;
+    top = f->top + f->baseline - (ih + 2 * b);     /* pictures sit on the baseline */
+    *x = mx - box->Left - f->x - b;
+    *y = my - box->Top - (int)(top - pg->top) - b;
+    if (*x < 0) *x = 0;
+    if (*y < 0) *y = 0;
 }
 
 long page_control_frag(const Page *pg, int control)

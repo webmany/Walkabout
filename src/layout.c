@@ -73,6 +73,8 @@ void layout_control_size(const Doc *doc, const Measurer *m, const DocItem *it,
             if (tw > side)
                 side = tw;
         }
+        if (c->multiple)                    /* "+3" after the first choice */
+            side += m->text_width(m->ctx, slot, it->style, " +99", 4);
         *w = side + 2 * BOX_PAD + 2 + 16;     /* room for the popup mark */
         break;
     case FC_TEXTAREA:

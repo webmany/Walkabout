@@ -31,6 +31,13 @@ static int init_one(FieldState *f, const DocControl *c, const Doc *doc)
 {
     f->checked = c->checked;
     f->selected = c->selected;
+    if (c->type == FC_SELECT && c->multiple && c->nopts > 0) {
+        int k;
+        if (!f->opts && !(f->opts = malloc((size_t)c->nopts)))
+            return -1;
+        for (k = 0; k < c->nopts; k++)
+            f->opts[k] = doc->options[c->opt_first + k].selected;
+    }
     if (has_text(c->type))
         return set_value(f, doc_str(doc, c->value));
     return 0;
@@ -63,8 +70,10 @@ int forms_init(FormState *fs, const Doc *doc)
 void forms_free(FormState *fs)
 {
     int i;
-    for (i = 0; i < fs->n; i++)
+    for (i = 0; i < fs->n; i++) {
         free(fs->f[i].value);
+        free(fs->f[i].opts);
+    }
     free(fs->f);
     fs->f = NULL;
     fs->n = 0;
@@ -102,6 +111,84 @@ void forms_click(FormState *fs, const Doc *doc, int control)
     }
 }
 
+void forms_toggle_option(FormState *fs, const Doc *doc, int control, int option)
+{
+    if (control < 0 || control >= fs->n || !fs->f[control].opts ||
+        option < 0 || option >= doc->controls[control].nopts)
+        return;
+    fs->f[control].opts[option] = !fs->f[control].opts[option];
+}
+
+int forms_options_on(const FormState *fs, const Doc *doc, int control, int *first)
+{
+    int k, n = 0;
+    *first = -1;
+    if (control < 0 || control >= fs->n || !fs->f[control].opts)
+        return 0;
+    for (k = 0; k < doc->controls[control].nopts; k++)
+        if (fs->f[control].opts[k]) {
+            if (*first < 0)
+                *first = k;
+            n++;
+        }
+    return n;
+}
+
+int forms_wrap(const char *s, int len, int cols, int *starts, int max)
+{
+    int n = 0, ls = 0;
+    if (cols < 1)
+        cols = 1;
+    if (max < 1)
+        return 0;
+    starts[n++] = 0;
+    for (;;) {
+        int e = ls;
+        while (e < len && s[e] != '\n')
+            e++;
+        while (e - ls > cols && n < max) {
+            int k, ns = ls + cols;
+            for (k = ls + cols; k > ls; k--)
+                if (s[k] == ' ') {
+                    ns = k + 1;             /* the space stays at the end of the line */
+                    break;
+                }
+            starts[n++] = ns;
+            ls = ns;
+        }
+        if (e >= len || n >= max)
+            break;
+        starts[n++] = e + 1;
+        ls = e + 1;
+    }
+    return n;
+}
+
+int forms_wrap_row(const int *starts, int n, int pos)
+{
+    int r = 0;
+    while (r + 1 < n && starts[r + 1] <= pos)
+        r++;
+    return r;
+}
+
+#define WRAP_MAX 2000
+
+/* Up or down a shown line in a text area, keeping the column. */
+static void move_row(FieldState *f, const DocControl *c, int delta)
+{
+    static int starts[WRAP_MAX];
+    int n = forms_wrap(f->value, f->len, c->cols, starts, WRAP_MAX);
+    int r = forms_wrap_row(starts, n, f->cursor), col = f->cursor - starts[r], end;
+    r += delta;
+    if (r < 0 || r >= n)
+        return;
+    end = r + 1 < n ? starts[r + 1] : f->len;
+    if (end > starts[r] && r + 1 < n)
+        end--;                          /* not past the newline or wrap point */
+    f->cursor = starts[r] + col < end ? starts[r] + col : end;
+}
+
 int forms_key(FormState *fs, const Doc *doc, int key)
 {
     FieldState *f;
@@ -120,6 +207,12 @@ int forms_key(FormState *fs, const Doc *doc, int key)
     case FK_RIGHT: if (f->cursor < f->len) f->cursor++; return FORMS_CHANGED;
     case FK_HOME:  f->cursor = 0; return FORMS_CHANGED;
     case FK_END:   f->cursor = f->len; return FORMS_CHANGED;
+    case FK_UP:
+    case FK_DOWN:
+        if (c->type != FC_TEXTAREA)
+            return FORMS_NOTHING;
+        move_row(f, c, key == FK_UP ? -1 : 1);
+        return FORMS_CHANGED;
     case FK_BACKSPACE:
         if (f->cursor == 0)
             return FORMS_NOTHING;
@@ -257,15 +350,23 @@ char *forms_encode(const FormState *fs, const Doc *doc, int form, int submitter,
                 put_pair(&o, name, NULL, doc_str(doc, c->value));
             break;
         case FC_SELECT:
-            if (c->nopts > 0 && f->selected >= 0 && f->selected < c->nopts)
+            if (f->opts) {
+                int k;
+                for (k = 0; k < c->nopts; k++)
+                    if (f->opts[k])
+                        put_pair(&o, name, NULL, doc_str(doc, doc->options[c->opt_first + k].value));
+            } else if (c->nopts > 0 && f->selected >= 0 && f->selected < c->nopts)
                 put_pair(&o, name, NULL, doc_str(doc, doc->options[c->opt_first + f->selected].value));
             break;
         case FC_SUBMIT:
             if (i != submitter)
                 break;
             if (c->image) {
-                put_pair(&o, name, ".x", "0");
-                put_pair(&o, name, ".y", "0");
+                char n[16];
+                snprintf(n, sizeof(n), "%d", f->click_x);
+                put_pair(&o, name, ".x", n);
+                snprintf(n, sizeof(n), "%d", f->click_y);
+                put_pair(&o, name, ".y", n);
             } else {
                 put_pair(&o, name, NULL, doc_str(doc, c->value));
             }

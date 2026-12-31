@@ -14,10 +14,11 @@
 <input type=radio name=os value=3.2 checked> 3.2
 <input type=radio name=os value=4> 4.x</td></tr>
 <tr><td valign=top>Notes:</td><td><textarea name=notes rows=3 cols=30>First line
-Second line</textarea></td></tr>
+Second line, which is long enough that it has to wrap onto the next line of the box</textarea></td></tr>
+<tr><td valign=top>Software:</td><td><select name=sw multiple><option selected>Directory Opus<option value=ibrowse>IBrowse<option selected>OctaMED<option>Personal Paint</select></td></tr>
 </table>
 <input type=hidden name=from value=walkabout>
-<input type=submit name=send value="Send (GET)"> <input type=reset>
+<input type=submit name=send value="Send (GET)"> <input type=reset> <input type=image name=go src=button.gif alt=Go>
 </form>
 <hr>
 <form action="/echo" method=post>

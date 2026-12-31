@@ -39,6 +39,7 @@ typedef struct {
     unsigned char type;     /* FC_ */
     unsigned char checked;  /* checkbox, radio: on at first */
     unsigned char image;    /* a submit from <input type=image>: sends name.x, name.y */
+    unsigned char multiple; /* select: more than one option can be chosen */
     short size, maxlength;  /* text fields: width in characters; longest value, 0 = any */
     short rows, cols;       /* textarea */
     long name, value;       /* pool offsets of NUL-terminated strings (value: the
@@ -49,6 +50,7 @@ typedef struct {
 
 typedef struct {
     long text, value;       /* pool offsets; value is what is sent */
+    unsigned char selected; /* chosen at first */
 } DocOption;
 
 #define DOC_MAX_CONTROLS 2000
@@ -100,6 +102,7 @@ typedef struct {
     long  src;              /* pool offset of the src attribute */
     short width, height;    /* from the HTML, 0 if not given */
     short border;           /* border= in pixels, or -1 if not given */
+    short control;          /* <input type=image>: its control, else -1 */
 } DocImage;
 
 #define DOC_MAX_IMAGES 1000

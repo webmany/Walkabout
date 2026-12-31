@@ -50,9 +50,11 @@ Works now:
 - **Find** (Edit > Find, Find Again, or the toolbar): case-insensitive or
   Match case, matches shown selected and scrolled into view
 - **Forms**: text and password fields, check boxes, radio buttons, pop-up
-  menus, text areas, submit and reset buttons; sent with GET or POST
+  menus (including lists where several can be chosen), text areas that wrap,
+  picture buttons, submit and reset buttons; sent with GET or POST
   (URL-encoded, UTF-8 unless the page is Latin-1), so search sites such as
-  FrogFind work. Tab moves between fields, Esc leaves one.
+  FrogFind work. Clicking a field puts the cursor there; Tab moves between
+  fields, Esc leaves one, and the up and down keys move through a text area.
 - **Bookmarks** menu: Add Bookmark, View Bookmarks (reorder and remove),
   kept in `PROGDIR:Bookmarks.html` in Netscape's bookmark file format, so
   bookmarks from Netscape or other browsers can be copied in

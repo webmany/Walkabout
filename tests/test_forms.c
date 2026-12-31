@@ -95,6 +95,58 @@ int main(void)
 
     forms_free(&fs);
     doc_free(d);
+
+    {
+        /* wrapping: at a space where possible, else hard; and at newlines */
+        int st[16], n;
+        n = forms_wrap("aaa bbb cccccccccc\ndd", 21, 5, st, 16);
+        CHECK(n == 5 && st[0] == 0 && st[1] == 4 && st[2] == 8 && st[3] == 13 && st[4] == 19);
+        CHECK(forms_wrap_row(st, n, 5) == 1 && forms_wrap_row(st, n, 20) == 4);
+        CHECK(forms_wrap("", 0, 5, st, 16) == 1);
+        CHECK(forms_wrap("abcde", 5, 5, st, 16) == 1);
+    }
+    {
+        /* up and down in a text area keep the column */
+        const char *h2 = "<form><textarea name=t cols=5>hello world\nab</textarea>"
+                         "<select name=m multiple><option selected>A<option>B<option selected value=c>C</select>"
+                         "<input type=image name=pic src=go.gif alt=Go></form>";
+        Doc *d2 = doc_from_html(h2, (long)strlen(h2));
+        FormState f2;
+        CHECK(d2 && forms_init(&f2, d2) == 0);
+        if (d2) {
+            f2.focus = 0;
+            f2.f[0].cursor = 1;                      /* "h|ello " */
+            CHECK(forms_key(&f2, d2, FK_DOWN) == FORMS_CHANGED && f2.f[0].cursor == 7);   /* "w|orld" */
+            forms_key(&f2, d2, FK_DOWN);
+            CHECK(f2.f[0].cursor == 13);             /* "a|b" */
+            forms_key(&f2, d2, FK_UP);
+            forms_key(&f2, d2, FK_UP);
+            CHECK(f2.f[0].cursor == 1);
+            CHECK(forms_key(&f2, d2, FK_UP) == FORMS_CHANGED && f2.f[0].cursor == 1);
+
+            /* multiple select */
+            {
+                int first;
+                CHECK(d2->controls[1].multiple && forms_options_on(&f2, d2, 1, &first) == 2 && first == 0);
+                forms_toggle_option(&f2, d2, 1, 0);
+                forms_toggle_option(&f2, d2, 1, 1);
+                CHECK(forms_options_on(&f2, d2, 1, &first) == 2 && first == 1);
+            }
+            /* the image button is a picture, sends where it was clicked */
+            CHECK(d2->nimages == 1 && d2->images[0].control == 2 && d2->controls[2].image);
+            f2.f[2].click_x = 12;
+            f2.f[2].click_y = 3;
+            e = forms_encode(&f2, d2, 0, 2, 1);
+            CHECK_STR(e, "t=hello+world%0D%0Aab&m=B&m=c&pic.x=12&pic.y=3");
+            free(e);
+            forms_reset(&f2, d2, 0);
+            e = forms_encode(&f2, d2, 0, -1, 1);
+            CHECK_STR(e, "t=hello+world%0D%0Aab&m=A&m=c");
+            free(e);
+            forms_free(&f2);
+        }
+        doc_free(d2);
+    }
     printf("forms: %d checks, %d failed\n", checks, failures);
     return failures != 0;
 }

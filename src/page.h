@@ -84,6 +84,13 @@ void  page_draw_frag(Page *pg, struct Window *win, const struct IBox *box, long 
    gets its frag. */
 int   page_control_at(const Page *pg, const struct IBox *box, int mx, int my, long *frag);
 
+/* The text position in the text field at frag nearest window point
+   (mx, my), for putting the cursor where it was clicked. */
+int   page_field_point(Page *pg, const struct IBox *box, long frag, int mx, int my);
+
+/* Window point (mx, my) as a point in the picture of image frag. */
+void  page_picture_point(Page *pg, const struct IBox *box, long frag, int mx, int my, int *x, int *y);
+
 /* Where a form control is on the page: its frag, or -1. */
 long  page_control_frag(const Page *pg, int control);
 /* Redraw only the places showing this image (after it has loaded, when

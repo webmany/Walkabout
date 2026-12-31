@@ -666,9 +666,9 @@ static const char *builtin_page(const char *url)
             "<title>What's New</title>"
             "<h1>What's New in Walkabout</h1>"
             "<h3>0.6</h3><ul>"
-            "<li>Forms: text and password fields, check boxes, radio buttons, pop-up menus, "
-            "text areas and buttons. Forms are sent with GET or POST, so search sites such as "
-            "FrogFind work"
+            "<li>Forms: text and password fields, check boxes, radio buttons, pop-up menus "
+            "(some let you choose several), text areas that wrap, and buttons, including picture "
+            "buttons. Forms are sent with GET or POST, so search sites such as FrogFind work"
             "<li>Real tables: columns sized to fit, borders, spans, cell colours and tables "
             "inside tables"
             "<li>Bookmarks: Bookmarks &gt; Add Bookmark, and View Bookmarks to sort or remove them"
@@ -729,9 +729,11 @@ static const char *builtin_page(const char *url)
             "or some failed."
             "<dt><b>Find</b><dd>Edit &gt; Find (Right Amiga-F) or the Find button looks for words "
             "on the page. Press Find again, or Edit &gt; Find Again (Right Amiga-G), for the next one."
-            "<dt><b>Forms</b><dd>Click a text field to type in it; Tab moves to the next one and "
-            "Esc leaves it. Return sends the form, or click its button. Click a pop-up menu to "
-            "choose from its list."
+            "<dt><b>Forms</b><dd>Click a text field to type in it; the cursor goes where you click. "
+            "Tab moves to the next field and Esc leaves it; the up and down keys move through a "
+            "text area. Return sends the form, or click its button. Click a pop-up menu to choose "
+            "from its list; where several can be chosen, each click ticks or unticks one, and a "
+            "click outside the list closes it."
             "<dt><b>Bookmarks</b><dd>Bookmarks &gt; Add Bookmark (Right Amiga-D) keeps the page in the "
             "Bookmarks menu. View Bookmarks (Right Amiga-B) lists them so you can reorder or remove "
             "them. They are kept in PROGDIR:Bookmarks.html, in Netscape's bookmark file format."
@@ -1602,7 +1604,7 @@ static int popup_list(int ci, long frag)
     w = f->w;
     for (k = 0; k < c->nopts; k++) {
         const char *t = doc_str(doc, doc->options[c->opt_first + k].text);
-        int tw = TextLength(&scr->RastPort, (STRPTR)t, (UWORD)strlen(t)) + 12;
+        int tw = TextLength(&scr->RastPort, (STRPTR)t, (UWORD)strlen(t)) + 12 + (c->multiple ? 14 : 0);
         if (tw > w)
             w = tw;
     }
@@ -1662,7 +1664,20 @@ static int popup_list(int ci, long frag)
                 RectFill(pw->RPort, 2, ty, w - 3, ty + lh - 1);
             }
             SetAPen(pw->RPort, o == hot ? pens[FILLTEXTPEN] : pens[TEXTPEN]);
-            Move(pw->RPort, 6, ty + 1 + tf->tf_Baseline);
+            if (c->multiple) {
+                /* a tick in front of the options that are on */
+                if (page.forms.f[ci].opts && page.forms.f[ci].opts[o]) {
+                    int by = ty + lh / 2, j;
+                    for (j = 0; j < 2; j++) {
+                        Move(pw->RPort, 4, by - 1 + j);
+                        Draw(pw->RPort, 7, by + 2 + j);
+                        Draw(pw->RPort, 12, by - 3 + j);
+                    }
+                }
+                Move(pw->RPort, 20, ty + 1 + tf->tf_Baseline);
+            } else {
+                Move(pw->RPort, 6, ty + 1 + tf->tf_Baseline);
+            }
             Text(pw->RPort, (STRPTR)t, (UWORD)strlen(t));
         }
         if (first > 0 || first + rows < c->nopts) {
@@ -1696,7 +1711,13 @@ static int popup_list(int ci, long frag)
                     if (mx >= 0 && mx < w && my >= 2 && my < h - 2) {
                         if (code == SELECTUP) {
                             result = first + (my - 2) / lh;
-                            done = TRUE;
+                            if (c->multiple && result < c->nopts) {
+                                /* stays open: each click turns one on or off */
+                                forms_toggle_option(&page.forms, doc, ci, result);
+                                result = -1;
+                            } else {
+                                done = TRUE;
+                            }
                         }
                     } else if (code == SELECTDOWN) {
                         done = TRUE;            /* a click outside: no change */
@@ -1713,10 +1734,12 @@ static int popup_list(int ci, long frag)
                 if (hot >= first + rows) first = hot - rows + 1;
                 break;
             case IDCMP_VANILLAKEY:
-                if (code == 13) {
+                if (code == 13 && !c->multiple) {
                     result = hot;
                     done = TRUE;
-                } else if (code == 27) {
+                } else if (code == ' ' && c->multiple) {
+                    forms_toggle_option(&page.forms, doc, ci, hot);
+                } else if (code == 13 || code == 27) {
                     done = TRUE;
                 }
                 break;
@@ -1752,7 +1775,7 @@ static BOOL control_press(void)
     case FC_TEXT:
     case FC_PASSWORD:
     case FC_TEXTAREA:
-        page.forms.f[ci].cursor = page.forms.f[ci].len;
+        page.forms.f[ci].cursor = page_field_point(&page, &box, frag, win->MouseX, win->MouseY);
         set_focus(ci);
         redraw_control(ci);
         break;
@@ -1773,15 +1796,21 @@ static BOOL control_press(void)
         int chosen;
         set_focus(-1);
         chosen = popup_list(ci, frag);
-        if (chosen >= 0) {
+        if (chosen >= 0)
             page.forms.f[ci].selected = (short)chosen;
+        if (chosen >= 0 || c->multiple)
             redraw_control(ci);
-        }
         break;
     }
     default:                            /* buttons act when let go over them */
         set_focus(-1);
         pressed_control = ci;
+        if (c->image) {
+            int cx, cy;
+            page_picture_point(&page, &box, frag, win->MouseX, win->MouseY, &cx, &cy);
+            page.forms.f[ci].click_x = (short)cx;
+            page.forms.f[ci].click_y = (short)cy;
+        }
         break;
     }
     return TRUE;
@@ -1841,6 +1870,8 @@ static BOOL control_rawkey(UWORD code)
         return FALSE;
     if (code == 0x4F) key = FK_LEFT;
     else if (code == 0x4E) key = FK_RIGHT;
+    else if ((code == 0x4C || code == 0x4D) && page.doc->controls[ci].type == FC_TEXTAREA)
+        key = code == 0x4C ? FK_UP : FK_DOWN;
     else return FALSE;
     if (forms_key(&page.forms, page.doc, key) == FORMS_CHANGED)
         redraw_control(ci);
