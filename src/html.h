@@ -22,7 +22,9 @@ enum {
     IT_CELL_END,
     IT_ROW_END,
     IT_TABLE_END,
-    IT_CONTROL    /* form control: 'image' indexes doc->controls; text is a button's label */
+    IT_CONTROL,   /* form control: 'image' indexes doc->controls; text is a button's label */
+    IT_BG_START,  /* a block with a CSS background ('color' is the fill) starts... */
+    IT_BG_END     /* ...and ends; always paired */
 };
 
 /* Form controls */
@@ -133,6 +135,17 @@ typedef struct {
 
 /* Parse HTML (any encoding the text module understands). NULL if out of memory. */
 Doc *doc_from_html(const char *src, long len);
+
+/* The same with style sheets: 'css' is the text of the page's linked
+   sheets (NULL if none); its <style> elements are added after them.
+   view_width is the page width in pixels, for @media; 0 turns CSS off
+   (style attributes and <style> too). */
+Doc *doc_from_html_css(const char *src, long len, const char *css, long css_len, int view_width);
+
+/* The addresses of the style sheets a page links to (<link
+   rel=stylesheet>, not alternate or print ones), in order. Each is copied
+   into hrefs[i]; returns how many, at most max. */
+int  html_find_stylesheets(const char *src, long len, char (*hrefs)[512], int max);
 
 /* Show plain text (text/plain pages, View Source) in the fixed font. */
 Doc *doc_from_text(const char *src, long len);

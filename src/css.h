@@ -1,0 +1,70 @@
+#ifndef BB_CSS_H
+#define BB_CSS_H
+
+/* Basic CSS: enough of CSS 1 and 2 to make today's pages readable on a
+   browser that draws like Netscape 3. Style sheets are parsed into rules;
+   for each element the parser asks which properties apply, in cascade
+   order (specificity, then source order, !important on top, the style
+   attribute over all).
+
+   Selectors: type, .class, #id, *, combined (p.note), descendant and
+   child (>) combinators, :link/:visited (treated as matching) and :root.
+   Rules needing what can't be known while reading a page in one pass
+   (:hover, :first-child, siblings, [attributes], ::before...) are skipped.
+   @media is evaluated for a screen of a given width; @supports blocks are
+   read; @font-face, @keyframes and the like are skipped.
+
+   Properties: display, visibility, color, background(-color), font-weight,
+   font-style, font-family (monospace or not), font-size, font, text-align,
+   text-decoration, width (px, %), white-space: nowrap.
+   Portable and tested on the host. */
+
+#define CSS_UNSET (-1)
+
+enum { CSS_DISPLAY_NONE, CSS_DISPLAY_BLOCK, CSS_DISPLAY_INLINE };
+enum { CSS_SIZE_SMALL, CSS_SIZE_NORMAL, CSS_SIZE_H3, CSS_SIZE_H2, CSS_SIZE_H1 };
+
+#define CSS_NO_COLOR 0xFFFFFFFFUL
+
+typedef struct {
+    signed char display;        /* CSS_DISPLAY_ or CSS_UNSET */
+    signed char hidden;         /* visibility: hidden */
+    signed char bold, italic, fixed, underline;    /* 0, 1 or CSS_UNSET */
+    signed char size;           /* CSS_SIZE_ or CSS_UNSET */
+    signed char align;          /* 0 left, 1 centre, 2 right, or CSS_UNSET */
+    signed char nowrap;
+    unsigned long color;        /* 0xRRGGBB or CSS_NO_COLOR */
+    unsigned long background;
+    short width;                /* CSS_UNSET, or pixels (width_pct 0) / percent */
+    unsigned char width_pct;
+} CssStyle;
+
+/* An element as the matcher sees it. */
+typedef struct {
+    const char *tag;            /* lower case */
+    const char *id;             /* or NULL */
+    const char *classes;        /* space-separated, or NULL */
+} CssElem;
+
+typedef struct CssSheet CssSheet;
+
+/* Parse style sheet text (which may be several sheets one after another).
+   view_width is the width in pixels to judge @media (min/max-width) by.
+   Returns NULL only when out of memory. */
+CssSheet *css_parse(const char *text, long len, int view_width);
+void      css_free(CssSheet *sheet);
+int       css_rule_count(const CssSheet *sheet);
+
+/* The style for chain[depth - 1], whose ancestors are chain[0..depth-2]
+   (outermost first). inline_style is its style attribute, or NULL.
+   sheet may be NULL. */
+void css_compute(const CssSheet *sheet, const CssElem *chain, int depth,
+                 const char *inline_style, CssStyle *out);
+
+void css_style_init(CssStyle *s);
+
+/* A CSS colour value ("#abc", "red", "rgb(1,2,3)"): 0xRRGGBB, or
+   CSS_NO_COLOR for transparent, inherit and the like. */
+unsigned long css_color(const char *v, int len);
+
+#endif

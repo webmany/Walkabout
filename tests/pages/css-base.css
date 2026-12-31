@@ -1,0 +1,8 @@
+@import url("css-import.css");
+body { background: #fdf8e8; color: #222; font-family: Helvetica, Arial, sans-serif }
+h1 { color: #8b0000; text-align: center }
+.nav { background: #335; color: #fff; text-align: center }
+.nav ul { display: inline } .nav li { display: inline }
+.nav a { color: #ffd700 }
+.hidden-on-desktop { display: none }
+@media (max-width: 500px) { .wide-only { display: none } }

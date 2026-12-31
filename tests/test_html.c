@@ -462,6 +462,7 @@ static void test_tables(void)
     if (d && layout_run(&lo, d, &fake, 400) == 0) {
         /* the caption spans both columns, unframed */
         CHECK(lo.nboxes == 4 && lo.boxes[1].border == 0 && lo.boxes[1].w == lo.boxes[2].w + lo.boxes[3].w + 2);
+        layout_free(&lo);
     }
     doc_free(d);
 
@@ -583,8 +584,135 @@ static void test_refresh(void)
     doc_free(d);
 }
 
+static void test_css(void)
+{
+    Doc *d;
+    const DocItem *it;
+    char hrefs[4][512];
+    const char *h;
+
+    /* display: none hides an element and all inside it, tags included */
+    CHECK_STR(parse_flat("<style>.ad{display:none}</style><p>one <span class=ad>two <b>three</b>"
+                         "<table><tr><td>x</td></tr></table></span> four"),
+              "one four");
+    CHECK_STR(parse_flat("<p>a <img src=x.gif style=\"display:none\"> b <span hidden>c</span> d"),
+              "a b d");
+    /* a hidden <select> still skips its options */
+    CHECK_STR(parse_flat("<p>a <select style=display:none><option>zz</select> b"), "a b");
+
+    /* display: inline lists become runs of words; display: block breaks */
+    CHECK_STR(parse_flat("<style>ul.menu li{display:inline} ul.menu{display:inline}</style>"
+                         "<ul class=menu><li>Home<li>News</li><li>About</ul>"),
+              "Home News About");
+    CHECK_STR(parse_flat("<style>a.b{display:block}</style><p>x <a class=b href=y>link</a> z"),
+              "x/link/z");
+
+    /* colours, weight, size, monospace; the body's colours */
+    h = "<style>body{background:#102030;color:#eee} .w{font-weight:normal} .c{color:#00ff00}"
+        ".big{font-size:32px} pre, .m{font-family:monospace} h1{font-size:12px}</style>"
+        "<body><p><b class=w>thin</b> <b>bold</b> <span class=c>green <i>gi</i></span> after "
+        "<span class=big>huge</span> <span class=m>mono</span><h1>tiny</h1><b><span style=\"font-weight:400\">"
+        "lean</span>fat</b>";
+    d = doc_from_html(h, (long)strlen(h));
+    CHECK(d && d->bgcolor == 0x102030 && d->text_color == 0xEEEEEE);
+    if (d) {
+        CHECK((it = find_word(d, "thin")) && !(it->style & ST_BOLD));
+        CHECK((it = find_word(d, "bold")) && (it->style & ST_BOLD));
+        CHECK((it = find_word(d, "green")) && it->color == 0x00FF00);
+        CHECK((it = find_word(d, "gi")) && it->color == 0x00FF00 && (it->style & ST_ITALIC));
+        CHECK((it = find_word(d, "after")) && it->color == COLOR_DEFAULT);
+        CHECK((it = find_word(d, "huge")) && it->size == SZ_H1);
+        CHECK((it = find_word(d, "mono")) && (it->style & ST_FIXED));
+        CHECK((it = find_word(d, "tiny")) && it->size == SZ_SMALL && (it->style & ST_BOLD));
+        CHECK((it = find_word(d, "lean")) && !(it->style & ST_BOLD));
+        CHECK((it = find_word(d, "fat")) && (it->style & ST_BOLD));
+    }
+    doc_free(d);
+
+    /* text-align and table colours and widths */
+    h = "<style>.c{text-align:center} td.n{background-color:#ff0;width:30%;text-align:right}"
+        "tr.odd{background:#ccc}</style><div class=c>mid</div>left"
+        "<table><tr class=odd><td>r1</td><td class=n>r2</td></tr></table>";
+    d = doc_from_html(h, (long)strlen(h));
+    if (d) {
+        long i;
+        int cells = 0;
+        CHECK((it = find_word(d, "mid")) && it->align == AL_CENTER);
+        CHECK((it = find_word(d, "left")) && it->align == AL_LEFT);
+        for (i = 0; i < d->nitems; i++)
+            if (d->items[i].type == IT_CELL) {
+                const DocBox *b = &d->boxes[d->items[i].image];
+                if (cells == 0)
+                    CHECK(b->bgcolor == 0xCCCCCC);
+                else
+                    CHECK(b->bgcolor == 0xFFFF00 && b->width == 30 && b->width_pct && b->align == AL_RIGHT);
+                cells++;
+            }
+        CHECK(cells == 2);
+    }
+    doc_free(d);
+
+    /* linked sheets come first, then <style>; the page's own wins on order */
+    h = "<link rel=stylesheet href=a.css><link rel=\"alternate stylesheet\" href=b.css>"
+        "<link rel=stylesheet media=print href=c.css><link rel=icon href=i.ico>"
+        "<script>document.write('<link rel=stylesheet href=no.css>')</script>"
+        "<LINK REL=StyleSheet HREF=\"d.css\" media=\"screen,print\">"
+        "<style>p{color:#0000ff}</style><p>word";
+    CHECK(html_find_stylesheets(h, (long)strlen(h), hrefs, 4) == 2);
+    CHECK(strcmp(hrefs[0], "a.css") == 0 && strcmp(hrefs[1], "d.css") == 0);
+    d = doc_from_html_css(h, (long)strlen(h), "p{color:#ff0000} p{font-style:italic}", 37, 640);
+    CHECK(d && (it = find_word(d, "word")) && it->color == 0x0000FF && (it->style & ST_ITALIC));
+    doc_free(d);
+
+    /* block backgrounds: paired items, and a box under the text */
+    {
+        const char *cases[] = {
+            "<style>.n{background:#335}</style><div class=n>a</div>b",
+            "<style>.n{background:#335}</style><div class=n>never closed",
+            "<style>.n{background:#335}</style><table><tr><td><div class=n>in cell</td></tr></table>",
+            "<style>span{background:#335}</style><p>an <span>inline</span> one has none",
+        };
+        int k;
+        for (k = 0; k < 4; k++) {
+            Layout lo;
+            long i;
+            int starts = 0, ends = 0, blocks = 0;
+            d = doc_from_html(cases[k], (long)strlen(cases[k]));
+            CHECK(d != NULL);
+            if (!d)
+                continue;
+            for (i = 0; i < d->nitems; i++) {
+                if (d->items[i].type == IT_BG_START) {
+                    starts++;
+                    CHECK(d->items[i].color == 0x333355);
+                }
+                ends += d->items[i].type == IT_BG_END;
+            }
+            CHECK(starts == ends && starts == (k < 3));
+            memset(&lo, 0, sizeof(lo));
+            if (layout_run(&lo, d, &fake, 400) == 0) {
+                for (i = 0; i < lo.nboxes; i++)
+                    if (lo.boxes[i].kind == LB_BLOCK) {
+                        blocks++;
+                        CHECK(lo.boxes[i].bg == 0x333355 && lo.boxes[i].h > 10 && lo.boxes[i].w > 0);
+                    }
+                layout_free(&lo);
+            }
+            CHECK(blocks == (k < 3));
+            doc_free(d);
+        }
+    }
+
+    /* an unclosed element inside another closes with it */
+    CHECK_STR(parse_flat("<style>.x{color:red}</style><div class=x><b>a</div>b"), "a/b");
+    d = doc_from_html("<style>.x{color:red}</style><div class=x><span>a</div>b", 55);
+    CHECK(d && (it = find_word(d, "b")) && it->color == COLOR_DEFAULT);
+    doc_free(d);
+}
+
 int main(void)
 {
+    test_css();
     test_refresh();
     test_forms();
     test_tables();

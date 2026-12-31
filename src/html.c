@@ -7,11 +7,29 @@
 
 #include "html.h"
 #include "text.h"
+#include "css.h"
 
 #define MAX_NEST  16
 #define WORD_MAX  512
 #define MAX_TABLES 12
 #define URL_MAX_ATTR 1024
+#define MAX_ELEMS 64
+
+/* An open element, for CSS: what selectors match against, and what its
+   style changed (put back when it closes). */
+typedef struct {
+    char tag[16];
+    char id[32];
+    char classes[96];
+    unsigned char in_hidden;     /* it, or one around it, is not shown */
+    unsigned char own_hidden;    /* it made the page hidden from here */
+    unsigned char skip;          /* its tags aren't acted on (display: inline on a block) */
+    unsigned char made_block;    /* display: block on an inline element */
+    unsigned char has_bg;        /* it started a background (IT_BG_START) */
+    signed char bold, italic, fixed, underline, size;     /* CSS, or CSS_UNSET */
+    short saved_ncolors;         /* -1 if it set no colour */
+    short saved_naligns;         /* -1 if it set no alignment */
+} Elem;
 
 /* Case-insensitive compare (libnix may lack strcasecmp). */
 static int ci_eq(const char *a, const char *b)
@@ -62,6 +80,13 @@ typedef struct {
     int ntables;
     int in_structure;            /* adding a table item (no implicit cell) */
     int form;                    /* the open <form>, or -1 */
+    /* CSS */
+    const CssSheet *css;
+    int view_width;
+    Elem elems[MAX_ELEMS];
+    int nelems;
+    int hidden;                  /* inside display: none */
+    signed char eff_bold, eff_italic, eff_fixed, eff_underline, eff_size;   /* or CSS_UNSET */
 } Parser;
 
 /* ------------------------------------------------------------------ */
@@ -125,7 +150,7 @@ static DocItem *add_item(Parser *p, int type, const char *text, long len)
     if (p->ntables && !p->in_structure && !p->tables[p->ntables - 1].in_cell) {
         /* Content between cells: breaks and gaps are dropped, anything
            else goes in a cell of its own, as browsers of the time did. */
-        if (type == IT_BLOCK || type == IT_BREAK)
+        if (type == IT_BLOCK || type == IT_BREAK || type == IT_BG_START || type == IT_BG_END)
             return NULL;
         open_cell(p, "", 0, 0);
     }
@@ -142,11 +167,12 @@ static DocItem *add_item(Parser *p, int type, const char *text, long len)
     it = &d->items[d->nitems++];
     memset(it, 0, sizeof(*it));
     it->type = (unsigned char)type;
-    it->style = (unsigned char)((p->bold || (p->heading && p->heading <= 6) ? ST_BOLD : 0) |
-                                (p->italic ? ST_ITALIC : 0) |
-                                (p->underline ? ST_UNDERLINE : 0) |
-                                (p->fixed || p->pre ? ST_FIXED : 0));
-    it->size = (unsigned char)cur_size(p);
+    it->style = (unsigned char)(((p->eff_bold != CSS_UNSET ? p->eff_bold : (p->bold || (p->heading && p->heading <= 6)))
+                                     ? ST_BOLD : 0) |
+                                ((p->eff_italic != CSS_UNSET ? p->eff_italic : p->italic) ? ST_ITALIC : 0) |
+                                ((p->eff_underline != CSS_UNSET ? p->eff_underline : p->underline) ? ST_UNDERLINE : 0) |
+                                ((p->eff_fixed != CSS_UNSET ? p->eff_fixed : (p->fixed || p->pre)) ? ST_FIXED : 0));
+    it->size = (unsigned char)(p->eff_size != CSS_UNSET ? p->eff_size : cur_size(p));
     it->align = (unsigned char)cur_align(p);
     indent = p->indent + p->dd;
     it->indent = (unsigned char)(indent > 40 ? 40 : indent);
@@ -173,6 +199,8 @@ static void flush_word(Parser *p)
 
 static void add_char(Parser *p, char c)
 {
+    if (p->hidden)
+        return;
     if (p->wlen == WORD_MAX - 1) {
         /* Very long word: emit what we have; the rest follows with no space,
            so the layout keeps the pieces together. */
@@ -608,6 +636,8 @@ static void decode_into(const char *src, int srclen, char *out, int outlen)
 
 static void text_char(Parser *p, unsigned char c)
 {
+    if (p->hidden)
+        return;
     if (p->pre) {
         if (c == '\n') {
             if (p->pre_skip_nl && p->wlen == 0 && p->at_line_start) {
@@ -1082,7 +1112,7 @@ static void select_control(Parser *p, const char *a, int alen, const char *body,
 
 /* Handle one tag. Returns where parsing continues (raw-text elements skip
    ahead past their closing tag). */
-static const char *handle_tag(Parser *p, const char *name, int closing,
+static const char *tag_action(Parser *p, const char *name, int closing,
                               const char *a, int alen, const char *after, const char *end)
 {
     char v[URL_MAX_ATTR];
@@ -1289,6 +1319,469 @@ static const char *handle_tag(Parser *p, const char *name, int closing,
 
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* CSS: the open elements                                              */
+
+static int in_list(const char *tag, const char *const *list)
+{
+    for (; *list; list++)
+        if (strcmp(tag, *list) == 0)
+            return 1;
+    return 0;
+}
+
+static const char *const void_tags[] = { "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr", "keygen", "basefont", "frame", "isindex",
+    "spacer", "bgsound", NULL };
+/* Tags whose content the parser reads itself, up to their end tag */
+static const char *const raw_tags[] = { "script", "style", "title", "textarea", "select", NULL };
+/* Blocks that display: inline turns into plain runs of text */
+static const char *const inlinable[] = { "p", "div", "li", "ul", "ol", "dl", "dt", "dd", "h1", "h2",
+    "h3", "h4", "h5", "h6", "center", "blockquote", "address", "header", "footer", "nav", "section",
+    "article", "aside", "main", "figure", "figcaption", NULL };
+/* Elements that end an open <p> */
+static const char *const closes_p[] = { "p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol",
+    "dl", "table", "pre", "blockquote", "form", "center", "address", "header", "footer", "section",
+    "article", "nav", "aside", "main", "figure", "fieldset", "menu", "dir", "listing", "xmp", NULL };
+static const char *const inline_tags[] = { "a", "span", "b", "i", "u", "em", "strong", "font",
+    "label", "small", "big", "code", "tt", "kbd", "samp", "cite", "abbr", "acronym", "sub", "sup",
+    "var", "dfn", "q", "s", "strike", "time", "mark", NULL };
+static const char *const block_tags[] = { "p", "div", "li", "ul", "ol", "dl", "dt", "dd", "h1", "h2",
+    "h3", "h4", "h5", "h6", "center", "blockquote", "address", "header", "footer", "nav", "section",
+    "article", "aside", "main", "figure", "figcaption", "pre", "caption", "form", "fieldset", NULL };
+/* Table parts are never hidden: that would unbalance the table */
+static const char *const keep_shown[] = { "tr", "td", "th", "tbody", "thead", "tfoot", "caption",
+    "body", "html", NULL };
+
+static int to_size(int css_size)
+{
+    switch (css_size) {
+    case CSS_SIZE_SMALL: return SZ_SMALL;
+    case CSS_SIZE_H3:    return SZ_H3;
+    case CSS_SIZE_H2:    return SZ_H2;
+    case CSS_SIZE_H1:    return SZ_H1;
+    }
+    return SZ_NORMAL;
+}
+
+/* What the open elements make text look like, innermost first: a CSS
+   value, or what the tag itself does. CSS_UNSET leaves it to the
+   counters, which are right for plain HTML. */
+static void recompute(Parser *p)
+{
+    static const char *const bold_tags[] = { "b", "strong", "th", "h1", "h2", "h3", "h4", "h5", "h6", NULL };
+    static const char *const italic_tags[] = { "i", "em", "cite", "var", "dfn", "address", NULL };
+    static const char *const fixed_tags[] = { "tt", "code", "kbd", "samp", "pre", "listing", "xmp", NULL };
+    static const char *const underline_tags[] = { "u", "ins", NULL };
+    int i, any_css = 0;
+    p->eff_bold = p->eff_italic = p->eff_fixed = p->eff_underline = p->eff_size = CSS_UNSET;
+    for (i = 0; i < p->nelems && !any_css; i++) {
+        const Elem *e = &p->elems[i];
+        any_css = e->bold != CSS_UNSET || e->italic != CSS_UNSET || e->fixed != CSS_UNSET ||
+                  e->underline != CSS_UNSET || e->size != CSS_UNSET;
+    }
+    if (!any_css)
+        return;
+    for (i = p->nelems - 1; i >= 0; i--) {
+        const Elem *e = &p->elems[i];
+        if (p->eff_bold == CSS_UNSET)
+            p->eff_bold = e->bold != CSS_UNSET ? e->bold : in_list(e->tag, bold_tags) ? 1 : CSS_UNSET;
+        if (p->eff_italic == CSS_UNSET)
+            p->eff_italic = e->italic != CSS_UNSET ? e->italic : in_list(e->tag, italic_tags) ? 1 : CSS_UNSET;
+        if (p->eff_fixed == CSS_UNSET)
+            p->eff_fixed = e->fixed != CSS_UNSET ? e->fixed : in_list(e->tag, fixed_tags) ? 1 : CSS_UNSET;
+        if (p->eff_underline == CSS_UNSET)
+            p->eff_underline = e->underline != CSS_UNSET ? e->underline :
+                               in_list(e->tag, underline_tags) ? 1 : CSS_UNSET;
+        if (p->eff_size == CSS_UNSET) {
+            if (e->size != CSS_UNSET)
+                p->eff_size = (signed char)to_size(e->size);
+            else if (e->tag[0] == 'h' && e->tag[1] >= '1' && e->tag[1] <= '6' && !e->tag[2])
+                p->eff_size = (signed char)(e->tag[1] == '1' ? SZ_H1 : e->tag[1] == '2' ? SZ_H2 :
+                                            e->tag[1] == '3' ? SZ_H3 : e->tag[1] == '4' ? SZ_NORMAL : SZ_SMALL);
+            else if (strcmp(e->tag, "small") == 0)
+                p->eff_size = SZ_SMALL;
+            else if (strcmp(e->tag, "big") == 0)
+                p->eff_size = SZ_H3;
+        }
+    }
+}
+
+/* Close the top element: undo what it did, and act on its end tag
+   unless it was hidden or skipped. */
+static void pop_elem(Parser *p, const char *end)
+{
+    Elem *e = &p->elems[p->nelems - 1];
+    int act = !e->in_hidden && !e->skip;
+    char tag[16];
+    strcpy(tag, e->tag);
+    if (e->has_bg) {
+        flush_word(p);
+        add_item(p, IT_BG_END, NULL, 0);
+        p->at_line_start = 1;
+        p->pending_space = 0;
+    }
+    if (e->made_block && !e->in_hidden)
+        block(p, 0);
+    if (e->saved_ncolors >= 0 && p->ncolors > e->saved_ncolors)
+        p->ncolors = e->saved_ncolors;
+    if (e->saved_naligns >= 0 && p->naligns > e->saved_naligns)
+        p->naligns = e->saved_naligns;
+    if (e->own_hidden)
+        p->hidden--;
+    p->nelems--;
+    recompute(p);
+    if (act)
+        tag_action(p, tag, 1, "", 0, end, end);
+}
+
+/* The innermost open 'tag' before any of 'stops', or -1. */
+static int find_open(const Parser *p, const char *tag, const char *const *stops)
+{
+    int i;
+    for (i = p->nelems - 1; i >= 0; i--) {
+        if (strcmp(p->elems[i].tag, tag) == 0)
+            return i;
+        if (stops && in_list(p->elems[i].tag, stops))
+            return -1;
+    }
+    return -1;
+}
+
+static void close_to(Parser *p, int k, const char *end)
+{
+    while (k >= 0 && p->nelems > k)
+        pop_elem(p, end);
+}
+
+/* Tags that end open ones without saying so: <p> before a block, a new
+   <li>, <dt>/<dd>, <tr>, <td>/<th>, <option>. */
+static void implied_ends(Parser *p, const char *tag, const char *end)
+{
+    static const char *const p_stops[] = { "td", "th", "table", "button", "body", "html", "li", "dd", NULL };
+    static const char *const li_stops[] = { "ul", "ol", "menu", "dir", "table", "td", "th", NULL };
+    static const char *const dl_stops[] = { "dl", "table", "td", "th", NULL };
+    static const char *const tr_stops[] = { "table", NULL };
+    static const char *const td_stops[] = { "tr", "table", NULL };
+    static const char *const opt_stops[] = { "select", NULL };
+    if (in_list(tag, closes_p))
+        close_to(p, find_open(p, "p", p_stops), end);
+    if (strcmp(tag, "li") == 0)
+        close_to(p, find_open(p, "li", li_stops), end);
+    if (strcmp(tag, "dt") == 0 || strcmp(tag, "dd") == 0) {
+        int a = find_open(p, "dt", dl_stops), b = find_open(p, "dd", dl_stops);
+        close_to(p, a > b ? a : b, end);
+    }
+    if (strcmp(tag, "tr") == 0)
+        close_to(p, find_open(p, "tr", tr_stops), end);
+    if (strcmp(tag, "td") == 0 || strcmp(tag, "th") == 0) {
+        int a = find_open(p, "td", td_stops), b = find_open(p, "th", td_stops);
+        close_to(p, a > b ? a : b, end);
+    }
+    if (strcmp(tag, "option") == 0)
+        close_to(p, find_open(p, "option", opt_stops), end);
+}
+
+/* The style the sheets and the style attribute give an element with
+   these attributes, inside the open ones. Fills e's id and classes. */
+static void style_for(Parser *p, const char *tag, const char *a, int alen, Elem *e, CssStyle *st)
+{
+    static CssElem chain[MAX_ELEMS + 1];
+    static char style[1024];
+    int i, n = 0, has_style;
+    char v[8];
+
+    e->id[0] = e->classes[0] = '\0';
+    has_style = p->view_width > 0 && get_attr(a, alen, "style", style, sizeof(style));
+    if (!p->css && !has_style) {
+        css_style_init(st);
+    } else {
+        get_attr(a, alen, "id", e->id, sizeof(e->id));
+        get_attr(a, alen, "class", e->classes, sizeof(e->classes));
+        for (i = 0; i < p->nelems; i++, n++) {
+            chain[n].tag = p->elems[i].tag;
+            chain[n].id = p->elems[i].id[0] ? p->elems[i].id : NULL;
+            chain[n].classes = p->elems[i].classes[0] ? p->elems[i].classes : NULL;
+        }
+        chain[n].tag = tag;
+        chain[n].id = e->id[0] ? e->id : NULL;
+        chain[n].classes = e->classes[0] ? e->classes : NULL;
+        css_compute(p->css, chain, n + 1, has_style ? style : NULL, st);
+    }
+    if (get_attr(a, alen, "hidden", v, sizeof(v)))
+        st->display = CSS_DISPLAY_NONE;
+}
+
+/* Colours, widths and alignment from CSS on the table item just added. */
+static void style_box(Parser *p, const char *tag, const CssStyle *st)
+{
+    Doc *d = p->doc;
+    DocBox *b;
+    if (!d->nboxes || (st->background == CSS_NO_COLOR && st->width == CSS_UNSET &&
+                       st->align == CSS_UNSET && st->nowrap == CSS_UNSET))
+        return;
+    b = &d->boxes[d->nboxes - 1];
+    if (st->background != CSS_NO_COLOR) {
+        b->bgcolor = st->background;
+        if (p->ntables && strcmp(tag, "tr") == 0)
+            p->tables[p->ntables - 1].row_bg = st->background;
+        else if (p->ntables && strcmp(tag, "table") == 0)
+            p->tables[p->ntables - 1].table_bg = st->background;
+    }
+    if (st->width != CSS_UNSET && strcmp(tag, "tr") != 0) {
+        b->width = st->width;
+        b->width_pct = st->width_pct;
+    }
+    if (st->align != CSS_UNSET && strcmp(tag, "table") != 0) {
+        b->align = (unsigned char)st->align;
+        if (p->ntables && strcmp(tag, "tr") == 0)
+            p->tables[p->ntables - 1].row_align = (unsigned char)st->align;
+        else if ((strcmp(tag, "td") == 0 || strcmp(tag, "th") == 0) && p->naligns > 0 && p->naligns <= MAX_NEST)
+            p->aligns[p->naligns - 1] = st->align;      /* what the cell started with */
+    }
+    if (st->nowrap == 1)
+        b->nowrap = 1;
+}
+
+static const char *handle_tag(Parser *p, const char *name, int closing,
+                              const char *a, int alen, const char *after, const char *end)
+{
+    CssStyle st;
+    Elem *e;
+    int was_hidden = p->hidden > 0, i;
+
+    flush_word(p);
+    if (closing) {
+        for (i = p->nelems - 1; i >= 0; i--)
+            if (strcmp(p->elems[i].tag, name) == 0)
+                break;
+        if (i < 0)                       /* not open (or too deep to follow) */
+            return was_hidden ? after : tag_action(p, name, 1, a, alen, after, end);
+        close_to(p, i + 1, after);       /* the ones left open inside it */
+        pop_elem(p, after);
+        return after;
+    }
+
+    if (in_list(name, void_tags)) {
+        if (was_hidden)
+            return after;
+        if (p->css || alen > 4) {
+            Elem tmp;
+            style_for(p, name, a, alen, &tmp, &st);
+            if (st.display == CSS_DISPLAY_NONE || st.hidden == 1)
+                return after;
+        }
+        if (strcmp(name, "hr") == 0)
+            implied_ends(p, name, after);
+        return tag_action(p, name, 0, a, alen, after, end);
+    }
+
+    if (!was_hidden)
+        implied_ends(p, name, after);
+    if (p->nelems == MAX_ELEMS) {        /* too deep to follow: as before */
+        if (was_hidden)
+            return in_list(name, raw_tags) ? skip_raw(after, end, name, NULL, 0) : after;
+        return tag_action(p, name, 0, a, alen, after, end);
+    }
+
+    e = &p->elems[p->nelems];
+    memset(e, 0, sizeof(*e));
+    snprintf(e->tag, sizeof(e->tag), "%s", name);
+    e->saved_ncolors = e->saved_naligns = -1;
+    e->bold = e->italic = e->fixed = e->underline = e->size = CSS_UNSET;
+    if (was_hidden) {
+        css_style_init(&st);
+        e->in_hidden = 1;
+    } else {
+        style_for(p, name, a, alen, e, &st);
+        if ((st.display == CSS_DISPLAY_NONE || st.hidden == 1) && !in_list(name, keep_shown)) {
+            e->in_hidden = e->own_hidden = 1;
+            p->hidden++;
+        }
+    }
+    p->nelems++;
+
+    if (e->in_hidden) {
+        if (in_list(name, raw_tags)) {   /* skip what it holds, and its end tag */
+            after = skip_raw(after, end, name, NULL, 0);
+            if (e->own_hidden)
+                p->hidden--;
+            p->nelems--;
+        }
+        return after;
+    }
+
+    /* what CSS changes */
+    e->bold = st.bold;
+    e->italic = st.italic;
+    e->fixed = st.fixed;
+    e->underline = st.underline;
+    e->size = st.size;
+    if (strcmp(name, "body") == 0 || strcmp(name, "html") == 0) {
+        if (st.background != CSS_NO_COLOR)
+            p->doc->bgcolor = st.background;
+        if (st.color != CSS_NO_COLOR)
+            p->doc->text_color = st.color;
+    }
+    if (st.display == CSS_DISPLAY_INLINE && in_list(name, inlinable)) {
+        e->skip = 1;
+        p->pending_space = 1;
+    } else if (st.display == CSS_DISPLAY_BLOCK && in_list(name, inline_tags)) {
+        e->made_block = 1;
+        block(p, 0);
+    }
+    recompute(p);
+
+    if (!e->skip && !in_list(name, raw_tags)) {
+        long boxes = p->doc->nboxes;
+        after = tag_action(p, name, 0, a, alen, after, end);
+        if (p->doc->nboxes > boxes)
+            style_box(p, name, &st);
+    }
+    /* After the tag's own work (a table cell saves the colours and
+       alignment it starts with, and puts them back at its end). */
+    e = &p->elems[p->nelems - 1];
+    if (st.color != CSS_NO_COLOR && strcmp(name, "body") != 0 && strcmp(name, "html") != 0 &&
+        p->ncolors < MAX_NEST) {
+        e->saved_ncolors = (short)p->ncolors;
+        p->colors[p->ncolors++] = st.color;
+    }
+    if (st.align != CSS_UNSET && (in_list(name, block_tags) || e->made_block)) {
+        e->saved_naligns = (short)p->naligns;
+        push_align(p, st.align);
+    }
+    if (st.background != CSS_NO_COLOR && (in_list(name, block_tags) || e->made_block) && !e->skip &&
+        !(p->ntables && !p->tables[p->ntables - 1].in_cell)) {
+        DocItem *it;
+        flush_word(p);
+        it = add_item(p, IT_BG_START, NULL, 0);
+        if (it) {
+            it->color = st.background;
+            e->has_bg = 1;
+        }
+        p->at_line_start = 1;
+        p->pending_space = 0;
+    }
+    if (in_list(name, raw_tags) && !e->skip) {
+        /* it reads its own end tag: close it here, without acting again */
+        after = tag_action(p, name, 0, a, alen, after, end);
+        e->skip = 1;
+        pop_elem(p, after);
+    }
+    return after;
+}
+
+/* Find the end of a raw element's text: the start of its end tag. */
+static const char *raw_text_end(const char *body, const char *end, const char *name)
+{
+    size_t n = strlen(name);
+    const char *s;
+    for (s = body; s + 1 < end; s++)
+        if (s[0] == '<' && s[1] == '/' && (size_t)(end - s) > n + 1 && ci_prefix(s + 2, name, n))
+            return s;
+    return end;
+}
+
+static const char *skip_comment(const char *p, const char *end)
+{
+    const char *c = p + 3;
+    while (c + 2 < end && !(c[0] == '-' && c[1] == '-' && c[2] == '>'))
+        c++;
+    return c;
+}
+
+/* All the <style> elements' text, after 'ext' (the linked sheets). */
+static char *gather_styles(const char *s, long len, const char *ext, long ext_len, long *out_len)
+{
+    const char *end = s + len, *p = s;
+    long cap = ext_len + 1024, n = 0;
+    char *out = malloc((size_t)cap + 1);
+    if (!out)
+        return NULL;
+    if (ext && ext_len > 0) {
+        memcpy(out, ext, (size_t)ext_len);
+        n = ext_len;
+        out[n++] = '\n';
+    }
+    while (p < end) {
+        const char *lt = memchr(p, '<', (size_t)(end - p));
+        if (!lt || end - lt < 7)
+            break;
+        p = lt + 1;
+        if (ci_prefix(p, "script", 6)) {
+            p = skip_raw(p, end, "script", NULL, 0);
+        } else if (ci_prefix(p, "!--", 3)) {
+            p = skip_comment(p, end);
+        } else if (ci_prefix(p, "style", 5) && (isspace((unsigned char)p[5]) || p[5] == '>')) {
+            const char *a = p + 5, *gt = memchr(a, '>', (size_t)(end - a)), *body, *te;
+            char media[64];
+            if (!gt)
+                break;
+            body = gt + 1;
+            te = raw_text_end(body, end, "style");
+            media[0] = '\0';
+            get_attr(a, (int)(gt - a), "media", media, sizeof(media));
+            if (!media[0] || strstr(media, "screen") || strstr(media, "all")) {
+                long add = (long)(te - body);
+                if (n + add + 2 > cap) {
+                    char *no;
+                    while (n + add + 2 > cap)
+                        cap *= 2;
+                    no = realloc(out, (size_t)cap + 1);
+                    if (!no) {
+                        free(out);
+                        return NULL;
+                    }
+                    out = no;
+                }
+                memcpy(out + n, body, (size_t)add);
+                n += add;
+                out[n++] = '\n';
+            }
+            p = te;
+        }
+    }
+    out[n] = '\0';
+    *out_len = n;
+    return out;
+}
+
+int html_find_stylesheets(const char *s, long len, char (*hrefs)[512], int max)
+{
+    const char *end = s + len, *p = s;
+    int n = 0;
+    while (p < end && n < max) {
+        const char *lt = memchr(p, '<', (size_t)(end - p));
+        if (!lt || end - lt < 6)
+            break;
+        p = lt + 1;
+        if (ci_prefix(p, "script", 6)) {
+            p = skip_raw(p, end, "script", NULL, 0);
+        } else if (ci_prefix(p, "!--", 3)) {
+            p = skip_comment(p, end);
+        } else if (ci_prefix(p, "link", 4) && isspace((unsigned char)p[4])) {
+            const char *a = p + 4, *gt = memchr(a, '>', (size_t)(end - a));
+            char rel[64], media[64];
+            int k;
+            if (!gt)
+                break;
+            rel[0] = media[0] = '\0';
+            get_attr(a, (int)(gt - a), "rel", rel, sizeof(rel));
+            get_attr(a, (int)(gt - a), "media", media, sizeof(media));
+            for (k = 0; rel[k]; k++)
+                rel[k] = (char)tolower((unsigned char)rel[k]);
+            for (k = 0; media[k]; k++)
+                media[k] = (char)tolower((unsigned char)media[k]);
+            if (strstr(rel, "stylesheet") && !strstr(rel, "alternate") &&
+                (!media[0] || strstr(media, "screen") || strstr(media, "all")) &&
+                get_attr(a, (int)(gt - a), "href", hrefs[n], 512) && hrefs[n][0])
+                n++;
+            p = gt;
+        }
+    }
+    return n;
+}
+
 int html_parse_refresh(const char *s, int *secs, char *url, int urllen)
 {
     long n = 0;
@@ -1358,11 +1851,19 @@ static void init_parser(Parser *p, Doc *d)
     p->form = -1;
     p->para_align = -1;
     p->at_line_start = 1;
+    p->eff_bold = p->eff_italic = p->eff_fixed = p->eff_underline = p->eff_size = CSS_UNSET;
 }
 
 static Doc *finish(Parser *p, char *buf)
 {
     flush_word(p);
+    while (p->nelems) {                  /* backgrounds still open end here */
+        if (p->elems[p->nelems - 1].has_bg)
+            add_item(p, IT_BG_END, NULL, 0);
+        p->nelems--;
+    }
+    css_free((CssSheet *)p->css);
+    p->css = NULL;
     while (p->ntables)
         close_table(p);
     free(buf);
@@ -1374,6 +1875,11 @@ static Doc *finish(Parser *p, char *buf)
 }
 
 Doc *doc_from_html(const char *src, long len)
+{
+    return doc_from_html_css(src, len, NULL, 0, 640);
+}
+
+Doc *doc_from_html_css(const char *src, long len, const char *css, long css_len, int view_width)
 {
     Parser p;
     Doc *d = new_doc();
@@ -1390,6 +1896,14 @@ Doc *doc_from_html(const char *src, long len)
     memcpy(buf, src, (size_t)len);
     len = text_normalize(buf, len);
     init_parser(&p, d);
+    {
+        long sl = 0;
+        char *styles = view_width > 0 ? gather_styles(buf, len, css, css_len, &sl) : NULL;
+        if (styles && sl > 0)
+            p.css = css_parse(styles, sl, view_width);
+        free(styles);
+        p.view_width = view_width;
+    }
 
     s = buf;
     end = buf + len;

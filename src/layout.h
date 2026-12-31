@@ -31,8 +31,9 @@ typedef struct {
     long  reach, low;
 } Frag;
 
-/* Table frames and cell backgrounds, drawn under the text. */
-enum { LB_TABLE, LB_CELL };
+/* Table frames, cell backgrounds and CSS block backgrounds, drawn under
+   the text in this order (a block's box comes before what it holds). */
+enum { LB_TABLE, LB_CELL, LB_BLOCK };
 
 typedef struct {
     long  top;

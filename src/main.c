@@ -176,6 +176,10 @@ static char *source;            /* the current page as received */
 static long  source_len;
 static BOOL  source_is_html;
 static BOOL  show_source;       /* View > Document Source */
+static char *page_css;          /* the text of the page's linked style sheets */
+static long  page_css_len;
+static char *next_css;          /* fetched for the page about to be shown */
+static long  next_css_len;
 
 static char  status_buf[2][300];
 static int   status_which;
@@ -819,8 +823,13 @@ static void build_page(void)
     Doc *doc;
     if (!source)
         return;
-    doc = (source_is_html && !show_source) ? doc_from_html(source, source_len)
-                                           : doc_from_text(source, source_len);
+    if (source_is_html && !show_source) {
+        int vw = win ? win->Width - win->BorderLeft - win->BorderRight - 40 : 640;
+        doc = doc_from_html_css(source, source_len, page_css, page_css_len,
+                                prefs.use_css ? (vw > 200 ? vw : 640) : 0);
+    } else {
+        doc = doc_from_text(source, source_len);
+    }
     page_set_doc(&page, doc);
     mark_visited_links();
     refresh_page();
@@ -839,6 +848,12 @@ static void show_content(const char *text, long len, BOOL is_html)
     source = copy;
     source_len = len;
     source_is_html = is_html;
+    /* the sheets fetched for this page (none for built-in and error pages) */
+    free(page_css);
+    page_css = next_css;
+    page_css_len = next_css_len;
+    next_css = NULL;
+    next_css_len = 0;
     build_page();
 }
 
@@ -1059,6 +1074,131 @@ static int from_cache(const CacheEntry *e, HttpResponse *resp, char *final_url, 
 
 /* http_get through the cache. *cached says whether the copy came from it. */
 static int fetch(const char *url, int mode, HttpResponse *resp,
+                 char *final_url, int final_len, char *err, int errlen, BOOL *cached);
+
+#define MAX_SHEETS     8
+#define MAX_CSS_TOTAL  (1024L * 1024)
+
+static BOOL ci_starts(const char *s, const char *w)
+{
+    while (*w && tolower((unsigned char)*s) == *w) {
+        s++;
+        w++;
+    }
+    return *w == '\0';
+}
+
+/* Add sheet text to next_css, after the sheets it @imports (one level). */
+static void add_sheet(const char *text, long len, const char *sheet_url, int mode, int depth);
+
+static void fetch_sheet(const char *url, int mode, int depth)
+{
+    static char final_url[URL_MAX], err[200];
+    HttpResponse resp;
+    BOOL cached;
+    if (stop_requested || quit_requested || next_css_len > MAX_CSS_TOTAL)
+        return;
+    set_status("Loading style sheet %s...", url);
+    if (fetch(url, mode == FETCH_RELOAD ? FETCH_RELOAD : FETCH_NORMAL, &resp, final_url, sizeof(final_url),
+              err, sizeof(err), &cached) != 0)
+        return;
+    if (resp.status < 400 && resp.body_len > 0)
+        add_sheet(resp.body, resp.body_len, final_url[0] ? final_url : url, mode, depth);
+    http_free(&resp);
+}
+
+static void add_sheet(const char *text, long len, const char *sheet_url, int mode, int depth)
+{
+    const char *s = text, *end = text + len;
+    char *grown;
+    Url base, u;
+    BOOL have_base = url_parse(sheet_url, &base) == 0;
+
+    /* @import rules come before all others */
+    while (depth < 1 && have_base) {
+        char ref[URL_MAX];
+        const char *q, *e;
+        int n;
+        while (s < end && (isspace((unsigned char)*s) || *s == ';'))
+            s++;
+        if (end - s > 8 && ci_starts(s, "@charset")) {
+            while (s < end && *s != ';')
+                s++;
+            continue;
+        }
+        if (end - s < 8 || !ci_starts(s, "@import"))
+            break;
+        s += 7;
+        while (s < end && isspace((unsigned char)*s))
+            s++;
+        if (end - s > 4 && ci_starts(s, "url("))
+            s += 4;
+        while (s < end && (isspace((unsigned char)*s) || *s == '"' || *s == '\''))
+            s++;
+        q = s;
+        while (s < end && *s != '"' && *s != '\'' && *s != ')' && !isspace((unsigned char)*s) && *s != ';')
+            s++;
+        n = (int)(s - q) < (int)sizeof(ref) - 1 ? (int)(s - q) : (int)sizeof(ref) - 1;
+        memcpy(ref, q, (size_t)n);
+        ref[n] = '\0';
+        e = s;
+        while (e < end && *e != ';')
+            e++;
+        {
+            /* a media list after the address: only screen or all */
+            char media[64];
+            int ml = (int)(e - s) < 63 ? (int)(e - s) : 63, k;
+            memcpy(media, s, (size_t)ml);
+            media[ml] = '\0';
+            for (k = 0; media[k]; k++)
+                media[k] = (char)tolower((unsigned char)media[k]);
+            if (ref[0] && (!strpbrk(media, "abcdefghijklmnopqrstuvwxyz") || strstr(media, "screen") ||
+                           strstr(media, "all")) &&
+                url_resolve(&base, ref, &u) == 0) {
+                char abs[URL_MAX];
+                url_format(&u, abs, sizeof(abs));
+                fetch_sheet(abs, mode, depth + 1);
+            }
+        }
+        s = e < end ? e + 1 : end;
+    }
+    if (next_css_len + len > MAX_CSS_TOTAL)
+        return;
+    grown = realloc(next_css, (size_t)(next_css_len + len + 2));
+    if (!grown)
+        return;
+    next_css = grown;
+    memcpy(next_css + next_css_len, text, (size_t)len);
+    next_css_len += len;
+    next_css[next_css_len++] = '\n';
+    next_css[next_css_len] = '\0';
+}
+
+/* Fetch the style sheets an HTML page links to, into next_css. */
+static void fetch_stylesheets(const char *html, long len, const char *page_url, int mode)
+{
+    static char hrefs[MAX_SHEETS][512];
+    int n = html_find_stylesheets(html, len, hrefs, MAX_SHEETS), i;
+    Url base, u;
+    free(next_css);
+    next_css = NULL;
+    next_css_len = 0;
+    if (!n || url_parse(page_url, &base) != 0)
+        return;
+    http_set_page_host(base.host);
+    loading = TRUE;
+    update_nav_buttons();
+    for (i = 0; i < n && !stop_requested && !quit_requested; i++) {
+        char abs[URL_MAX];
+        if (url_resolve(&base, hrefs[i], &u) != 0)
+            continue;
+        url_format(&u, abs, sizeof(abs));
+        fetch_sheet(abs, mode, 0);
+    }
+    loading = FALSE;
+}
+
+static int fetch(const char *url, int mode, HttpResponse *resp,
                  char *final_url, int final_len, char *err, int errlen, BOOL *cached)
 {
     CacheEntry *e = mode == FETCH_POST ? NULL : cache_lookup(url);
@@ -1258,6 +1398,10 @@ static void go(const char *typed, BOOL add_history, int mode)
                             *q += 32;
                     if (strstr(ct, "iso-8859") || strstr(ct, "windows-125") || strstr(ct, "latin"))
                         page_utf8 = FALSE;
+                }
+                if (looks_like_html(&resp) && prefs.use_css) {
+                    fetch_stylesheets(resp.body, resp.body_len, url, mode);
+                    stop_requested = FALSE;      /* Stop skips the sheets, not the page */
                 }
                 show_content(resp.body, resp.body_len, looks_like_html(&resp));
             } else {
@@ -2090,6 +2234,8 @@ static void apply_prefs(const Prefs *np, BOOL save)
     if (old.toolbar != prefs.toolbar)
         rebuild_toolbar();
     page_prefs_changed(&page);
+    if (old.use_css != prefs.use_css)
+        build_page();                    /* parsed again, with or without CSS */
     refresh_page();
     update_nav_buttons();
 }

@@ -51,7 +51,7 @@ enum {
     G_TABS = 1, G_TOOLBAR, G_START, G_HOME, G_UNDERLINE,
     G_FONT, G_FIXED,
     G_TEXT, G_BG, G_LINK, G_FOLLOWED, G_MYCOLOURS,
-    G_AUTOIMG,
+    G_AUTOIMG, G_CSS,
     G_MEMCACHE, G_DISKCACHE, G_CACHEDIR, G_VERIFY, G_CLEARMEM, G_CLEARDISK,
     G_HTTP, G_HTTPPORT, G_SECURE, G_SECUREPORT, G_NOPROXY, G_COOKIES, G_CLEARCOOKIES,
     G_SAVE, G_USE, G_CANCEL, G_COUNT
@@ -231,6 +231,12 @@ static Object *make_window(struct Screen *scr, int tab)
                 GA_Text, (ULONG)"Always use my colours, overriding the page",
                 GA_Selected, edit.always_my_colors,
             End,
+            LAYOUT_AddChild, gad[G_CSS] = CheckBoxObject,
+                GA_ID, G_CSS,
+                GA_Text, (ULONG)"Enable style sheets",
+                GA_Selected, edit.use_css,
+            End,
+            LAYOUT_AddImage, label("Style sheets set a page's colours, fonts and layout."),
             LAYOUT_AddChild, SpaceObject, End,
         End,
         /* Images */
@@ -493,6 +499,7 @@ static void collect(Prefs *p)
     p->followed_color = get(G_FOLLOWED, GETCOLOR_Color) & 0xFFFFFF;
     p->always_my_colors = get(G_MYCOLOURS, GA_Selected) != 0;
     p->auto_images = get(G_AUTOIMG, GA_Selected) != 0;
+    p->use_css = get(G_CSS, GA_Selected) != 0;
     copy_string(G_HTTP, p->http_proxy, sizeof(p->http_proxy));
     p->http_proxy_port = (int)get(G_HTTPPORT, INTEGER_Number);
     copy_string(G_SECURE, p->secure_proxy, sizeof(p->secure_proxy));

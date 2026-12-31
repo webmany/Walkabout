@@ -29,6 +29,7 @@ typedef struct Prefs {
     /* Colours, 0xRRGGBB */
     unsigned long text_color, bg_color, link_color, followed_color;
     int  always_my_colors;             /* ignore the page's colours */
+    int  use_css;                      /* follow the page's style sheets */
     /* Images */
     int  auto_images;
     /* Network */

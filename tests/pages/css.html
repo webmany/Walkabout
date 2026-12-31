@@ -1,0 +1,29 @@
+<html><head><title>CSS test</title>
+<link rel="stylesheet" href="css-base.css">
+<link rel="stylesheet" media="print" href="print.css">
+<style>
+.price { text-align: right; width: 30%; white-space: nowrap }
+th { background: #335; color: white }
+tr.odd { background: #eee }
+.big { font-size: 28px; font-weight: normal }
+.small-print { font-size: 11px; color: #777 }
+.ad { display: none }
+</style></head>
+<body>
+<div class="nav"><ul><li><a href="forms.html">Forms</a> |</li><li><a href="tables.html">Tables</a> |</li><li><a href="images.html">Images</a></li></ul></div>
+<h1>Style sheets</h1>
+<p class="wide-only">This sentence is shown on a wide window (the <code>@media</code> rule hides it on narrow ones).</p>
+<p class="hidden-on-desktop">You should NOT see this line.</p>
+<div class="ad">ADVERTISEMENT - you should not see this either</div>
+<p>Text in the body colour, a <span style="color: #c00; font-weight: bold">red bold span</span>,
+some <code>monospaced code</code>, and <span class="big">big thin text</span>.</p>
+<div class="note"><p>A note in italics with a light blue background, from a sheet the first one
+imports.</p></div>
+<table border="1" cellpadding="4" width="80%">
+<tr><th>Machine</th><th>Price</th></tr>
+<tr class="odd"><td>Amiga 500</td><td class="price">$699</td></tr>
+<tr><td>Amiga 1200</td><td class="price">$599</td></tr>
+<tr class="odd"><td>Amiga 4000</td><td class="price">$2499</td></tr>
+</table>
+<p class="small-print">Small grey print at the bottom.</p>
+</body></html>

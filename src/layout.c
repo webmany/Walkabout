@@ -107,6 +107,9 @@ typedef struct {
     int  failed;
     int  box_left, box_right;   /* the column being filled (page or cell) */
     int  base_indent;           /* indent level of that column's own text */
+    long bg_slot[16], bg_top[16];   /* open CSS backgrounds: box, and where it starts */
+    int  nbg;
+    int  bg_extra;              /* open ones past the 16 followed */
 } State;
 
 static int add_frag(State *s, long item, int x, int w)
@@ -276,10 +279,30 @@ static long place_group(State *s, long i, long end)
 static long layout_table(State *s, long ti);
 
 /* Lay out items i..end-1 into the current column. */
+static long add_box(State *s, int kind);
+
+#define BG_PAD 2
+
+static void end_background(State *s)
+{
+    LBox *b;
+    s->nbg--;
+    s->y += BG_PAD;
+    if (s->bg_slot[s->nbg] < 0)
+        return;                       /* add_box failed */
+    b = &s->lo->boxes[s->bg_slot[s->nbg]];
+    b->top = s->bg_top[s->nbg];
+    b->h = (int)(s->y - b->top);
+    if (b->h <= 2 * BG_PAD)
+        b->w = 0;                     /* nothing in it */
+    s->placed_any = 1;
+}
+
 static void run_range(State *s, long i, long end)
 {
     const Doc *doc = s->doc;
     const Measurer *m = s->m;
+    int nbg0 = s->nbg;
 
     while (i < end && !s->failed) {
         const DocItem *it = &doc->items[i];
@@ -351,10 +374,45 @@ static void run_range(State *s, long i, long end)
             s->placed_any = 1;
             continue;
 
+        case IT_BG_START:
+            finish_line(s);
+            if (s->placed_any && s->pending_gap > 0)
+                s->y += (long)s->pending_gap * s->normal_height / 2;
+            s->pending_gap = -1;
+            if (s->nbg < 16) {
+                long slot = add_box(s, LB_BLOCK);
+                if (slot >= 0) {
+                    LBox *b = &s->lo->boxes[slot];
+                    b->bg = it->color;
+                    b->x = s->box_left > 4 ? s->box_left - 4 : 0;
+                    b->w = s->box_right - b->x + 4;
+                }
+                s->bg_slot[s->nbg] = slot;
+                s->bg_top[s->nbg] = s->y;
+                s->nbg++;
+                s->y += BG_PAD;
+            } else {
+                s->bg_extra++;              /* too deep: counted, not drawn */
+            }
+            break;
+
+        case IT_BG_END:
+            finish_line(s);
+            if (s->bg_extra > 0)
+                s->bg_extra--;
+            else if (s->nbg > nbg0)
+                end_background(s);
+            break;
+
         default:                        /* stray table items: nothing to place */
             break;
         }
         i++;
+    }
+    if (s->nbg > nbg0) {                /* a background left open: end it here */
+        finish_line(s);
+        while (s->nbg > nbg0)
+            end_background(s);
     }
 }
 
