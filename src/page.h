@@ -29,6 +29,7 @@ typedef struct {
     ULONG  tmpfile;          /* number of its T: file, 0 if none */
     struct BitMap *scaled;   /* this place's copy at another size, or NULL */
     int    sw, sh;           /* size of scaled */
+    int    kw, kh;           /* size read from its first bytes, before it arrives */
 } PageImage;
 
 typedef struct {
@@ -132,6 +133,11 @@ int   page_images_pending(const Page *pg);    /* how many not loaded yet */
    the page may need a new layout (page_layout notices). */
 int   page_image_decode(Page *pg, int image, const void *data, long len);
 void  page_image_failed(Page *pg, int image);
+/* A picture's size, known before the picture itself (from its first
+   bytes), so its box is the right size while it loads. */
+void  page_image_set_size(Page *pg, int image, int w, int h);
+/* Does this picture's box still wait on the picture for its size? */
+int   page_image_needs_size(const Page *pg, int image);
 /* Show image 'from' (already loaded) for 'image' too: same address. */
 void  page_image_share(Page *pg, int image, int from);
 /* Mark every image as not loaded again (for the Images button). */

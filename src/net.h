@@ -60,6 +60,11 @@ void http_set_validators(const char *last_modified, const char *etag);
    A 301/302/303 redirect after it is followed with a GET, as browsers do. */
 void http_set_post(const char *body, long len);
 
+/* For the next http_get only: ask for just the first n bytes (a Range
+   request, without compression). The reply is 206 with those bytes, or
+   200 with the whole thing from a server that ignores ranges. */
+void http_set_range(long n);
+
 /* The Content-Type of the next POST body (NULL: form-urlencoded). */
 void http_set_post_type(const char *type);
 

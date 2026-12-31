@@ -36,6 +36,8 @@ extern struct Library *SocketBase;     /* opened in main.c */
 
 /* If-Modified-Since / If-None-Match for the next http_get. */
 static char valid_lm[64], valid_etag[128];
+static long range_len;                 /* >0: ask for only the first range_len bytes */
+static char range_hdr[48];
 static const Prefs *net_prefs;
 
 static int ci_prefix(const char *s, const char *prefix);
@@ -817,6 +819,9 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
     auth[0] = '\0';
     if (login_index(u->host) >= 0)
         snprintf(auth, sizeof(auth), "Authorization: Basic %s\r\n", logins[login_index(u->host)].token);
+    range_hdr[0] = '\0';
+    if (range_len > 0 && !post_body)
+        snprintf(range_hdr, sizeof(range_hdr), "Range: bytes=0-%ld\r\n", range_len - 1);
     reqlen = snprintf(req, sizeof(req),
                       "%s %s HTTP/1.1\r\n"
                       "Host: %s\r\n"
@@ -828,15 +833,17 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
                       "%s%s%s%s%s%s"
                       "%s%s%s"
                       "%s"
+                      "%s"
                       "Connection: keep-alive\r\n"
                       "\r\n",
                       post_body ? "POST" : "GET", target, host,
-                      "Accept-Encoding: gzip, deflate\r\n",
+                      range_len > 0 ? "" : "Accept-Encoding: gzip, deflate\r\n",
                       auth,
                       valid_lm[0] ? "If-Modified-Since: " : "", valid_lm, valid_lm[0] ? "\r\n" : "",
                       valid_etag[0] ? "If-None-Match: " : "", valid_etag, valid_etag[0] ? "\r\n" : "",
                       cookie[0] ? "Cookie: " : "", cookie, cookie[0] ? "\r\n" : "",
-                      post_body ? post_headers(post_len) : "");
+                      post_body ? post_headers(post_len) : "",
+                      range_hdr);
     if (reqlen >= (int)sizeof(req)) {
         close_conn(s);
         snprintf(err, (size_t)errlen, "The address is too long.");
@@ -1265,6 +1272,11 @@ void http_set_post(const char *body, long len)
     post_len = body ? len : 0;
 }
 
+void http_set_range(long first_bytes)
+{
+    range_len = first_bytes > 0 ? first_bytes : 0;
+}
+
 void http_set_validators(const char *last_modified, const char *etag)
 {
     snprintf(valid_lm, sizeof(valid_lm), "%s", last_modified ? last_modified : "");
@@ -1404,6 +1416,7 @@ int http_get(const char *url, HttpResponse *resp,
 {
     int rc = http_get_inner(url, resp, final_url, final_len, err, errlen, progress, userdata);
     valid_lm[0] = valid_etag[0] = '\0';     /* for one fetch only */
+    range_len = 0;
     post_body = NULL;
     post_len = 0;
     sink = NULL;

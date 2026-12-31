@@ -63,6 +63,7 @@
 #include "handoff.h"
 #include "helpers.h"
 #include "tls.h"
+#include "imgsize.h"
 #include "text.h"
 #include <proto/locale.h>
 #include <rexx/storage.h>
@@ -2583,6 +2584,72 @@ static void follow_link(int link)
 /* ------------------------------------------------------------------ */
 /* Images: fetched one after another once the page text is showing     */
 
+/* Before the pictures themselves: ask for the first few KB of each one
+   whose size the page doesn't give, read its size from that, and lay the
+   page out once with every box at its final size. Then the text doesn't
+   move as the pictures arrive. A server that sends the whole picture
+   anyway (no Range support) has its picture shown at once. */
+static void size_images(void)
+{
+    static char url[URL_MAX], final_url[URL_MAX], err[300];
+    int n = page_image_count(&page), i, j, todo = 0, done = 0, w, h;
+    char **seen;
+
+    for (i = 0; i < n; i++)
+        todo += page_image_needs_size(&page, i);
+    if (!todo || !(seen = calloc((size_t)n, sizeof(char *))))
+        return;
+    for (i = 0; i < n && !stop_requested && !quit_requested; i++) {
+        const char *src;
+        HttpResponse resp;
+        BOOL cached;
+        int rc;
+
+        if (!page_image_needs_size(&page, i))
+            continue;
+        done++;
+        src = doc_image_src(page.doc, i);
+        if (!src || !resolve_href(src, url, sizeof(url)) ||
+            (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0))
+            continue;                         /* local and ftp pictures just load */
+        for (j = 0; j < i; j++)
+            if (seen[j] && strcmp(seen[j], url) == 0)
+                break;
+        if (j < i)
+            continue;                         /* the same picture again: sized below */
+        seen[i] = strdup(url);
+        snprintf(progress_label, sizeof(progress_label), "Sizing image %d of %d", done, todo);
+        show_status(progress_label);
+        http_set_range(IMGSIZE_PROBE);
+        rc = fetch(url, page_mode, &resp, final_url, sizeof(final_url), err, sizeof(err), &cached);
+        if (rc > 0)
+            break;                            /* Stop */
+        if (rc == 0) {
+            if (resp.status == 200 && resp.body_len > 0)
+                page_image_decode(&page, i, resp.body, resp.body_len);   /* the whole picture */
+            else if (resp.status == 206 && image_dims(resp.body, resp.body_len, &w, &h))
+                page_image_set_size(&page, i, w, h);
+            http_free(&resp);
+        }
+    }
+    /* repeats of a picture take the size found for its first use */
+    for (i = 0; i < n; i++) {
+        if (!page_image_needs_size(&page, i))
+            continue;
+        if (doc_image_src(page.doc, i) && resolve_href(doc_image_src(page.doc, i), url, sizeof(url)))
+            for (j = 0; j < i; j++)
+                if (seen[j] && strcmp(seen[j], url) == 0 && page.images[j].kw > 0) {
+                    page_image_set_size(&page, i, page.images[j].kw, page.images[j].kh);
+                    break;
+                }
+    }
+    for (i = 0; i < n; i++)
+        free(seen[i]);
+    free(seen);
+    if (page.stale)
+        refresh_page();
+}
+
 static void load_images(void)
 {
     static char url[URL_MAX], final_url[URL_MAX], err[300];
@@ -2606,6 +2673,8 @@ static void load_images(void)
     loading = loading_images = TRUE;
     stop_requested = FALSE;
     update_nav_buttons();
+    size_images();
+    total = page_images_pending(&page);       /* some may have arrived whole */
 
     for (i = 0; i < n && !stop_requested && !quit_requested; i++) {
         const char *src;

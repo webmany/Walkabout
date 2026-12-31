@@ -84,9 +84,17 @@ static PageImage *shown_image(const Page *pg, int image)
 
 static int measure_image(void *ctx, int image, int *w, int *h)
 {
-    PageImage *pi = shown_image((Page *)ctx, image);
-    if (!pi)
+    const Page *pg = (const Page *)ctx;
+    PageImage *pi = shown_image(pg, image);
+    if (!pi) {
+        /* not here yet: its size from its first bytes, if we have it */
+        if (image >= 0 && image < pg->nimages && pg->images[image].kw > 0) {
+            *w = pg->images[image].kw;
+            *h = pg->images[image].kh;
+            return 1;
+        }
         return 0;
+    }
     *w = pi->w;
     *h = pi->h;
     return 1;
@@ -1237,6 +1245,25 @@ static BOOL size_from_picture(const Page *pg, int image)
 {
     const DocImage *im = &pg->doc->images[image];
     return im->width <= 0 || im->height <= 0;
+}
+
+void page_image_set_size(Page *pg, int image, int w, int h)
+{
+    if (image < 0 || image >= pg->nimages || w <= 0 || h <= 0)
+        return;
+    pg->images[image].kw = w;
+    pg->images[image].kh = h;
+    pg->stale = TRUE;
+}
+
+int page_image_needs_size(const Page *pg, int image)
+{
+    const DocImage *di;
+    if (!pg->doc || image < 0 || image >= pg->nimages || image >= pg->doc->nimages)
+        return 0;
+    di = &pg->doc->images[image];
+    return pg->images[image].state == IMG_PENDING && pg->images[image].kw <= 0 &&
+           (di->width <= 0 || di->height <= 0);
 }
 
 void page_image_failed(Page *pg, int image)

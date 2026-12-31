@@ -161,8 +161,40 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif path.lower().endswith(('.gif', '.png', '.jpg')) and os.path.isfile(os.path.join(PAGES, os.path.basename(path))):
+            self.picture(path, query)
         else:
             super().do_GET()
+
+    def picture(self, path, query):
+        """Pictures honour 'Range: bytes=0-N' (206 with those bytes); with
+        ?slow=1 a whole picture waits 3 seconds, to see the page before it."""
+        import re, time
+        with open(os.path.join(PAGES, os.path.basename(path)), 'rb') as f:
+            data = f.read()
+        ctype = {'gif': 'image/gif', 'png': 'image/png', 'jpg': 'image/jpeg'}[path.lower().rsplit('.', 1)[1]]
+        m = re.match(r'bytes=(\d+)-(\d*)$', self.headers.get('Range', ''))
+        if m:
+            first = int(m.group(1))
+            last = min(int(m.group(2)) if m.group(2) else len(data) - 1, len(data) - 1)
+            part = data[first:last + 1]
+            print('RANGE %s %d-%d of %d' % (path, first, last, len(data)), flush=True)
+            self.send_response(206)
+            self.send_header('Content-Range', 'bytes %d-%d/%d' % (first, last, len(data)))
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(len(part)))
+            self.end_headers()
+            self.wfile.write(part)
+            return
+        if 'slow=1' in query:
+            time.sleep(3)
+        print('WHOLE %s %d bytes' % (path, len(data)), flush=True)
+        self.send_response(200)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def packed(self, query):
         import zlib
