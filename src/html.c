@@ -28,6 +28,9 @@ typedef struct {
     unsigned char made_block;    /* display: block on an inline element */
     unsigned char has_bg;        /* it started a background (IT_BG_START) */
     unsigned char has_float;     /* it started a float (IT_FLOAT_START) */
+    unsigned char flex_level;    /* a flex row: the table it opened (ntables then), else 0 */
+    unsigned char flex_item;     /* a child of a flex row: it opened a cell */
+    signed char saved_no_bullets; /* list-style it replaced, or -1 if it set none */
     signed char bold, italic, fixed, underline, size;     /* CSS, or CSS_UNSET */
     short saved_ncolors;         /* -1 if it set no colour */
     short saved_naligns;         /* -1 if it set no alignment */
@@ -81,6 +84,7 @@ typedef struct {
     } tables[MAX_TABLES];
     int ntables;
     int in_structure;            /* adding a table item (no implicit cell) */
+    int no_bullets;              /* list-style: none in force (inherited) */
     int form;                    /* the open <form>, or -1 */
     int frameset;                /* the open <frameset>, or -1 */
     long map;                    /* the open <map>'s name, or -1 */
@@ -1069,6 +1073,10 @@ static void list_item(Parser *p)
     int depth = p->nlists > 0 ? p->nlists - 1 : 0;
 
     block(p, 0);
+    if (p->no_bullets) {
+        p->at_line_start = 1;            /* list-style: none */
+        return;
+    }
     if (p->nlists > 0 && depth < MAX_NEST && p->lists[depth].ordered) {
         snprintf(num, sizeof(num), "%d.", p->lists[depth].counter++);
         it = add_item(p, IT_BULLET, num, (long)strlen(num));
@@ -1646,9 +1654,13 @@ static void recompute(Parser *p)
 static void pop_elem(Parser *p, const char *end)
 {
     Elem *e = &p->elems[p->nelems - 1];
-    int act = !e->in_hidden && !e->skip, has_float = e->has_float;
+    int act = !e->in_hidden && !e->skip, has_float = e->has_float, flex_item = e->flex_item;
     char tag[16];
     strcpy(tag, e->tag);
+    if (e->flex_level) {
+        while (p->ntables >= e->flex_level)
+            close_table(p);
+    }
     if (e->has_bg) {
         flush_word(p);
         add_item(p, IT_BG_END, NULL, 0);
@@ -1659,6 +1671,8 @@ static void pop_elem(Parser *p, const char *end)
         block(p, 0);
     if (e->saved_ncolors >= 0 && p->ncolors > e->saved_ncolors)
         p->ncolors = e->saved_ncolors;
+    if (e->saved_no_bullets >= 0)
+        p->no_bullets = e->saved_no_bullets;
     if (e->saved_naligns >= 0 && p->naligns > e->saved_naligns)
         p->naligns = e->saved_naligns;
     if (e->own_hidden)
@@ -1667,6 +1681,9 @@ static void pop_elem(Parser *p, const char *end)
     recompute(p);
     if (act)
         tag_action(p, tag, 1, "", 0, end, end);
+    if (flex_item && p->nelems > 0 && p->elems[p->nelems - 1].flex_level == p->ntables &&
+        p->ntables && p->tables[p->ntables - 1].in_cell)
+        close_cell(p);                   /* only the cell of its own flex row */
     if (has_float) {
         flush_word(p);
         add_structure(p, IT_FLOAT_END);
@@ -1842,6 +1859,7 @@ static const char *handle_tag(Parser *p, const char *name, int closing,
     memset(e, 0, sizeof(*e));
     snprintf(e->tag, sizeof(e->tag), "%s", name);
     e->saved_ncolors = e->saved_naligns = -1;
+    e->saved_no_bullets = -1;
     e->bold = e->italic = e->fixed = e->underline = e->size = CSS_UNSET;
     if (was_hidden) {
         css_style_init(&st);
@@ -1880,12 +1898,22 @@ static const char *handle_tag(Parser *p, const char *name, int closing,
     if (st.display == CSS_DISPLAY_INLINE && in_list(name, inlinable)) {
         e->skip = 1;
         p->pending_space = 1;
-    } else if (st.display == CSS_DISPLAY_BLOCK && in_list(name, inline_tags)) {
+    } else if ((st.display == CSS_DISPLAY_BLOCK || st.display == CSS_DISPLAY_FLEX) && in_list(name, inline_tags)) {
         e->made_block = 1;
         block(p, 0);
     }
     recompute(p);
 
+    if (st.list_none != CSS_UNSET) {
+        e->saved_no_bullets = (signed char)p->no_bullets;   /* inherited by what's inside */
+        p->no_bullets = st.list_none;
+    }
+    if (p->nelems >= 2 && p->elems[p->nelems - 2].flex_level &&
+        p->ntables == p->elems[p->nelems - 2].flex_level && !e->skip) {
+        open_cell(p, "valign=top", 10, 0);   /* a flex item: a cell of the row */
+        e = &p->elems[p->nelems - 1];
+        e->flex_item = 1;
+    }
     if (!e->skip && !in_list(name, raw_tags)) {
         long boxes = p->doc->nboxes;
         after = tag_action(p, name, 0, a, alen, after, end);
@@ -1941,6 +1969,16 @@ static const char *handle_tag(Parser *p, const char *name, int closing,
         }
         p->at_line_start = 1;
         p->pending_space = 0;
+    }
+    if (st.display == CSS_DISPLAY_FLEX && st.flex_column != 1 && !e->skip && !in_list(name, raw_tags) &&
+        strcmp(name, "table") != 0 && strcmp(name, "tr") != 0 && strcmp(name, "td") != 0 &&
+        strcmp(name, "th") != 0 && strcmp(name, "body") != 0 && strcmp(name, "html") != 0 &&
+        p->ntables < MAX_TABLES) {
+        /* a flex row: its items side by side, as the cells of a table */
+        flush_word(p);
+        open_table(p, "border=0 cellpadding=0 cellspacing=4", 37);
+        e = &p->elems[p->nelems - 1];
+        e->flex_level = (unsigned char)p->ntables;
     }
     if (in_list(name, raw_tags) && !e->skip) {
         /* it reads its own end tag: close it here, without acting again */

@@ -17,12 +17,13 @@
 
    Properties: display, visibility, color, background(-color), font-weight,
    font-style, font-family (monospace or not), font-size, font, text-align,
-   text-decoration, width (px, em, %), white-space: nowrap, float, clear.
+   text-decoration, width (px, em, %), white-space: nowrap, float, clear,
+   display: flex with flex-direction (a row of items side by side).
    Portable and tested on the host. */
 
 #define CSS_UNSET (-1)
 
-enum { CSS_DISPLAY_NONE, CSS_DISPLAY_BLOCK, CSS_DISPLAY_INLINE };
+enum { CSS_DISPLAY_NONE, CSS_DISPLAY_BLOCK, CSS_DISPLAY_INLINE, CSS_DISPLAY_FLEX };
 enum { CSS_SIZE_SMALL, CSS_SIZE_NORMAL, CSS_SIZE_H3, CSS_SIZE_H2, CSS_SIZE_H1 };
 
 #define CSS_NO_COLOR 0xFFFFFFFFUL
@@ -40,6 +41,8 @@ typedef struct {
     unsigned char width_pct;
     signed char floating;       /* CSS_FLOAT_ or CSS_UNSET */
     signed char clear;          /* CSS_CLEAR_ bits (0 none), or CSS_UNSET */
+    signed char flex_column;    /* flex-direction: column (1) or row (0), or CSS_UNSET */
+    signed char list_none;      /* list-style(-type): none (1), or another (0), or CSS_UNSET */
 } CssStyle;
 
 enum { CSS_FLOAT_NONE, CSS_FLOAT_LEFT, CSS_FLOAT_RIGHT };

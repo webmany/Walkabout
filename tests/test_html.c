@@ -496,6 +496,29 @@ static void test_floats(void)
           lo.frags[g].top < lo.frags[f].top + 50);
     doc_free(d);
 
+    /* flexbox: a row's items side by side; a column stays stacked */
+    CHECK_STR(parse_flat("<style>.bar{display:flex}</style><div class=bar><a href=a>One</a> <span>Two</span>"
+                         " loose <div>Three</div></div>after"),
+              "<T><R><C>One</C><C>Two</C><C>loose</C><C>Three</C></R></T>/after");
+    h = "<style>.bar{display:flex}</style><div class=bar><div>Left</div><div>Right</div></div>";
+    d = doc_from_html(h, (long)strlen(h));
+    layout_run(&lo, d, &fake, 300);
+    f = frag_of(&lo, d, "Left");
+    g = frag_of(&lo, d, "Right");
+    CHECK(f >= 0 && g >= 0 && lo.frags[g].top == lo.frags[f].top && lo.frags[g].x > lo.frags[f].x + 32);
+    doc_free(d);
+    CHECK_STR(parse_flat("<style>.c{display:flex;flex-direction:column}</style><div class=c><div>A</div><div>B</div></div>"),
+              "A/B/");
+    CHECK_STR(parse_flat("<style>ul{display:flex} .bg{background:#eee;display:flex}</style>"
+                         "<div class=bg><p>x</p></div><ul><li>a<li>b</ul>z"),
+              "/<T><R><C>x</C></R></T>/<T><R><C>* a</C><C>* b</C></R></T>/z");
+
+    /* list-style: none drops the bullets, for the list and what's inside */
+    CHECK_STR(parse_flat("<style>.n{list-style:none}</style><ul class=n><li>a<li>b<ul><li>c</ul></ul><ul><li>d</ul>"),
+              "a/b/c/* d/");
+    CHECK_STR(parse_flat("<ul style=\"list-style-type:none\"><li>a<li style=\"list-style:disc\">b</ul>"),
+              "a/* b/");
+
     /* <table align=right>: text beside it */
     h = "<table align=right><tr><td>cell</td></tr></table>beside";
     d = doc_from_html(h, (long)strlen(h));

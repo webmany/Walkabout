@@ -231,7 +231,7 @@ void css_style_init(CssStyle *s)
     s->color = s->background = CSS_NO_COLOR;
     s->width = CSS_UNSET;
     s->width_pct = 0;
-    s->floating = s->clear = CSS_UNSET;
+    s->floating = s->clear = s->flex_column = s->list_none = CSS_UNSET;
 }
 
 static const struct { const char *name; unsigned long rgb; } named[] = {
@@ -422,8 +422,24 @@ static void declare(CssStyle *st, const char *n, const char *ne, const char *v, 
             st->display = CSS_DISPLAY_NONE;
         else if (word_is(v, ve, "inline") || word_is(v, ve, "inline-block") || word_is(v, ve, "inline-flex"))
             st->display = CSS_DISPLAY_INLINE;
+        else if (word_is(v, ve, "flex"))
+            st->display = CSS_DISPLAY_FLEX;
         else if (!word_is(v, ve, "contents") && !word_is(v, ve, "inherit"))
             st->display = CSS_DISPLAY_BLOCK;
+    } else if (word_is(n, ne, "list-style-type") || word_is(n, ne, "list-style")) {
+        const char *p;
+        st->list_none = 0;
+        for (p = v; p + 4 <= ve; p++)
+            if (ci_eq_n(p, "none", 4) && (p == v || p[-1] == ' ') && (p + 4 == ve || p[4] == ' ' || p[4] == '!'))
+                st->list_none = 1;
+    } else if (word_is(n, ne, "flex-direction")) {
+        st->flex_column = word_is(v, ve, "column") || word_is(v, ve, "column-reverse");
+    } else if (word_is(n, ne, "flex-flow")) {
+        const char *p;
+        st->flex_column = 0;
+        for (p = v; p + 6 <= ve; p++)
+            if (ci_eq_n(p, "column", 6))
+                st->flex_column = 1;
     } else if (word_is(n, ne, "visibility")) {
         st->hidden = word_is(v, ve, "hidden") || word_is(v, ve, "collapse");
     } else if (word_is(n, ne, "color")) {
@@ -1083,6 +1099,8 @@ static void merge(CssStyle *o, const CssStyle *s)
     if (s->nowrap != CSS_UNSET) o->nowrap = s->nowrap;
     if (s->floating != CSS_UNSET) o->floating = s->floating;
     if (s->clear != CSS_UNSET) o->clear = s->clear;
+    if (s->flex_column != CSS_UNSET) o->flex_column = s->flex_column;
+    if (s->list_none != CSS_UNSET) o->list_none = s->list_none;
     if (s->color != CSS_NO_COLOR) o->color = s->color;
     if (s->background != CSS_NO_COLOR) o->background = s->background;
     if (s->width != CSS_UNSET) {
