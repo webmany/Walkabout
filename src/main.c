@@ -133,7 +133,7 @@ static const struct { const char *label; const char *url; } directory[] = {
 enum {
     MID_OPEN = 1, MID_RELOAD, MID_QUIT, MID_SOURCE, MID_BACK, MID_FORWARD, MID_HOME,
     MID_ABOUT, MID_AUTOIMG, MID_PREFS, MID_NETPREFS, MID_SAVEOPTS, MID_PRINT, MID_FIND, MID_FINDNEXT, MID_ADDBM, MID_VIEWBM,
-    MID_SAVEAS, MID_FRAMESOURCE, MID_SENDMAIL, MID_CHOOSEMAIL, MID_NEWWIN, MID_HISTORY,
+    MID_SAVEAS, MID_FRAMESOURCE, MID_SENDMAIL, MID_CHOOSEMAIL, MID_NEWWIN, MID_HISTORY, MID_COPY, MID_SELALL,
     MID_DIR = 100, MID_BM = 200
 };
 
@@ -148,6 +148,9 @@ static struct NewMenu menus[] = {
     { NM_ITEM,  NM_BARLABEL,                    NULL, 0, 0, NULL },
     { NM_ITEM,  (STRPTR)"Quit",                 (STRPTR)"Q", 0, 0, (APTR)MID_QUIT },
     { NM_TITLE, (STRPTR)"Edit",                 NULL, 0, 0, NULL },
+    { NM_ITEM,  (STRPTR)"Copy",                 (STRPTR)"C", 0, 0, (APTR)MID_COPY },
+    { NM_ITEM,  (STRPTR)"Select All",           (STRPTR)"A", 0, 0, (APTR)MID_SELALL },
+    { NM_ITEM,  NM_BARLABEL,                    NULL, 0, 0, NULL },
     { NM_ITEM,  (STRPTR)"Find...",              (STRPTR)"F", 0, 0, (APTR)MID_FIND },
     { NM_ITEM,  (STRPTR)"Find Again",           (STRPTR)"G", 0, 0, (APTR)MID_FINDNEXT },
     { NM_TITLE, (STRPTR)"View",                 NULL, 0, 0, NULL },
@@ -192,6 +195,8 @@ static BOOL  pulse_ok;
 
 static char *history[HISTORY_MAX];
 static int   hist_count, hist_pos = -1;
+static long sel_anchor = -1, sel_first = -1, sel_last = -1;   /* selected words */
+static BOOL selecting;
 static char  current_url[URL_MAX];
 
 static char save_drawer[256];   /* where the last file went */
@@ -1123,6 +1128,8 @@ static const char *builtin_page(const char *url)
             "<dt><b>Options &gt; Network Preferences</b><dd>Proxies. Walkabout opens <tt>https://</tt> "
             "pages itself when AmiSSL 6 is installed; a secure proxy, if you set one, is used instead "
             "(handy on machines without AmiSSL)."
+            "<dt><b>Copying text</b><dd>Drag over words with the mouse to select them (or "
+            "Edit &gt; Select All), then Edit &gt; Copy (Amiga-C) puts them on the clipboard."
             "<dt><b>Files on this Amiga</b><dd>Drop an icon on the window, or type an address "
             "such as <tt>file:///Work:Docs/</tt>, to open a file or show a drawer."
             "<dt><b>ARexx</b><dd>Each window has a port, WALKABOUT.1 for the first, WALKABOUT.2 "
@@ -1229,6 +1236,8 @@ static void build_page(void)
     }
     doc_set_charset(TEXT_AUTO);
     page_set_doc(&page, doc);
+    sel_first = sel_last = sel_anchor = -1;   /* a new page: nothing selected */
+    selecting = FALSE;
     mark_visited_links();
     refresh_page();
 }
@@ -2737,8 +2746,82 @@ static void ismap_suffix(char *out, int outlen)
         snprintf(out, (size_t)outlen, "?%d,%d", x, y);
 }
 
+/* ---- Selecting text: drag over words, then Edit > Copy ---- */
+
+
+static void set_selection(long a, long b)
+{
+    long f = a < b ? a : b, l = a < b ? b : a;
+    if (f == sel_first && l == sel_last)
+        return;
+    sel_first = f;
+    sel_last = l;
+    page_set_highlight(&page, f, l);
+    refresh_page();
+}
+
+static void clear_selection(void)
+{
+    if (sel_first >= 0) {
+        sel_first = sel_last = -1;
+        page_set_highlight(&page, -1, -1);
+        refresh_page();
+    }
+}
+
+/* The selected words as text: spaces between words, line breaks at
+   breaks and block edges. */
+static void copy_selection(void)
+{
+    const Doc *d = page.doc;
+    long i, n = 0, cap;
+    char *t;
+    if (!d || sel_first < 0) {
+        set_status("Select some text first: drag over it with the mouse.", NULL);
+        return;
+    }
+    for (cap = 16, i = sel_first; i <= sel_last && i < d->nitems; i++)
+        cap += (long)d->items[i].len + 2;
+    if (!(t = malloc((size_t)cap))) {
+        set_status("Not enough memory to copy.", NULL);
+        return;
+    }
+    for (i = sel_first; i <= sel_last && i < d->nitems; i++) {
+        const DocItem *it = &d->items[i];
+        if (it->type == IT_TEXT) {
+            if (it->space && n > 0 && t[n - 1] != '\n')
+                t[n++] = ' ';
+            memcpy(t + n, doc_text(d, it), (size_t)it->len);
+            n += (long)it->len;
+        } else if ((it->type == IT_BREAK || it->type == IT_BLOCK) && n > 0 && t[n - 1] != '\n') {
+            t[n++] = '\n';
+        }
+    }
+    t[n] = '\0';
+    if (clip_write(t))
+        set_status("Copied the selected text to the clipboard.", NULL);
+    else
+        set_status("The clipboard couldn't be opened.", NULL);
+    free(t);
+}
+
+static long item_under_pointer(void)
+{
+    struct IBox box;
+    if (!page_ok || !page.doc || !gadget_box(page_gad, &box))
+        return -1;
+    return page_item_at(&page, &box, win->MouseX, win->MouseY);
+}
+
 static void mouse_moved(void)
 {
+    if (selecting) {
+        long it = item_under_pointer();
+        if (it >= 0)
+            set_selection(sel_anchor, it);
+        return;
+    }
+    {
     int link = link_under_pointer();
     char where[24];
     ismap_suffix(where, sizeof(where));
@@ -2754,6 +2837,7 @@ static void mouse_moved(void)
         }
     } else {
         show_status(idle_status);
+    }
     }
 }
 
@@ -3611,6 +3695,13 @@ static void handle_menu(UWORD code)
         case MID_SAVEAS:  save_page(); break;
         case MID_SENDMAIL: send_mail(); break;
         case MID_NEWWIN:  new_window(); break;
+        case MID_COPY:    copy_selection(); break;
+        case MID_SELALL:
+            if (page.doc && page.doc->nitems > 0) {
+                sel_anchor = 0;
+                set_selection(0, page.doc->nitems - 1);
+            }
+            break;
         case MID_HISTORY: navigate("about:history", TRUE); break;
         case MID_CHOOSEMAIL: choose_mail_program(); break;
         case MID_PRINT:   print_document(); break;
@@ -3720,6 +3811,19 @@ static void handle_input(ULONG result, UWORD code)
                     last_frame = k;
             }
             pressed_link = control_press() ? -1 : link_under_pointer();
+            if (pressed_link < 0 && pressed_control < 0) {
+                /* on plain text: start selecting from this word */
+                clear_selection();
+                sel_anchor = item_under_pointer();
+                selecting = sel_anchor >= 0;
+            }
+        } else if (code == SELECTUP && selecting) {
+            long it = item_under_pointer();
+            if (it >= 0 && it != sel_anchor)
+                set_selection(sel_anchor, it);    /* where the drag ended */
+            selecting = FALSE;
+            if (sel_first >= 0)
+                set_status("Edit > Copy (Amiga-C) copies the selected text.", NULL);
         } else if (code == SELECTUP) {
             int link = link_under_pointer();
             control_release();

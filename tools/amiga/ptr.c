@@ -5,6 +5,8 @@
  *   Ptr X Y SCLICK     the same with Shift held
  *   Ptr X Y RDOWN      move there and press the right (menu) button
  *   Ptr X Y RUP        move there and release it (picks a menu item)
+ *   Ptr X Y LDOWN      move there and press the left button (to drag)
+ *   Ptr X Y LUP        move there and release it
  *
  * Events go through input.device, so programs see them exactly like
  * real mouse input.
@@ -54,7 +56,7 @@ int main(int argc, char **argv)
     int rc = RETURN_FAIL;
 
     if (argc < 3) {
-        printf("Usage: Ptr X Y [CLICK|SCLICK|RDOWN|RUP]\n");
+        printf("Usage: Ptr X Y [CLICK|SCLICK|RDOWN|RUP|LDOWN|LUP]\n");
         return RETURN_ERROR;
     }
     if (!(port = CreateMsgPort()))
@@ -85,6 +87,10 @@ int main(int argc, char **argv)
                     button(io, IECODE_RBUTTON, 0);
                 } else if (a == 'r' && b == 'u') {
                     button(io, IECODE_RBUTTON | IECODE_UP_PREFIX, 0);
+                } else if (a == 'l' && b == 'd') {
+                    button(io, IECODE_LBUTTON, 0);
+                } else if (a == 'l' && b == 'u') {
+                    button(io, IECODE_LBUTTON | IECODE_UP_PREFIX, 0);
                 }
             }
             CloseDevice((struct IORequest *)io);
