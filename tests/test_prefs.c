@@ -33,6 +33,7 @@ int main(void)
     p.auto_images = 0;
     strcpy(p.http_proxy, "proxy.local");
     p.http_proxy_port = 3128;
+    p.cookies = COOKIES_SAME_SITE;
     prefs_format(&p, buf, sizeof(buf));
     prefs_defaults(&q);
     prefs_parse(&q, buf, (long)strlen(buf));
@@ -47,6 +48,7 @@ int main(void)
     CHECK(q.font_size == 13 && q.fixed_size == 13);
     CHECK(q.auto_images == 0);
     CHECK(q.toolbar == TB_TEXT);
+    CHECK(q.cookies == COOKIES_ACCEPT);
     CHECK(q.link_color == 0xFF0000 && q.bg_color == 0xFFFFFF);
     CHECK(q.http_proxy_port == 8080);
 

@@ -59,6 +59,8 @@
 #include "print.h"
 #include "findwin.h"
 #include "bookmarks.h"
+#include "cookies.h"
+#include <proto/locale.h>
 #include <proto/gadtools.h>
 #include <proto/keymap.h>
 #include <devices/inputevent.h>
@@ -491,6 +493,56 @@ static struct Menu *menu_strip;
 static APTR visual_info;
 static char bm_labels[BM_MENU_MAX][BM_LABEL_MAX];
 static char *bm_page_text;              /* about:bookmarks, malloc'd */
+
+/* ---- Cookies, kept in Netscape's cookies.txt format ---- */
+
+#define COOKIE_FILE "PROGDIR:Cookies.txt"
+static CookieJar cookie_jar;
+
+static void load_cookies(void)
+{
+    FILE *f = fopen(COOKIE_FILE, "rb");
+    long len;
+    char *buf;
+    if (!f)
+        return;
+    fseek(f, 0, SEEK_END);
+    len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (len > 0 && len < 2L * 1024 * 1024 && (buf = malloc((size_t)len))) {
+        if (fread(buf, 1, (size_t)len, f) == (size_t)len)
+            cookies_parse(&cookie_jar, buf, len, http_now());
+        free(buf);
+    }
+    fclose(f);
+    cookie_jar.changed = 0;
+}
+
+static void save_cookies(void)
+{
+    long len;
+    char *text;
+    FILE *f;
+    if (!cookie_jar.changed)
+        return;
+    text = cookies_format(&cookie_jar, http_now(), &len);
+    if (!text)
+        return;
+    if ((f = fopen(COOKIE_FILE, "wb"))) {
+        if (fwrite(text, 1, (size_t)len, f) == (size_t)len && fclose(f) == 0)
+            cookie_jar.changed = 0;
+        else
+            fclose(f);
+    }
+    free(text);
+}
+
+/* Prefs > Network > Remove All Cookies Now */
+void forget_cookies(void)
+{
+    cookies_clear(&cookie_jar);
+    save_cookies();
+}
 
 static void load_bookmarks(void)
 {
@@ -1171,6 +1223,7 @@ static void go(const char *typed, BOOL add_history, int mode)
         draw_pulse(TRUE);
 
         final_url[0] = '\0';
+        http_set_page_host(NULL);            /* a page: its own cookies */
         rc = fetch(url, mode, &resp, final_url, sizeof(final_url), err, sizeof(err), &cached);
 
         loading = FALSE;
@@ -1287,6 +1340,11 @@ static void load_images(void)
     urls = calloc((size_t)n, sizeof(char *));
     if (!urls)
         return;
+    {
+        /* pictures from other sites may be kept from cookies (prefs) */
+        static Url pu;
+        http_set_page_host(url_parse(current_url, &pu) == 0 ? pu.host : NULL);
+    }
 
     loading = loading_images = TRUE;
     stop_requested = FALSE;
@@ -2028,6 +2086,7 @@ static void apply_prefs(const Prefs *np, BOOL save)
         set_status("Couldn't save the settings to ENVARC:.", NULL);
     set_menu_check(MID_AUTOIMG, prefs.auto_images);
     cache_setup(prefs.mem_cache_kb, prefs.disk_cache_kb, prefs.cache_dir);
+    http_use_cookies(&cookie_jar, prefs.cookies);
     if (old.toolbar != prefs.toolbar)
         rebuild_toolbar();
     page_prefs_changed(&page);
@@ -2290,6 +2349,20 @@ int main(int argc, char **argv)
 
     load_prefs();
     http_use_prefs(&prefs);
+    {
+        /* the Amiga clock is local time; cookies expire in UTC */
+        struct Library *LocaleBase = OpenLibrary((CONST_STRPTR)"locale.library", 38);
+        if (LocaleBase) {
+            struct Locale *loc = OpenLocale(NULL);
+            if (loc) {
+                http_set_gmt_offset(loc->loc_GMTOffset);
+                CloseLocale(loc);
+            }
+            CloseLibrary(LocaleBase);
+        }
+    }
+    load_cookies();
+    http_use_cookies(&cookie_jar, prefs.cookies);
     cache_setup(prefs.mem_cache_kb, prefs.disk_cache_kb, prefs.cache_dir);
     {
         /* Start the Auto Load Images item ticked or not, from the settings. */
@@ -2355,6 +2428,8 @@ int main(int argc, char **argv)
     if (visual_info)
         FreeVisualInfo(visual_info);
     bm_free(&bookmarks);
+    save_cookies();
+    cookies_free(&cookie_jar);
     free(bm_page_text);
     free(post_data);
     free_tool_images();

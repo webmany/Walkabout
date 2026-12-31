@@ -5,6 +5,9 @@
 
 GET or POST /echo shows the method and the fields that arrived, so form
 sending can be checked from the Amiga.
+
+/cookies shows the cookies the browser sent and has forms to set and
+remove them; POST /login sets a cookie on a 303 redirect back to it.
 """
 import html
 import http.server
@@ -34,20 +37,68 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def cookies(self, query):
+        q = dict(urllib.parse.parse_qsl(query, keep_blank_values=True))
+        headers = []
+        if q.get('name'):
+            c = '%s=%s; Path=/' % (q['name'], urllib.parse.quote(q.get('value', '')))
+            if q.get('keep'):
+                c += '; Max-Age=2592000'
+            headers.append(c)
+        if q.get('remove'):
+            headers.append('%s=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT' % q['remove'])
+        if headers:                   # set them, then show the plain page
+            self.send_response(302)
+            for c in headers:
+                self.send_header('Set-Cookie', c)
+            self.send_header('Location', '/cookies')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        sent = self.headers.get('Cookie', '')
+        rows = ''.join('<tr><td><b>%s</b></td><td><tt>%s</tt></td></tr>' %
+                       (html.escape(k.strip()), html.escape(urllib.parse.unquote(v)))
+                       for k, _, v in (c.partition('=') for c in sent.split(';') if c.strip()))
+        body = ('<html><head><title>Cookies</title></head><body><h2>Cookies</h2>'
+                '<p>The browser sent: <tt>%s</tt></p>'
+                '<table border=1 cellpadding=3><tr><th>Name</th><th>Value</th></tr>%s</table>'
+                '<form action=/cookies><p>Name <input name=name size=10> Value <input name=value size=15> '
+                '<input type=checkbox name=keep value=1> Keep for 30 days <input type=submit value=Set></form>'
+                '<form action=/cookies><p>Remove <input name=remove size=10> <input type=submit value=Remove></form>'
+                '<form action=/login method=post><p>User <input name=user size=10> '
+                '<input type=submit value="Log in"></form></body></html>'
+                % (html.escape(sent) or '(nothing)', rows)).encode('utf-8')
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         path, _, query = self.path.partition('?')
         if path == '/echo':
             self.echo('GET', query)
+        elif path == '/cookies':
+            self.cookies(query)
         else:
             super().do_GET()
 
     def do_POST(self):
-        if self.path.partition('?')[0] != '/echo':
-            self.send_error(404)
-            return
+        path = self.path.partition('?')[0]
         n = int(self.headers.get('Content-Length') or 0)
         data = self.rfile.read(n).decode('utf-8', 'replace') if n else ''
-        self.echo('POST', data)
+        if path == '/echo':
+            self.echo('POST', data)
+        elif path == '/login':
+            user = dict(urllib.parse.parse_qsl(data)).get('user', 'nobody')
+            self.send_response(303)
+            self.send_header('Set-Cookie', 'session=%s; Path=/; HttpOnly' % urllib.parse.quote(user))
+            self.send_header('Location', '/cookies')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+        else:
+            self.send_error(404)
 
 
 if __name__ == '__main__':

@@ -29,6 +29,7 @@ void prefs_defaults(Prefs *p)
     p->disk_cache_kb = 5000;
     strcpy(p->cache_dir, "PROGDIR:Cache");
     p->verify = VERIFY_ONCE;
+    p->cookies = COOKIES_ACCEPT;
 }
 
 static int lower(int c)
@@ -83,6 +84,7 @@ typedef struct {
 static const char *const toolbar_names[] = { "pictures", "text", "both", NULL };
 static const char *const start_names[] = { "home", "blank", NULL };
 static const char *const verify_names[] = { "once", "every", "never", NULL };
+static const char *const cookie_names[] = { "accept", "samesite", "never", NULL };
 
 #define F(key, type, member, size, names) { key, type, offsetof(Prefs, member), size, names }
 static const Field fields[] = {
@@ -109,6 +111,7 @@ static const Field fields[] = {
     F("disk_cache_kb",     T_SIZE,  disk_cache_kb,     1000000, NULL),
     F("cache_dir",         T_STR,   cache_dir,         PREFS_URL_MAX, NULL),
     F("verify",            T_ENUM,  verify,            0, verify_names),
+    F("cookies",           T_ENUM,  cookies,           0, cookie_names),
 };
 #define NFIELDS (sizeof(fields) / sizeof(fields[0]))
 

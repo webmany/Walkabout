@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <time.h>
 
 #include <exec/types.h>
 #include <proto/exec.h>
@@ -17,6 +18,7 @@
 #include "net.h"
 #include "url.h"
 #include "prefs.h"
+#include "cookies.h"
 
 #define USER_AGENT     "Walkabout/0.6 (AmigaOS 3.2; 68k)"
 #define MAX_REDIRECTS  5
@@ -29,6 +31,73 @@ extern struct Library *SocketBase;     /* opened in main.c */
 /* If-Modified-Since / If-None-Match for the next http_get. */
 static char valid_lm[64], valid_etag[128];
 static const Prefs *net_prefs;
+
+static int ci_prefix(const char *s, const char *prefix);
+
+static long gmt_offset_secs;
+
+void http_set_gmt_offset(long minutes_east)
+{
+    gmt_offset_secs = -minutes_east * 60;      /* local = UTC + offset */
+}
+
+long http_now(void)
+{
+    return (long)time(NULL) + gmt_offset_secs;
+}
+
+static CookieJar *jar;
+static int cookie_policy = COOKIES_ACCEPT;
+static char page_host[URL_HOST_MAX];
+
+void http_use_cookies(void *j, int policy)
+{
+    jar = j;
+    cookie_policy = policy;
+}
+
+void http_set_page_host(const char *host)
+{
+    snprintf(page_host, sizeof(page_host), "%s", host ? host : "");
+}
+
+/* May cookies go to and come from this host now? */
+static int cookies_allowed(const Url *u)
+{
+    if (!jar || cookie_policy == COOKIES_NEVER)
+        return 0;
+    if (cookie_policy == COOKIES_SAME_SITE && page_host[0] && !cookies_same_site(u->host, page_host))
+        return 0;
+    return 1;
+}
+
+/* Store every Set-Cookie in a reply. */
+static void take_cookies(const Url *u, const char *headers)
+{
+    const char *line = strchr(headers, '\n');
+    long now = http_now();
+    static char value[COOKIE_SIZE_MAX + 1];
+    while (line) {
+        const char *eol;
+        line++;
+        eol = strchr(line, '\n');
+        if (!eol)
+            eol = line + strlen(line);
+        if (eol - line > 11 && ci_prefix(line, "set-cookie:")) {
+            const char *v = line + 11, *e = eol;
+            while (*v == ' ' || *v == '\t')
+                v++;
+            if (e > v && e[-1] == '\r')
+                e--;
+            if (e - v <= COOKIE_SIZE_MAX) {
+                memcpy(value, v, (size_t)(e - v));
+                value[e - v] = '\0';
+                cookies_set(jar, u->host, u->path, strcmp(u->scheme, "https") == 0, value, now);
+            }
+        }
+        line = *eol ? eol : NULL;
+    }
+}
 
 void http_use_prefs(const struct Prefs *prefs)
 {
@@ -138,7 +207,8 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
 {
     struct hostent *he;
     struct sockaddr_in sa;
-    static char req[2 * URL_PATH_MAX + 2 * URL_HOST_MAX + 512];
+    static char req[2 * URL_PATH_MAX + 2 * URL_HOST_MAX + 512 + COOKIE_SIZE_MAX + 16];
+    static char cookie[COOKIE_SIZE_MAX];
     static char host[URL_HOST_MAX + 8];
     static char target[URL_PATH_MAX + URL_HOST_MAX + 32];
     const char *conn_host = u->host, *proxy_host = NULL;
@@ -194,6 +264,11 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
     else
         snprintf(host, sizeof(host), "%s:%u", u->host, (unsigned)u->port);
 
+    cookie[0] = '\0';
+    if (cookies_allowed(u))
+        cookies_header(jar, u->host, u->path, strcmp(u->scheme, "https") == 0, http_now(),
+                       cookie, sizeof(cookie));
+
     reqlen = snprintf(req, sizeof(req),
                       "%s %s HTTP/1.0\r\n"
                       "Host: %s\r\n"
@@ -201,12 +276,14 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
                       "Accept: text/html, text/plain;q=0.9, */*;q=0.5\r\n"
                       "Accept-Charset: utf-8, iso-8859-1;q=0.8\r\n"
                       "%s%s%s%s%s%s"
+                      "%s%s%s"
                       "%s"
                       "Connection: close\r\n"
                       "\r\n",
                       post_body ? "POST" : "GET", target, host,
                       valid_lm[0] ? "If-Modified-Since: " : "", valid_lm, valid_lm[0] ? "\r\n" : "",
                       valid_etag[0] ? "If-None-Match: " : "", valid_etag, valid_etag[0] ? "\r\n" : "",
+                      cookie[0] ? "Cookie: " : "", cookie, cookie[0] ? "\r\n" : "",
                       post_body ? post_headers(post_len) : "");
     if (reqlen >= (int)sizeof(req)) {
         CloseSocket(s);
@@ -304,6 +381,8 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
         snprintf(err, (size_t)errlen, "%s did not send a valid HTTP reply.", u->host);
         return -1;
     }
+    if (cookies_allowed(u))
+        take_cookies(u, resp->headers);
     return 0;
 }
 

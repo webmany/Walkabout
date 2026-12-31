@@ -37,6 +37,20 @@ void http_set_post(const char *body, long len);
 struct Prefs;
 void http_use_prefs(const struct Prefs *prefs);
 
+/* Cookies: the jar to read and fill (NULL: none) and the policy, one of
+   COOKIES_ACCEPT, COOKIES_SAME_SITE (only from the site of the page being
+   shown), COOKIES_NEVER (prefs.h). The jar pointer is kept. */
+void http_use_cookies(void *jar, int policy);
+
+/* The host of the page the next fetches are for (pictures on it), or NULL
+   when fetching a page itself. Used for COOKIES_SAME_SITE. */
+void http_set_page_host(const char *host);
+
+/* The time now in seconds since 1970, UTC (the Amiga clock keeps local
+   time; main.c gives the offset from the Locale prefs). */
+void http_set_gmt_offset(long minutes_east);   /* loc_GMTOffset: -300 for EST */
+long http_now(void);
+
 /* Find a header value (case-insensitive name). Copies it into out. */
 int  http_header(const HttpResponse *resp, const char *name, char *out, int outlen);
 

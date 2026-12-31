@@ -53,7 +53,7 @@ enum {
     G_TEXT, G_BG, G_LINK, G_FOLLOWED, G_MYCOLOURS,
     G_AUTOIMG,
     G_MEMCACHE, G_DISKCACHE, G_CACHEDIR, G_VERIFY, G_CLEARMEM, G_CLEARDISK,
-    G_HTTP, G_HTTPPORT, G_SECURE, G_SECUREPORT, G_NOPROXY,
+    G_HTTP, G_HTTPPORT, G_SECURE, G_SECUREPORT, G_NOPROXY, G_COOKIES, G_CLEARCOOKIES,
     G_SAVE, G_USE, G_CANCEL, G_COUNT
 };
 
@@ -68,6 +68,11 @@ static char font_name[2][PREFS_NAME_MAX + 8];
 static STRPTR toolbar_labels[] = { (STRPTR)"Pictures", (STRPTR)"Text", (STRPTR)"Pictures and Text", NULL };
 static STRPTR start_labels[] = { (STRPTR)"Home page", (STRPTR)"Blank page", NULL };
 static STRPTR verify_labels[] = { (STRPTR)"Once per session", (STRPTR)"Every time", (STRPTR)"Never", NULL };
+static STRPTR cookie_labels[] = { (STRPTR)"Accept all cookies",
+                                  (STRPTR)"Only from the site I'm visiting",
+                                  (STRPTR)"Never accept cookies", NULL };
+
+void forget_cookies(void);               /* main.c */
 static const char *tab_names[] = { "Appearance", "Fonts", "Colours", "Images", "Cache", "Network" };
 #define NTABS 6
 
@@ -337,6 +342,20 @@ static Object *make_window(struct Screen *scr, int tab)
             CHILD_Label, label("No proxy for"),
             LAYOUT_AddImage, label("Leave empty to connect directly."),
             LAYOUT_AddImage, label("A secure proxy fetches https:// pages."),
+            LAYOUT_AddChild, gad[G_COOKIES] = ChooserObject,
+                GA_ID, G_COOKIES,
+                CHOOSER_PopUp, TRUE,
+                CHOOSER_LabelArray, (ULONG)cookie_labels,
+                CHOOSER_Selected, edit.cookies,
+            End,
+            CHILD_Label, label("Cookies"),
+            LAYOUT_AddChild, HLayoutObject,
+                LAYOUT_AddChild, gad[G_CLEARCOOKIES] = ButtonObject,
+                    GA_ID, G_CLEARCOOKIES, GA_RelVerify, TRUE, GA_Text, (ULONG)"Remove All Cookies Now",
+                End,
+                CHILD_WeightedWidth, 0,
+                LAYOUT_AddChild, SpaceObject, End,
+            End,
             LAYOUT_AddChild, SpaceObject, End,
         End,
         PAGE_Current, tab,
@@ -479,6 +498,7 @@ static void collect(Prefs *p)
     copy_string(G_SECURE, p->secure_proxy, sizeof(p->secure_proxy));
     p->secure_proxy_port = (int)get(G_SECUREPORT, INTEGER_Number);
     copy_string(G_NOPROXY, p->no_proxy, sizeof(p->no_proxy));
+    p->cookies = (int)get(G_COOKIES, CHOOSER_Selected);
     p->mem_cache_kb = (int)get(G_MEMCACHE, INTEGER_Number);
     p->disk_cache_kb = (int)get(G_DISKCACHE, INTEGER_Number);
     copy_string(G_CACHEDIR, p->cache_dir, sizeof(p->cache_dir));
@@ -518,6 +538,14 @@ int prefswin_handle(Prefs *out)
                     (STRPTR)"Clear|Cancel" };
                 if (EasyRequest(win, &es, NULL, NULL) == 1)
                     cache_clear_disk();
+                break;
+            }
+            case G_CLEARCOOKIES: {
+                struct EasyStruct es = { sizeof(struct EasyStruct), 0, (STRPTR)"Walkabout",
+                    (STRPTR)"This will remove all your cookies, so\nyou'll have to log in to sites again.\nAre you sure?",
+                    (STRPTR)"Remove|Cancel" };
+                if (EasyRequest(win, &es, NULL, NULL) == 1)
+                    forget_cookies();
                 break;
             }
             case G_SAVE:   done = PW_SAVE; break;
