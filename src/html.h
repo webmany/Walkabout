@@ -125,6 +125,8 @@ typedef struct {
     DocOption *options;
     long noptions, options_cap;
     long base;              /* pool offset of <base href>, or -1 */
+    int  refresh_secs;      /* <meta http-equiv=refresh>: seconds, or -1 */
+    long refresh_url;       /* where it goes (pool offset), or -1 for this page */
     char title[128];
     unsigned long bgcolor, text_color, link_color, vlink_color;   /* or COLOR_DEFAULT */
 } Doc;
@@ -158,5 +160,10 @@ long doc_find_pos(const Doc *doc, long item);
 
 /* Parse "#rrggbb", "rrggbb" or a colour name. COLOR_DEFAULT if unknown. */
 unsigned long html_parse_color(const char *s);
+
+/* A refresh instruction, from <meta http-equiv=refresh content=...> or the
+   Refresh header: "5", "5; url=page.html", "0;URL='x'". Returns 0 and fills
+   secs and url (empty: this page again), or -1 if it can't be read. */
+int html_parse_refresh(const char *content, int *secs, char *url, int urllen);
 
 #endif

@@ -562,8 +562,30 @@ static void test_tables(void)
     layout_free(&lo);
 }
 
+static void test_refresh(void)
+{
+    int secs = -9;
+    char u[100];
+    Doc *d;
+    const char *h = "<meta http-equiv=\"Refresh\" content=\"3; URL='next.html'\"><p>x";
+    CHECK(html_parse_refresh("5", &secs, u, sizeof(u)) == 0 && secs == 5 && u[0] == 0);
+    CHECK(html_parse_refresh(" 0;url=http://a.b/c ", &secs, u, sizeof(u)) == 0 && secs == 0 &&
+          strcmp(u, "http://a.b/c") == 0);
+    CHECK(html_parse_refresh("2.5, URL = \"x y.html\"", &secs, u, sizeof(u)) == 0 && secs == 2 &&
+          strcmp(u, "x y.html") == 0);
+    CHECK(html_parse_refresh("10;page.html", &secs, u, sizeof(u)) == 0 && strcmp(u, "page.html") == 0);
+    CHECK(html_parse_refresh("url=x", &secs, u, sizeof(u)) == -1);
+    d = doc_from_html(h, (long)strlen(h));
+    CHECK(d && d->refresh_secs == 3 && d->refresh_url >= 0 && strcmp(doc_str(d, d->refresh_url), "next.html") == 0);
+    doc_free(d);
+    d = doc_from_html("<p>x", 4);
+    CHECK(d && d->refresh_secs == -1);
+    doc_free(d);
+}
+
 int main(void)
 {
+    test_refresh();
     test_forms();
     test_tables();
     test_find();

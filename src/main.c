@@ -62,6 +62,7 @@
 #include <proto/gadtools.h>
 #include <proto/keymap.h>
 #include <devices/inputevent.h>
+#include <devices/timer.h>
 
 #define VERSION_STR "0.6"
 static const char version_tag[] __attribute__((used)) = "$VER: Walkabout " VERSION_STR " (31.12.2026)";
@@ -1050,10 +1051,92 @@ static int fetch(const char *url, int mode, HttpResponse *resp,
     return 0;
 }
 
+/* ---- Refresh: <meta http-equiv=refresh> and the Refresh header ---- */
+
+static struct MsgPort *timer_port;
+static struct timerequest *timer_req;
+static BOOL timer_open, timer_busy;
+static char refresh_target[URL_MAX];
+static char http_refresh[URL_MAX];       /* the last reply's Refresh header */
+
+static void timer_setup(void)
+{
+    if (!(timer_port = CreateMsgPort()))
+        return;
+    timer_req = (struct timerequest *)CreateIORequest(timer_port, sizeof(struct timerequest));
+    if (timer_req && OpenDevice((CONST_STRPTR)TIMERNAME, UNIT_VBLANK, (struct IORequest *)timer_req, 0) == 0)
+        timer_open = TRUE;
+}
+
+static void refresh_cancel(void)
+{
+    if (timer_busy) {
+        AbortIO((struct IORequest *)timer_req);
+        WaitIO((struct IORequest *)timer_req);
+        timer_busy = FALSE;
+    }
+}
+
+static void timer_cleanup(void)
+{
+    refresh_cancel();
+    if (timer_open)
+        CloseDevice((struct IORequest *)timer_req);
+    if (timer_req)
+        DeleteIORequest((struct IORequest *)timer_req);
+    if (timer_port)
+        DeleteMsgPort(timer_port);
+}
+
+static ULONG timer_sigmask(void)
+{
+    return timer_port ? 1UL << timer_port->mp_SigBit : 0;
+}
+
+/* After a page has loaded: start its refresh, if it has one. */
+static void refresh_start(int mode)
+{
+    int secs = -1;
+    char where[URL_MAX];
+    where[0] = '\0';
+    if (page.doc && page.doc->refresh_secs >= 0) {
+        secs = page.doc->refresh_secs;
+        if (page.doc->refresh_url >= 0)
+            snprintf(where, sizeof(where), "%s", doc_str(page.doc, page.doc->refresh_url));
+    } else if (http_refresh[0] && html_parse_refresh(http_refresh, &secs, where, sizeof(where)) != 0) {
+        secs = -1;
+    }
+    /* Coming Back to a page that sends you straight on would trap you */
+    if (secs < 0 || !timer_open || (secs == 0 && mode == FETCH_HISTORY) || page_is_error)
+        return;
+    if (!where[0] || !resolve_href(where, refresh_target, sizeof(refresh_target)))
+        snprintf(refresh_target, sizeof(refresh_target), "%s", current_url);
+    timer_req->tr_node.io_Command = TR_ADDREQUEST;
+    timer_req->tr_time.tv_secs = (ULONG)(secs > 86400 ? 86400 : secs);
+    timer_req->tr_time.tv_micro = secs == 0 ? 50000 : 0;
+    SendIO((struct IORequest *)timer_req);
+    timer_busy = TRUE;
+}
+
+static void refresh_due(void)
+{
+    if (!timer_busy || !CheckIO((struct IORequest *)timer_req))
+        return;
+    WaitIO((struct IORequest *)timer_req);
+    timer_busy = FALSE;
+    if (strcmp(refresh_target, current_url) == 0)
+        navigate_mode(refresh_target, FALSE, FETCH_RELOAD);
+    else
+        navigate(refresh_target, TRUE);
+}
+
 static void go(const char *typed, BOOL add_history, int mode)
 {
     static char url[URL_MAX];
     const char *builtin;
+
+    refresh_cancel();
+    http_refresh[0] = '\0';
 
     snprintf(url, sizeof(url), "%s", typed);
     while (url[0] == ' ')
@@ -1109,6 +1192,8 @@ static void go(const char *typed, BOOL add_history, int mode)
             snprintf(current_url, sizeof(current_url), "%s", url);
             visited_add(typed);
             visited_add(url);
+            if (http_header(&resp, "Refresh", http_refresh, sizeof(http_refresh)) != 0)
+                http_refresh[0] = '\0';
             if (is_text_type(&resp, type, sizeof(type))) {
                 char ct[100];
                 /* forms send UTF-8 unless the page says it is Latin-1 */
@@ -1157,6 +1242,8 @@ static void go(const char *typed, BOOL add_history, int mode)
     update_nav_buttons();
     if (prefs.auto_images)
         load_images();
+    if (!quit_requested && pending.kind != NAV_URL && pending.kind != NAV_HISTORY)
+        refresh_start(mode);
 }
 
 static void go_history(int delta)
@@ -2099,10 +2186,14 @@ static void event_loop(void)
     GetAttr(WINDOW_SigMask, win_obj, &sigmask);
 
     while (!quit_requested) {
-        ULONG psig = prefswin_sigmask(), fsig = findwin_sigmask();
-        sigs = Wait(sigmask | psig | fsig | SIGBREAKF_CTRL_C);
+        ULONG psig = prefswin_sigmask(), fsig = findwin_sigmask(), tsig = timer_sigmask();
+        sigs = Wait(sigmask | psig | fsig | tsig | SIGBREAKF_CTRL_C);
         if (sigs & SIGBREAKF_CTRL_C)
             break;
+        if (tsig && (sigs & tsig)) {
+            refresh_due();
+            process_pending();
+        }
 
         if (fsig && (sigs & fsig)) {
             char old_text[sizeof(find_text)];
@@ -2195,6 +2286,7 @@ int main(int argc, char **argv)
     }
 
     idcmp_hook.h_Entry = (void *)idcmp_hook_func;
+    timer_setup();
 
     load_prefs();
     http_use_prefs(&prefs);
@@ -2269,6 +2361,7 @@ int main(int argc, char **argv)
     icons_free();
     findwin_close();
     prefswin_close();
+    timer_cleanup();
     cache_shutdown();
     free(source);
     for (i = 0; i < nvisited; i++)

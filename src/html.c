@@ -1262,6 +1262,17 @@ static const char *handle_tag(Parser *p, const char *name, int closing,
         if (get_attr(a, alen, "text", v, sizeof(v)))    d->text_color = html_parse_color(v);
         if (get_attr(a, alen, "link", v, sizeof(v)))    d->link_color = html_parse_color(v);
         if (get_attr(a, alen, "vlink", v, sizeof(v)))   d->vlink_color = html_parse_color(v);
+    } else if (name_is(name, "meta") && !closing) {
+        char c[URL_MAX_ATTR];
+        int secs;
+        if (get_attr(a, alen, "http-equiv", v, sizeof(v)) && ci_eq(v, "refresh") &&
+            get_attr(a, alen, "content", c, sizeof(c)) && p->doc->refresh_secs < 0) {
+            char target[URL_MAX_ATTR];
+            if (html_parse_refresh(c, &secs, target, sizeof(target)) == 0) {
+                p->doc->refresh_secs = secs;
+                p->doc->refresh_url = target[0] ? pool_add(p, target, (long)strlen(target)) : -1;
+            }
+        }
     } else if (name_is(name, "base") && !closing) {
         if (get_attr(a, alen, "href", v, sizeof(v)))
             p->doc->base = pool_add(p, v, (long)strlen(v));
@@ -1278,12 +1289,63 @@ static const char *handle_tag(Parser *p, const char *name, int closing,
 
 /* ------------------------------------------------------------------ */
 
+int html_parse_refresh(const char *s, int *secs, char *url, int urllen)
+{
+    long n = 0;
+    int digits = 0;
+    const char *e;
+    url[0] = '\0';
+    while (*s == ' ' || *s == '\t')
+        s++;
+    while (*s >= '0' && *s <= '9') {
+        if (n < 100000)
+            n = n * 10 + (*s - '0');
+        s++;
+        digits++;
+    }
+    if (*s == '.')                          /* "2.5" counts as 2 */
+        while (*++s >= '0' && *s <= '9')
+            ;
+    if (!digits)
+        return -1;
+    *secs = (int)n;
+    while (*s == ' ' || *s == '\t' || *s == ';' || *s == ',')
+        s++;
+    if ((s[0] | 32) == 'u' && (s[1] | 32) == 'r' && (s[2] | 32) == 'l') {
+        const char *q = s + 3;
+        while (*q == ' ')
+            q++;
+        if (*q == '=') {
+            s = q + 1;
+            while (*s == ' ')
+                s++;
+        }
+    }
+    if (*s == '\'' || *s == '"') {
+        char quote = *s++;
+        e = strchr(s, quote);
+        if (!e)
+            e = s + strlen(s);
+    } else {
+        e = s + strlen(s);
+        while (e > s && (e[-1] == ' ' || e[-1] == '\t'))
+            e--;
+    }
+    if (e - s >= urllen)
+        e = s + urllen - 1;
+    memcpy(url, s, (size_t)(e - s));
+    url[e - s] = '\0';
+    return 0;
+}
+
 static Doc *new_doc(void)
 {
     Doc *d = calloc(1, sizeof(Doc));
     if (!d)
         return NULL;
     d->base = -1;
+    d->refresh_secs = -1;
+    d->refresh_url = -1;
     d->bgcolor = d->text_color = d->link_color = d->vlink_color = COLOR_DEFAULT;
     return d;
 }
