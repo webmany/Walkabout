@@ -44,6 +44,10 @@ static const char *flat(const Doc *d)
         case IT_CELL_END:  n += snprintf(buf + n, sizeof(buf) - (size_t)n, "</C>"); break;
         case IT_ROW_END:   n += snprintf(buf + n, sizeof(buf) - (size_t)n, "</R>"); break;
         case IT_TABLE_END: n += snprintf(buf + n, sizeof(buf) - (size_t)n, "</T>"); break;
+        case IT_CONTROL:   /* (type letter, then a button's label) */
+            n += snprintf(buf + n, sizeof(buf) - (size_t)n, "%s(%c%s)", it->space ? " " : "",
+                          "tpHcrSRbAs"[d->controls[it->image].type], doc_text(d, it));
+            break;
         }
     }
     return buf;
@@ -201,8 +205,8 @@ static void test_parser(void)
     CHECK_STR(parse_flat("<img src=a.gif alt=\"Logo\"> <img src=s.gif alt=\"\"> <img src=b.gif>"),
               "{Logo a.gif} {s.gif} {b.gif}");
     CHECK_STR(parse_flat("<img alt=\"No source\"> <img> x"), "[No source] [Image] x");
-    CHECK_STR(parse_flat("<input type=hidden name=q><input type=submit value=Go>"), "[Go]");
-    CHECK_STR(parse_flat("<input name=q size=5>"), "[     ]");
+    CHECK_STR(parse_flat("<input type=hidden name=q><input type=submit value=Go>"), "(SGo)");
+    CHECK_STR(parse_flat("<input name=q size=5>"), "(t)");
 
     /* title, styles, links */
     {
@@ -367,6 +371,73 @@ static long frag_of(const Layout *lo, const Doc *d, const char *w)
     return -1;
 }
 
+static void test_forms(void)
+{
+    const char *h;
+    Doc *d;
+    const DocControl *c;
+
+    CHECK_STR(parse_flat("Name: <input name=n> <input type=password name=pw>"
+                         "<input type=checkbox name=c checked> <input type=radio name=r value=1>"
+                         "<input type=submit> <input type=reset> <input type=image name=go alt=Go>"
+                         "<textarea name=t>hi</textarea><select name=s><option>A</select>"),
+              "Name: (t) (p)(c) (r)(SSubmit) (RReset) (SGo)(A)(s)");
+
+    h = "<form action=\"/find?x=1\" method=POST>"
+        "<input name=q size=12 maxlength=40 value=\"amiga &amp; more\">"
+        "<input type=hidden name=lang value=en>"
+        "<input type=checkbox name=c checked><input type=radio name=r value=a><input type=radio name=r value=b checked>"
+        "<textarea name=t rows=4 cols=40>\nline 1\nline &lt;2&gt;</textarea>"
+        "<select name=s><option value=x>Ex<option selected>  Why  <option value=z>Zed</select>"
+        "</form><form><input type=submit name=go value=Go></form><input name=outside>";
+    d = doc_from_html(h, (long)strlen(h));
+    CHECK(d && d->nforms == 2 && d->ncontrols == 9 && d->noptions == 3);
+    if (d && d->nforms == 2 && d->ncontrols == 9 && d->noptions == 3) {
+        CHECK_STR(doc_str(d, d->forms[0].action), "/find?x=1");
+        CHECK(d->forms[0].post && !d->forms[1].post && d->forms[1].action == -1);
+        c = &d->controls[0];
+        CHECK(c->type == FC_TEXT && c->form == 0 && c->size == 12 && c->maxlength == 40);
+        CHECK_STR(doc_str(d, c->name), "q");
+        CHECK_STR(doc_str(d, c->value), "amiga & more");
+        CHECK(d->controls[1].type == FC_HIDDEN && strcmp(doc_str(d, d->controls[1].value), "en") == 0);
+        CHECK(d->controls[2].checked && strcmp(doc_str(d, d->controls[2].value), "on") == 0);
+        CHECK(!d->controls[3].checked && d->controls[4].checked);
+        c = &d->controls[5];
+        CHECK(c->type == FC_TEXTAREA && c->rows == 4 && c->cols == 40);
+        CHECK_STR(doc_str(d, c->value), "line 1\nline <2>");
+        c = &d->controls[6];
+        CHECK(c->type == FC_SELECT && c->nopts == 3 && c->selected == 1);
+        CHECK_STR(doc_str(d, d->options[c->opt_first + 1].text), "Why");
+        CHECK_STR(doc_str(d, d->options[c->opt_first + 1].value), "Why");
+        CHECK_STR(doc_str(d, d->options[c->opt_first].value), "x");
+        CHECK(d->controls[7].form == 1 && d->controls[7].type == FC_SUBMIT);
+        CHECK(d->controls[8].form == -1);
+    }
+    doc_free(d);
+
+    {
+        /* a 5-character field: 5 x 8 px + padding 3+3 + frame 2 */
+        Layout lo;
+        long x;
+        memset(&lo, 0, sizeof(lo));
+        h = "<input size=5>x <textarea rows=2 cols=4></textarea>";
+        d = doc_from_html(h, (long)strlen(h));
+        CHECK(layout_run(&lo, d, &fake, 400) == 0);
+        x = d ? -1 : 0;
+        if (d) {
+            long i;
+            for (i = 0; i < lo.nfrags; i++)
+                if (d->items[lo.frags[i].item].type == IT_TEXT)
+                    x = i;
+        }
+        CHECK(x >= 0 && lo.frags[x].x == LAYOUT_MARGIN + 48);
+        /* the textarea makes its line 2 rows of 14 px + 4 tall */
+        CHECK(lo.nfrags == 3 && lo.frags[2].height == 2 * 14 + 4 + 1);
+        layout_free(&lo);
+        doc_free(d);
+    }
+}
+
 static void test_tables(void)
 {
     Layout lo;
@@ -493,6 +564,7 @@ static void test_tables(void)
 
 int main(void)
 {
+    test_forms();
     test_tables();
     test_find();
     test_images();

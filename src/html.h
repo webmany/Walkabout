@@ -21,8 +21,37 @@ enum {
     IT_CELL,
     IT_CELL_END,
     IT_ROW_END,
-    IT_TABLE_END
+    IT_TABLE_END,
+    IT_CONTROL    /* form control: 'image' indexes doc->controls; text is a button's label */
 };
+
+/* Form controls */
+enum { FC_TEXT, FC_PASSWORD, FC_HIDDEN, FC_CHECKBOX, FC_RADIO, FC_SUBMIT, FC_RESET,
+       FC_BUTTON, FC_TEXTAREA, FC_SELECT };
+
+typedef struct {
+    long action;            /* pool offset, or -1 for the page's own address */
+    unsigned char post;     /* method=post */
+} DocForm;
+
+typedef struct {
+    short form;             /* index into doc->forms, or -1 */
+    unsigned char type;     /* FC_ */
+    unsigned char checked;  /* checkbox, radio: on at first */
+    unsigned char image;    /* a submit from <input type=image>: sends name.x, name.y */
+    short size, maxlength;  /* text fields: width in characters; longest value, 0 = any */
+    short rows, cols;       /* textarea */
+    long name, value;       /* pool offsets of NUL-terminated strings (value: the
+                               initial text, or what a checkbox, radio or button sends) */
+    long opt_first;         /* select: its first option in doc->options */
+    short nopts, selected;  /* select: how many, and which is chosen at first */
+} DocControl;
+
+typedef struct {
+    long text, value;       /* pool offsets; value is what is sent */
+} DocOption;
+
+#define DOC_MAX_CONTROLS 2000
 
 enum { VA_TOP, VA_MIDDLE, VA_BOTTOM };
 
@@ -86,6 +115,12 @@ typedef struct {
     long nimages, images_cap;
     DocBox *boxes;
     long nboxes, boxes_cap;
+    DocForm *forms;
+    long nforms, forms_cap;
+    DocControl *controls;
+    long ncontrols, controls_cap;
+    DocOption *options;
+    long noptions, options_cap;
     long base;              /* pool offset of <base href>, or -1 */
     char title[128];
     unsigned long bgcolor, text_color, link_color, vlink_color;   /* or COLOR_DEFAULT */
@@ -103,6 +138,7 @@ const char *doc_text(const Doc *doc, const DocItem *it);
 const char *doc_link(const Doc *doc, int link);
 const char *doc_base(const Doc *doc);   /* NULL if none */
 const char *doc_image_src(const Doc *doc, int image);
+const char *doc_str(const Doc *doc, long offset);      /* "" for -1 */
 
 /* Find text on the page. The page's words are searched as one stream,
    with a single space between words and at line breaks. The search starts

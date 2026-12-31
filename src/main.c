@@ -60,8 +60,10 @@
 #include "findwin.h"
 #include "bookmarks.h"
 #include <proto/gadtools.h>
+#include <proto/keymap.h>
+#include <devices/inputevent.h>
 
-#define VERSION_STR "0.5"
+#define VERSION_STR "0.6"
 static const char version_tag[] __attribute__((used)) = "$VER: Walkabout " VERSION_STR " (31.12.2026)";
 
 /* Programs started with Run get the Shell's stack (often only 4 KB).
@@ -194,7 +196,10 @@ static struct { int kind; int delta; BOOL add_history; int mode; char url[URL_MA
 
 /* How to use the cache: as the settings say, as-is for Back and Forward,
    or always check with the server for Reload. */
-enum { FETCH_NORMAL, FETCH_HISTORY, FETCH_RELOAD };
+enum { FETCH_NORMAL, FETCH_HISTORY, FETCH_RELOAD, FETCH_POST };
+
+static BOOL  page_utf8 = TRUE;          /* forms send text as UTF-8 */
+static char *post_data;                 /* body of the POST being sent */
 static int page_mode = FETCH_NORMAL;      /* for the current page's images too */
 
 static void go(const char *typed, BOOL add_history, int mode);
@@ -660,6 +665,16 @@ static const char *builtin_page(const char *url)
         return
             "<title>What's New</title>"
             "<h1>What's New in Walkabout</h1>"
+            "<h3>0.6</h3><ul>"
+            "<li>Forms: text and password fields, check boxes, radio buttons, pop-up menus, "
+            "text areas and buttons. Forms are sent with GET or POST, so search sites such as "
+            "FrogFind work"
+            "<li>Real tables: columns sized to fit, borders, spans, cell colours and tables "
+            "inside tables"
+            "<li>Bookmarks: Bookmarks &gt; Add Bookmark, and View Bookmarks to sort or remove them"
+            "<li>Find text on the page (Edit &gt; Find or the Find button)"
+            "<li>A new logo: a W with meteors behind it"
+            "</ul>"
             "<h3>0.5</h3><ul>"
             "<li>A memory and disk cache, as in Netscape: Back and Forward are instant, and pages "
             "and pictures aren't downloaded again unless they changed (Options &gt; General "
@@ -714,6 +729,9 @@ static const char *builtin_page(const char *url)
             "or some failed."
             "<dt><b>Find</b><dd>Edit &gt; Find (Right Amiga-F) or the Find button looks for words "
             "on the page. Press Find again, or Edit &gt; Find Again (Right Amiga-G), for the next one."
+            "<dt><b>Forms</b><dd>Click a text field to type in it; Tab moves to the next one and "
+            "Esc leaves it. Return sends the form, or click its button. Click a pop-up menu to "
+            "choose from its list."
             "<dt><b>Bookmarks</b><dd>Bookmarks &gt; Add Bookmark (Right Amiga-D) keeps the page in the "
             "Bookmarks menu. View Bookmarks (Right Amiga-B) lists them so you can reorder or remove "
             "them. They are kept in PROGDIR:Bookmarks.html, in Netscape's bookmark file format."
@@ -988,10 +1006,12 @@ static int from_cache(const CacheEntry *e, HttpResponse *resp, char *final_url, 
 static int fetch(const char *url, int mode, HttpResponse *resp,
                  char *final_url, int final_len, char *err, int errlen, BOOL *cached)
 {
-    CacheEntry *e = cache_lookup(url);
+    CacheEntry *e = mode == FETCH_POST ? NULL : cache_lookup(url);
     int rc;
 
     *cached = FALSE;
+    if (mode == FETCH_POST)
+        http_set_post(post_data, post_data ? (long)strlen(post_data) : 0);
     if (e) {
         BOOL check = mode == FETCH_RELOAD ||
                      (mode == FETCH_NORMAL && (prefs.verify == VERIFY_EVERY ||
@@ -1022,7 +1042,7 @@ static int fetch(const char *url, int mode, HttpResponse *resp,
                    (snprintf(err, (size_t)errlen, "Out of memory."), -1);
         }
     }
-    if (resp->status == 200 && cache_storable(resp->headers))
+    if (resp->status == 200 && mode != FETCH_POST && cache_storable(resp->headers))
         cache_store(url, final_url[0] ? final_url : url, 200, resp->headers,
                     (long)strlen(resp->headers), resp->body, resp->body_len);
     return 0;
@@ -1056,7 +1076,7 @@ static void go(const char *typed, BOOL add_history, int mode)
         int rc;
         BOOL cached;
 
-        page_mode = mode;
+        page_mode = mode == FETCH_POST ? FETCH_NORMAL : mode;
         loading = TRUE;
         stop_requested = FALSE;
         update_nav_buttons();
@@ -1088,6 +1108,17 @@ static void go(const char *typed, BOOL add_history, int mode)
             visited_add(typed);
             visited_add(url);
             if (is_text_type(&resp, type, sizeof(type))) {
+                char ct[100];
+                /* forms send UTF-8 unless the page says it is Latin-1 */
+                page_utf8 = TRUE;
+                if (http_header(&resp, "Content-Type", ct, sizeof(ct)) == 0) {
+                    char *q;
+                    for (q = ct; *q; q++)
+                        if (*q >= 'A' && *q <= 'Z')
+                            *q += 32;
+                    if (strstr(ct, "iso-8859") || strstr(ct, "windows-125") || strstr(ct, "latin"))
+                        page_utf8 = FALSE;
+                }
                 show_content(resp.body, resp.body_len, looks_like_html(&resp));
             } else {
                 char msg[200];
@@ -1470,6 +1501,352 @@ static Object *make_window(struct Screen *scr)
 #define KEY_UP        0x4C
 #define KEY_DOWN      0x4D
 
+/* ------------------------------------------------------------------ */
+/* Forms                                                               */
+
+static int   pressed_control = -1;      /* button under a mouse press */
+
+static void redraw_control(int ci)
+{
+    struct IBox box;
+    long f = page_control_frag(&page, ci);
+    if (f >= 0 && page_ok && gadget_box(page_gad, &box))
+        page_draw_frag(&page, win, &box, f);
+}
+
+static void set_focus(int ci)
+{
+    int old = page.forms.focus;
+    if (old == ci)
+        return;
+    page.forms.focus = ci;
+    if (old >= 0)
+        redraw_control(old);
+    if (ci >= 0)
+        redraw_control(ci);
+}
+
+static BOOL is_text_control(int ci)
+{
+    int t;
+    if (!page.doc || ci < 0 || ci >= page.doc->ncontrols)
+        return FALSE;
+    t = page.doc->controls[ci].type;
+    return t == FC_TEXT || t == FC_PASSWORD || t == FC_TEXTAREA;
+}
+
+/* Tab: the next text field on the page (or the first one). */
+static void focus_next(void)
+{
+    int n = page.forms.n, i, ci;
+    for (i = 1; i <= n; i++) {
+        ci = (page.forms.focus + i + n) % n;
+        if (page.forms.focus < 0)
+            ci = i - 1;
+        if (is_text_control(ci) && page_control_frag(&page, ci) >= 0) {
+            set_focus(ci);
+            return;
+        }
+    }
+}
+
+static void submit_form(int form, int submitter)
+{
+    static char action[URL_MAX], target[URL_MAX];
+    const Doc *doc = page.doc;
+    const char *href;
+    char *data;
+
+    if (!doc || form < 0 || form >= doc->nforms)
+        return;                         /* a control outside any form */
+    data = forms_encode(&page.forms, doc, form, submitter, page_utf8);
+    if (!data) {
+        set_status("Not enough memory to send the form.", NULL);
+        return;
+    }
+    href = doc_str(doc, doc->forms[form].action);
+    if (!href[0])
+        snprintf(action, sizeof(action), "%s", current_url);
+    else if (!resolve_href(href, action, sizeof(action))) {
+        free(data);
+        set_status("The form's address isn't valid.", NULL);
+        return;
+    }
+    if (forms_target(doc, form, action, data, target, sizeof(target))) {
+        free(post_data);
+        post_data = data;               /* kept until the next POST */
+        navigate_mode(target, TRUE, FETCH_POST);
+    } else {
+        free(data);
+        navigate(target, TRUE);
+    }
+}
+
+/* A popup list under a select control; returns the chosen option or -1. */
+static int popup_list(int ci, long frag)
+{
+    const Doc *doc = page.doc;
+    const DocControl *c = &doc->controls[ci];
+    struct Screen *scr = win->WScreen;
+    struct TextFont *tf = scr->RastPort.Font;
+    struct Window *pw;
+    struct IBox box;
+    const Frag *f = &page.layout.frags[frag];
+    int lh, rows, w, h, x, y, k, first, hot, result = -1;
+    BOOL done = FALSE;
+    UWORD *pens = page.dri->dri_Pens;
+
+    if (c->nopts <= 0 || !gadget_box(page_gad, &box))
+        return -1;
+    lh = tf->tf_YSize + 2;
+    w = f->w;
+    for (k = 0; k < c->nopts; k++) {
+        const char *t = doc_str(doc, doc->options[c->opt_first + k].text);
+        int tw = TextLength(&scr->RastPort, (STRPTR)t, (UWORD)strlen(t)) + 12;
+        if (tw > w)
+            w = tw;
+    }
+    if (w > scr->Width)
+        w = scr->Width;
+    rows = c->nopts;
+    if (rows * lh + 4 > scr->Height)
+        rows = (scr->Height - 4) / lh;
+    h = rows * lh + 4;
+    x = win->LeftEdge + box.Left + f->x;
+    y = win->TopEdge + box.Top + (int)(f->top - page.top) + f->height;
+    if (x + w > scr->Width)
+        x = scr->Width - w;
+    if (y + h > scr->Height)
+        y = win->TopEdge + box.Top + (int)(f->top - page.top) - h;   /* above it instead */
+    if (y < 0)
+        y = 0;
+    if (x < 0)
+        x = 0;
+
+    hot = page.forms.f[ci].selected;
+    first = hot - rows / 2;
+    if (first > c->nopts - rows)
+        first = c->nopts - rows;
+    if (first < 0)
+        first = 0;
+
+    pw = OpenWindowTags(NULL,
+                        WA_Left, x, WA_Top, y, WA_Width, w, WA_Height, h,
+                        WA_CustomScreen, (ULONG)scr,
+                        WA_Borderless, TRUE, WA_Activate, TRUE, WA_RMBTrap, TRUE,
+                        WA_ReportMouse, TRUE, WA_SmartRefresh, TRUE,
+                        WA_IDCMP, IDCMP_MOUSEBUTTONS | IDCMP_MOUSEMOVE | IDCMP_INACTIVEWINDOW |
+                                  IDCMP_RAWKEY | IDCMP_VANILLAKEY,
+                        TAG_END);
+    if (!pw)
+        return -1;
+    SetFont(pw->RPort, tf);
+
+    while (!done) {
+        struct IntuiMessage *im;
+        /* draw */
+        SetAPen(pw->RPort, pens[BACKGROUNDPEN]);
+        RectFill(pw->RPort, 1, 1, w - 2, h - 2);
+        SetAPen(pw->RPort, pens[SHINEPEN]);
+        Move(pw->RPort, 0, h - 1);
+        Draw(pw->RPort, 0, 0);
+        Draw(pw->RPort, w - 1, 0);
+        SetAPen(pw->RPort, pens[SHADOWPEN]);
+        Draw(pw->RPort, w - 1, h - 1);
+        Draw(pw->RPort, 1, h - 1);
+        for (k = 0; k < rows; k++) {
+            int o = first + k, ty = 2 + k * lh;
+            const char *t = doc_str(doc, doc->options[c->opt_first + o].text);
+            if (o == hot) {
+                SetAPen(pw->RPort, pens[FILLPEN]);
+                RectFill(pw->RPort, 2, ty, w - 3, ty + lh - 1);
+            }
+            SetAPen(pw->RPort, o == hot ? pens[FILLTEXTPEN] : pens[TEXTPEN]);
+            Move(pw->RPort, 6, ty + 1 + tf->tf_Baseline);
+            Text(pw->RPort, (STRPTR)t, (UWORD)strlen(t));
+        }
+        if (first > 0 || first + rows < c->nopts) {
+            /* more above or below: small marks at the right */
+            SetAPen(pw->RPort, pens[TEXTPEN]);
+            if (first > 0)
+                RectFill(pw->RPort, w - 6, 3, w - 4, 4);
+            if (first + rows < c->nopts)
+                RectFill(pw->RPort, w - 6, h - 5, w - 4, h - 4);
+        }
+
+        WaitPort(pw->UserPort);
+        while ((im = (struct IntuiMessage *)GetMsg(pw->UserPort)) != NULL) {
+            ULONG cls = im->Class;
+            UWORD code = im->Code;
+            int my = im->MouseY, mx = im->MouseX;
+            ReplyMsg((struct Message *)im);
+            switch (cls) {
+            case IDCMP_MOUSEMOVE:
+                if (mx >= 0 && mx < w) {
+                    if (my < 2 && first > 0)
+                        first--;                /* pointer above: scroll up */
+                    else if (my >= h - 2 && first + rows < c->nopts)
+                        first++;
+                    if (my >= 2 && my < h - 2)
+                        hot = first + (my - 2) / lh;
+                }
+                break;
+            case IDCMP_MOUSEBUTTONS:
+                if (code == SELECTUP || code == SELECTDOWN) {
+                    if (mx >= 0 && mx < w && my >= 2 && my < h - 2) {
+                        if (code == SELECTUP) {
+                            result = first + (my - 2) / lh;
+                            done = TRUE;
+                        }
+                    } else if (code == SELECTDOWN) {
+                        done = TRUE;            /* a click outside: no change */
+                    }
+                }
+                break;
+            case IDCMP_INACTIVEWINDOW:
+                done = TRUE;
+                break;
+            case IDCMP_RAWKEY:
+                if (code == 0x4C && hot > 0) hot--;
+                if (code == 0x4D && hot < c->nopts - 1) hot++;
+                if (hot < first) first = hot;
+                if (hot >= first + rows) first = hot - rows + 1;
+                break;
+            case IDCMP_VANILLAKEY:
+                if (code == 13) {
+                    result = hot;
+                    done = TRUE;
+                } else if (code == 27) {
+                    done = TRUE;
+                }
+                break;
+            }
+        }
+    }
+    CloseWindow(pw);
+    if (result >= c->nopts)
+        result = -1;
+    return result;
+}
+
+/* A mouse press on the page: form controls react, and a click anywhere
+   else takes the focus out of a text field. Returns TRUE if a control
+   took it. */
+static BOOL control_press(void)
+{
+    struct IBox box;
+    long frag;
+    int ci;
+    const DocControl *c;
+
+    pressed_control = -1;
+    if (!page_ok || !page.doc || !gadget_box(page_gad, &box))
+        return FALSE;
+    ci = page_control_at(&page, &box, win->MouseX, win->MouseY, &frag);
+    if (ci < 0) {
+        set_focus(-1);
+        return FALSE;
+    }
+    c = &page.doc->controls[ci];
+    switch (c->type) {
+    case FC_TEXT:
+    case FC_PASSWORD:
+    case FC_TEXTAREA:
+        page.forms.f[ci].cursor = page.forms.f[ci].len;
+        set_focus(ci);
+        redraw_control(ci);
+        break;
+    case FC_CHECKBOX:
+    case FC_RADIO:
+        set_focus(-1);
+        forms_click(&page.forms, page.doc, ci);
+        if (c->type == FC_RADIO) {
+            int k;
+            for (k = 0; k < page.forms.n; k++)
+                if (page.doc->controls[k].type == FC_RADIO && page.doc->controls[k].form == c->form)
+                    redraw_control(k);
+        } else {
+            redraw_control(ci);
+        }
+        break;
+    case FC_SELECT: {
+        int chosen;
+        set_focus(-1);
+        chosen = popup_list(ci, frag);
+        if (chosen >= 0) {
+            page.forms.f[ci].selected = (short)chosen;
+            redraw_control(ci);
+        }
+        break;
+    }
+    default:                            /* buttons act when let go over them */
+        set_focus(-1);
+        pressed_control = ci;
+        break;
+    }
+    return TRUE;
+}
+
+static void control_release(void)
+{
+    struct IBox box;
+    long frag;
+    int ci, form;
+    if (pressed_control < 0 || !page.doc || !gadget_box(page_gad, &box))
+        return;
+    ci = page_control_at(&page, &box, win->MouseX, win->MouseY, &frag);
+    if (ci == pressed_control) {
+        form = page.doc->controls[ci].form;
+        if (page.doc->controls[ci].type == FC_SUBMIT) {
+            submit_form(form, ci);
+        } else if (page.doc->controls[ci].type == FC_RESET && form >= 0) {
+            int k;
+            forms_reset(&page.forms, page.doc, form);
+            for (k = 0; k < page.forms.n; k++)
+                if (page.doc->controls[k].form == form)
+                    redraw_control(k);
+        }
+    }
+    pressed_control = -1;
+}
+
+/* A typed character (VANILLAKEY). Returns TRUE if a text field took it. */
+static BOOL control_char(UWORD c)
+{
+    int ci = page.forms.focus, r, key;
+    if (ci < 0 || !page.doc)
+        return FALSE;
+    if (c == 27) {                      /* Esc: out of the field */
+        set_focus(-1);
+        return TRUE;
+    }
+    if (c == 9) {
+        focus_next();
+        return TRUE;
+    }
+    key = c == 13 ? FK_RETURN : c == 8 ? FK_BACKSPACE : c == 127 ? FK_DELETE : c;
+    r = forms_key(&page.forms, page.doc, key);
+    if (r == FORMS_CHANGED)
+        redraw_control(ci);
+    else if (r == FORMS_SUBMIT)
+        submit_form(page.doc->controls[ci].form, -1);
+    return TRUE;
+}
+
+/* Cursor keys for the focused field. */
+static BOOL control_rawkey(UWORD code)
+{
+    int ci = page.forms.focus, key;
+    if (ci < 0 || !page.doc)
+        return FALSE;
+    if (code == 0x4F) key = FK_LEFT;
+    else if (code == 0x4E) key = FK_RIGHT;
+    else return FALSE;
+    if (forms_key(&page.forms, page.doc, key) == FORMS_CHANGED)
+        redraw_control(ci);
+    return TRUE;
+}
+
 static void handle_key(UWORD code)
 {
     struct IBox box;
@@ -1481,6 +1858,8 @@ static void handle_key(UWORD code)
     if (pagestep < LINE_STEP)
         pagestep = LINE_STEP;
 
+    if (control_rawkey(code))
+        return;
     switch (code) {
     case KEY_UP:        scroll_page(page.top - LINE_STEP, TRUE); break;
     case KEY_DOWN:      scroll_page(page.top + LINE_STEP, TRUE); break;
@@ -1629,9 +2008,10 @@ static void handle_input(ULONG result, UWORD code)
 
     case WMHI_MOUSEBUTTONS:
         if (code == SELECTDOWN) {
-            pressed_link = link_under_pointer();
+            pressed_link = control_press() ? -1 : link_under_pointer();
         } else if (code == SELECTUP) {
             int link = link_under_pointer();
+            control_release();
             if (link >= 0 && link == pressed_link)
                 follow_link(link);
             pressed_link = -1;
@@ -1642,9 +2022,36 @@ static void handle_input(ULONG result, UWORD code)
         handle_menu(code);
         break;
 
-    case WMHI_RAWKEY:
-        handle_key(code & WMHI_KEYMASK);
+    case WMHI_RAWKEY: {
+        /* window.class gives raw codes; the keymap turns them into
+           characters (cursor keys and such give none, or a sequence) */
+        UWORD raw = code & WMHI_KEYMASK;
+        struct InputEvent *ie = NULL;
+        char buf[8];
+        LONG n = 0;
+        if (!(raw & 0x80) && KeymapBase) {
+            GetAttr(WINDOW_InputEvent, win_obj, (ULONG *)&ie);
+            if (ie) {
+                struct InputEvent one = *ie;
+                one.ie_NextEvent = NULL;
+                n = MapRawKey(&one, (STRPTR)buf, sizeof(buf), NULL);
+            }
+        }
+        if (n == 1) {
+            UBYTE c = (UBYTE)buf[0];
+            if (control_char(c))
+                break;
+            if (c == ' ')
+                handle_key(KEY_SPACE);
+            else if (c == 8)
+                handle_key(KEY_BACKSPACE);
+            else if (c == 9)
+                focus_next();
+        } else {
+            handle_key(raw);
+        }
         break;
+    }
 
     case WMHI_NEWSIZE:
         refresh_page();
@@ -1826,6 +2233,7 @@ int main(int argc, char **argv)
         FreeVisualInfo(visual_info);
     bm_free(&bookmarks);
     free(bm_page_text);
+    free(post_data);
     free_tool_images();
     icons_free();
     findwin_close();

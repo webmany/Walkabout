@@ -65,6 +65,14 @@ int  layout_image_box(const Doc *doc, const Measurer *m, const DocItem *it,
 
 #define IMAGE_PLACEHOLDER_W 16   /* alt box width when there is no alt text */
 
+/* Text fields use the fixed font at normal size. */
+#define FIELD_SLOT SZ_COUNT
+
+/* Size of a form control (IT_CONTROL): its width, and how far it reaches
+   above and below the baseline. */
+void layout_control_size(const Doc *doc, const Measurer *m, const DocItem *it,
+                         int *w, int *above, int *below);
+
 /* Lay out doc for the given width. Returns 0 on success. */
 int  layout_run(Layout *lo, const Doc *doc, const Measurer *m, int width);
 void layout_free(Layout *lo);

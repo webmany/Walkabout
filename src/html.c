@@ -61,6 +61,7 @@ typedef struct {
     } tables[MAX_TABLES];
     int ntables;
     int in_structure;            /* adding a table item (no implicit cell) */
+    int form;                    /* the open <form>, or -1 */
 } Parser;
 
 /* ------------------------------------------------------------------ */
@@ -855,52 +856,210 @@ static void list_item(Parser *p)
     p->at_line_start = 1;
 }
 
+/* ------------------------------------------------------------------ */
+/* Forms                                                               */
+
+static void *grow_array(Parser *p, void **arr, long *cap, long n, size_t size)
+{
+    if (n == *cap) {
+        long ncap = *cap ? *cap * 2 : 16;
+        void *na = realloc(*arr, (size_t)ncap * size);
+        if (!na) {
+            p->failed = 1;
+            return NULL;
+        }
+        *arr = na;
+        *cap = ncap;
+    }
+    return (char *)*arr + (size_t)n * size;
+}
+
+static void start_form(Parser *p, const char *a, int alen)
+{
+    Doc *d = p->doc;
+    DocForm *f;
+    char v[URL_MAX_ATTR];
+    p->form = -1;
+    if (!(f = grow_array(p, (void **)&d->forms, &d->forms_cap, d->nforms, sizeof(DocForm))))
+        return;
+    f->action = get_attr(a, alen, "action", v, sizeof(v)) && v[0] ? pool_add(p, v, (long)strlen(v)) : -1;
+    f->post = get_attr(a, alen, "method", v, sizeof(v)) && ci_eq(v, "post");
+    p->form = (int)d->nforms++;
+}
+
+/* A new control with its name; -1 if there are too many. */
+static int new_control(Parser *p, int type, const char *a, int alen, DocControl **out)
+{
+    Doc *d = p->doc;
+    DocControl *c;
+    char v[256];
+    *out = NULL;
+    if (d->ncontrols >= DOC_MAX_CONTROLS)
+        return -1;
+    if (!(c = grow_array(p, (void **)&d->controls, &d->controls_cap, d->ncontrols, sizeof(DocControl))))
+        return -1;
+    memset(c, 0, sizeof(*c));
+    c->form = (short)p->form;
+    c->type = (unsigned char)type;
+    c->name = get_attr(a, alen, "name", v, sizeof(v)) && v[0] ? pool_add(p, v, (long)strlen(v)) : -1;
+    c->value = -1;
+    c->opt_first = -1;
+    *out = c;
+    return (int)d->ncontrols++;
+}
+
+static void control_item(Parser *p, int ci, const char *label)
+{
+    DocItem *it;
+    flush_word(p);
+    it = add_item(p, IT_CONTROL, label, label ? (long)strlen(label) : 0);
+    if (it) {
+        it->space = (unsigned char)(p->pending_space && !p->at_line_start);
+        it->image = (short)ci;
+    }
+    p->pending_space = 0;
+    p->at_line_start = 0;
+}
+
 static void input_box(Parser *p, const char *a, int alen)
 {
-    char type[16], val[80], tmp[16];
-    int size;
+    char type[16], val[1024], tmp[16];
+    int t, ci;
+    DocControl *c;
+    const char *label = NULL;
 
     if (!get_attr(a, alen, "type", type, sizeof(type)))
         strcpy(type, "text");
-    if (ci_eq(type, "hidden"))
+    if (ci_eq(type, "hidden")) t = FC_HIDDEN;
+    else if (ci_eq(type, "password")) t = FC_PASSWORD;
+    else if (ci_eq(type, "checkbox")) t = FC_CHECKBOX;
+    else if (ci_eq(type, "radio")) t = FC_RADIO;
+    else if (ci_eq(type, "submit") || ci_eq(type, "image")) t = FC_SUBMIT;
+    else if (ci_eq(type, "reset")) t = FC_RESET;
+    else if (ci_eq(type, "button")) t = FC_BUTTON;
+    else t = FC_TEXT;                       /* text, and newer kinds: search, email... */
+
+    ci = new_control(p, t, a, alen, &c);
+    if (ci < 0)
         return;
-    if (ci_eq(type, "submit") || ci_eq(type, "button") || ci_eq(type, "reset")) {
-        if (!get_attr(a, alen, "value", val, sizeof(val)) || !val[0])
-            strcpy(val, ci_eq(type, "reset") ? "Reset" : "Submit");
-        add_box(p, val);
-        return;
-    }
-    if (ci_eq(type, "image")) {
-        if (!get_attr(a, alen, "alt", val, sizeof(val)) || !val[0])
-            strcpy(val, "Submit");
-        add_box(p, val);
-        return;
-    }
-    if (ci_eq(type, "checkbox")) {
-        add_box(p, get_attr(a, alen, "checked", tmp, sizeof(tmp)) ? "X" : " ");
-        return;
-    }
-    if (ci_eq(type, "radio")) {
-        add_box(p, get_attr(a, alen, "checked", tmp, sizeof(tmp)) ? "*" : " ");
-        return;
-    }
-    /* text-like field: a box sized by size= (default 20) showing its value */
-    size = get_attr(a, alen, "size", tmp, sizeof(tmp)) ? atoi(tmp) : 20;
-    if (size < 4) size = 4;
-    if (size > 40) size = 40;
     if (!get_attr(a, alen, "value", val, sizeof(val)))
         val[0] = '\0';
-    {
-        char field[48];
-        int n = (int)strlen(val);
-        if (n > size)
-            n = size;
-        memcpy(field, val, (size_t)n);
-        while (n < size)
-            field[n++] = ' ';
-        field[n] = '\0';
-        add_box(p, field);
+    switch (t) {
+    case FC_TEXT:
+    case FC_PASSWORD:
+        c->size = (short)num_attr(a, alen, "size", 20, 20, 200);
+        if (c->size < 1)
+            c->size = 1;
+        c->maxlength = (short)num_attr(a, alen, "maxlength", 0, 0, 30000);
+        break;
+    case FC_CHECKBOX:
+    case FC_RADIO:
+        c->checked = get_attr(a, alen, "checked", tmp, sizeof(tmp)) ? 1 : 0;
+        if (!val[0])
+            strcpy(val, "on");
+        break;
+    case FC_SUBMIT:
+        c->image = ci_eq(type, "image");
+        if (c->image && (!get_attr(a, alen, "alt", val, sizeof(val)) || !val[0]))
+            strcpy(val, "Submit");
+        if (!val[0])
+            strcpy(val, "Submit");
+        label = val;
+        break;
+    case FC_RESET:
+        if (!val[0])
+            strcpy(val, "Reset");
+        label = val;
+        break;
+    case FC_BUTTON:
+        label = val[0] ? val : " ";
+        break;
     }
+    c->value = pool_add(p, val, (long)strlen(val));
+    if (t != FC_HIDDEN)
+        control_item(p, ci, label);
+}
+
+static void textarea(Parser *p, const char *a, int alen, const char *body, const char *after, const char *end)
+{
+    char val[4096];
+    const char *stop = after;
+    int ci;
+    DocControl *c;
+
+    /* the text runs up to the "</textarea>" just before 'after' */
+    if (stop > body) {
+        const char *q = stop - 1;
+        while (q > body && *q != '<')
+            q--;
+        if (*q == '<')
+            stop = q;
+    }
+    (void)end;
+    if (stop > body && *body == '\r')
+        body++;
+    if (stop > body && *body == '\n')
+        body++;                             /* a newline right after the tag doesn't count */
+    decode_into(body, (int)(stop - body), val, sizeof(val));
+    ci = new_control(p, FC_TEXTAREA, a, alen, &c);
+    if (ci < 0)
+        return;
+    c->rows = (short)num_attr(a, alen, "rows", 3, 3, 50);
+    c->cols = (short)num_attr(a, alen, "cols", 30, 30, 200);
+    if (c->rows < 1) c->rows = 1;
+    if (c->cols < 1) c->cols = 1;
+    c->value = pool_add(p, val, (long)strlen(val));
+    control_item(p, ci, NULL);
+}
+
+static void select_control(Parser *p, const char *a, int alen, const char *body, const char *after)
+{
+    Doc *d = p->doc;
+    const char *s = body;
+    int ci;
+    DocControl *c;
+
+    ci = new_control(p, FC_SELECT, a, alen, &c);
+    if (ci < 0)
+        return;
+    c->opt_first = d->noptions;
+    while (s < after) {
+        const char *gt, *te;
+        char attrs[512], text[256], val[256], tmp[8];
+        int an;
+        DocOption *o;
+        if (!(*s == '<' && after - s > 7 && ci_prefix(s + 1, "option", 6) &&
+              (s[7] == '>' || s[7] == ' ' || s[7] == '\t' || s[7] == '\n' || s[7] == '\r'))) {
+            s++;
+            continue;
+        }
+        gt = s + 7;
+        while (gt < after && *gt != '>')
+            gt++;
+        an = (int)(gt - (s + 7));
+        if (an > (int)sizeof(attrs) - 1)
+            an = (int)sizeof(attrs) - 1;
+        memcpy(attrs, s + 7, (size_t)an);
+        attrs[an] = '\0';
+        te = gt < after ? gt + 1 : gt;
+        s = te;
+        while (te < after && *te != '<')
+            te++;
+        decode_into(s, (int)(te - s), text, sizeof(text));
+        collapse_spaces(text);
+        s = te;
+        if (d->noptions >= 30000 ||
+            !(o = grow_array(p, (void **)&d->options, &d->options_cap, d->noptions, sizeof(DocOption))))
+            break;
+        o->text = pool_add(p, text, (long)strlen(text));
+        o->value = get_attr(attrs, an, "value", val, sizeof(val)) ? pool_add(p, val, (long)strlen(val)) : o->text;
+        if (get_attr(attrs, an, "selected", tmp, sizeof(tmp)))
+            c->selected = (short)(d->noptions - c->opt_first);
+        d->noptions++;
+        if (++c->nopts >= 1000)
+            break;
+    }
+    control_item(p, ci, NULL);
 }
 
 /* Handle one tag. Returns where parsing continues (raw-text elements skip
@@ -923,13 +1082,23 @@ static const char *handle_tag(Parser *p, const char *name, int closing,
         return after;
     }
     if (!closing && name_is(name, "textarea")) {
+        const char *body = after;
         after = skip_raw(after, end, "textarea", NULL, 0);
-        add_box(p, "                    ");
+        textarea(p, a, alen, body, after, end);
         return after;
     }
     if (!closing && name_is(name, "select")) {
+        const char *body = after;
         after = skip_raw(after, end, "select", NULL, 0);
-        add_box(p, "Menu");
+        select_control(p, a, alen, body, after);
+        return after;
+    }
+    if (name_is(name, "form")) {
+        block(p, closing ? 1 : 0);
+        if (closing)
+            p->form = -1;
+        else
+            start_form(p, a, alen);
         return after;
     }
 
@@ -1003,7 +1172,7 @@ static const char *handle_tag(Parser *p, const char *name, int closing,
     } else if (name_is(name, "div") || name_is(name, "section") || name_is(name, "article") ||
                name_is(name, "header") || name_is(name, "footer") || name_is(name, "nav") ||
                name_is(name, "main") || name_is(name, "aside") || name_is(name, "figure") ||
-               name_is(name, "form") || name_is(name, "noscript") ||
+               name_is(name, "noscript") ||
                name_is(name, "fieldset") || name_is(name, "figcaption")) {
         block(p, 0);
         if (closing) pop_align(p); else push_align(p, parse_align(a, alen, cur_align(p)));
@@ -1106,6 +1275,7 @@ static void init_parser(Parser *p, Doc *d)
     memset(p, 0, sizeof(*p));
     p->doc = d;
     p->link = -1;
+    p->form = -1;
     p->para_align = -1;
     p->at_line_start = 1;
 }
@@ -1257,7 +1427,15 @@ void doc_free(Doc *doc)
     free(doc->links);
     free(doc->images);
     free(doc->boxes);
+    free(doc->forms);
+    free(doc->controls);
+    free(doc->options);
     free(doc);
+}
+
+const char *doc_str(const Doc *doc, long offset)
+{
+    return offset >= 0 && offset < doc->pool_len ? doc->pool + offset : "";
 }
 
 const char *doc_text(const Doc *doc, const DocItem *it)

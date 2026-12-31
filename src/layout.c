@@ -34,6 +34,57 @@ int layout_image_box(const Doc *doc, const Measurer *m, const DocItem *it,
     return 1;
 }
 
+void layout_control_size(const Doc *doc, const Measurer *m, const DocItem *it,
+                         int *w, int *above, int *below)
+{
+    const DocControl *c = &doc->controls[it->image];
+    int slot = layout_font_slot(it), a, d, fa, fd, zero, side, k, lh, total;
+
+    m->metrics(m->ctx, slot, &a, &d);
+    m->metrics(m->ctx, FIELD_SLOT, &fa, &fd);
+    zero = m->text_width(m->ctx, FIELD_SLOT, 0, "0", 1);
+    *w = 0;
+    *above = a + 2;
+    *below = d + 2;
+    switch (c->type) {
+    case FC_TEXT:
+    case FC_PASSWORD:
+        *w = c->size * zero + 2 * BOX_PAD + 2;
+        *above = fa + 2;
+        *below = fd + 2;
+        break;
+    case FC_CHECKBOX:
+    case FC_RADIO:
+        side = a > 6 ? a : 6;
+        *w = side + 2;
+        *above = side;
+        *below = 0;
+        break;
+    case FC_SUBMIT:
+    case FC_RESET:
+    case FC_BUTTON:
+        *w = m->text_width(m->ctx, slot, it->style, doc_text(doc, it), (int)it->len) + 2 * BOX_PAD + 10;
+        break;
+    case FC_SELECT:
+        side = 0;
+        for (k = 0; k < c->nopts; k++) {
+            const char *t = doc_str(doc, doc->options[c->opt_first + k].text);
+            int tw = m->text_width(m->ctx, slot, it->style, t, (int)strlen(t));
+            if (tw > side)
+                side = tw;
+        }
+        *w = side + 2 * BOX_PAD + 2 + 16;     /* room for the popup mark */
+        break;
+    case FC_TEXTAREA:
+        lh = fa + fd + 1;
+        total = c->rows * lh + 4;
+        *w = c->cols * zero + 2 * BOX_PAD + 2;
+        *below = fd + 2;
+        *above = total - *below;
+        break;
+    }
+}
+
 typedef struct {
     Layout *lo;
     const Doc *doc;
@@ -139,6 +190,11 @@ static void finish_line(State *s)
 static int item_width(State *s, const DocItem *it)
 {
     int w;
+    if (it->type == IT_CONTROL) {
+        int ab, be;
+        layout_control_size(s->doc, s->m, it, &w, &ab, &be);
+        return w;
+    }
     if (it->type == IT_IMAGE) {
         int iw, ih, b;
         if (layout_image_box(s->doc, s->m, it, &iw, &ih, &b))
@@ -170,7 +226,7 @@ static long place_group(State *s, long i, long end)
         j++;
     } while (j < end &&
              (doc->items[j].type == IT_TEXT || doc->items[j].type == IT_BOX ||
-              doc->items[j].type == IT_IMAGE) &&
+              doc->items[j].type == IT_IMAGE || doc->items[j].type == IT_CONTROL) &&
              doc->items[j].space == 0);
 
     if (s->line_open && s->line_words && first->space)
@@ -188,7 +244,12 @@ static long place_group(State *s, long i, long end)
         int w = item_width(s, it);
         if (add_frag(s, k, s->x, w) != 0)
             return doc->nitems;
-        if (it->type == IT_IMAGE) {
+        if (it->type == IT_CONTROL) {
+            int cw, ab, be;
+            layout_control_size(doc, s->m, it, &cw, &ab, &be);
+            if (ab > s->asc) s->asc = ab;
+            if (be > s->desc) s->desc = be;
+        } else if (it->type == IT_IMAGE) {
             int iw, ih, b;
             if (layout_image_box(doc, s->m, it, &iw, &ih, &b)) {
                 /* Sits on the baseline; no font needed for a line of images. */
@@ -225,6 +286,7 @@ static void run_range(State *s, long i, long end)
         case IT_TEXT:
         case IT_BOX:
         case IT_IMAGE:
+        case IT_CONTROL:
             i = place_group(s, i, end);
             continue;
 
@@ -342,7 +404,8 @@ static void measure_range(State *s, long i, long end, int base, int *pmin, int *
         switch (it->type) {
         case IT_TEXT:
         case IT_BOX:
-        case IT_IMAGE: {
+        case IT_IMAGE:
+        case IT_CONTROL: {
             long j = i;
             int gw = 0, sw = 0;
             do {
@@ -350,7 +413,7 @@ static void measure_range(State *s, long i, long end, int base, int *pmin, int *
                 j++;
             } while (j < end &&
                      (doc->items[j].type == IT_TEXT || doc->items[j].type == IT_BOX ||
-                      doc->items[j].type == IT_IMAGE) &&
+                      doc->items[j].type == IT_IMAGE || doc->items[j].type == IT_CONTROL) &&
                      doc->items[j].space == 0);
             if (words && it->space)
                 sw = s->m->text_width(s->m->ctx, layout_font_slot(it), it->style, " ", 1);

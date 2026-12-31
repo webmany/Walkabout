@@ -1,0 +1,26 @@
+<html><head><title>Form test</title></head>
+<body>
+<h2>Forms</h2>
+<form action="/echo" method=get>
+<table>
+<tr><td>Name:</td><td><input name=name size=24 value="Amiga user"></td></tr>
+<tr><td>Password:</td><td><input type=password name=pw size=12></td></tr>
+<tr><td>Machine:</td><td><select name=machine>
+<option value=a500>Amiga 500<option value=a1200 selected>Amiga 1200<option value=a4000>Amiga 4000
+<option value=cd32>CD32</select></td></tr>
+<tr><td>Extras:</td><td><input type=checkbox name=pistorm checked> PiStorm
+<input type=checkbox name=rtg> RTG card</td></tr>
+<tr><td>OS:</td><td><input type=radio name=os value=3.1> 3.1
+<input type=radio name=os value=3.2 checked> 3.2
+<input type=radio name=os value=4> 4.x</td></tr>
+<tr><td valign=top>Notes:</td><td><textarea name=notes rows=3 cols=30>First line
+Second line</textarea></td></tr>
+</table>
+<input type=hidden name=from value=walkabout>
+<input type=submit name=send value="Send (GET)"> <input type=reset>
+</form>
+<hr>
+<form action="/echo" method=post>
+Search: <input name=q size=20> <input type=submit value="Send (POST)">
+</form>
+</body></html>

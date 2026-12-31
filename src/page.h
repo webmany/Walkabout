@@ -10,6 +10,7 @@
 
 #include "html.h"
 #include "layout.h"
+#include "forms.h"
 #include "prefs.h"
 
 /* The page area: owns the current Doc and its layout, the fonts and the
@@ -54,6 +55,7 @@ typedef struct {
     PageImage *images;                     /* one per doc->images entry */
     int      nimages;
     long     hl_first, hl_last;            /* Find: items shown selected, or -1 */
+    FormState forms;                       /* what the user typed and ticked */
 } Page;
 
 /* Fonts and colours come from prefs, which must stay valid. */
@@ -73,6 +75,17 @@ void  page_set_doc(Page *pg, Doc *doc);
 void  page_layout(Page *pg, int width);
 
 void  page_draw(Page *pg, struct Window *win, const struct IBox *box);
+
+/* Draw again just the part of the page under frag (a form control that
+   changed). */
+void  page_draw_frag(Page *pg, struct Window *win, const struct IBox *box, long frag);
+
+/* The form control at window point (mx, my): its index, or -1; *frag
+   gets its frag. */
+int   page_control_at(const Page *pg, const struct IBox *box, int mx, int my, long *frag);
+
+/* Where a form control is on the page: its frag, or -1. */
+long  page_control_frag(const Page *pg, int control);
 /* Redraw only the places showing this image (after it has loaded, when
    the layout did not change). */
 void  page_draw_image(Page *pg, struct Window *win, const struct IBox *box, int image);

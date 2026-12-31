@@ -15,7 +15,7 @@ CFLAGS  := $(CPU) -O2 -noixemul -std=gnu99 -Wall -Wextra -Wno-unused-parameter -
 # -u ___stkinit pulls in libnix's stack swap, which honours __stack in main.c
 LDFLAGS := $(CPU) -noixemul -Wl,-u,___stkinit
 
-SRCS := src/main.c src/net.c src/url.c src/text.c src/pulse.c src/pulse_art.c src/html.c src/layout.c src/page.c src/icons.c src/prefs.c src/prefswin.c src/cache.c src/print.c src/findwin.c src/bookmarks.c
+SRCS := src/main.c src/net.c src/url.c src/text.c src/pulse.c src/pulse_art.c src/html.c src/layout.c src/page.c src/icons.c src/prefs.c src/prefswin.c src/cache.c src/print.c src/findwin.c src/bookmarks.c src/forms.c
 OBJS := $(SRCS:src/%.c=build/%.o)
 
 HOSTCC     ?= cc
@@ -39,11 +39,13 @@ test: build
 	$(HOSTCC) $(HOSTCFLAGS) -o build/test_prefs tests/test_prefs.c src/prefs.c
 	$(HOSTCC) $(HOSTCFLAGS) -o build/test_cache tests/test_cache.c src/cache.c
 	$(HOSTCC) $(HOSTCFLAGS) -o build/test_bookmarks tests/test_bookmarks.c src/bookmarks.c
+	$(HOSTCC) $(HOSTCFLAGS) -o build/test_forms tests/test_forms.c src/forms.c src/html.c src/text.c
 	./build/test_host
 	./build/test_html
 	./build/test_prefs
 	./build/test_cache
 	./build/test_bookmarks
+	./build/test_forms
 
 clean:
 	rm -rf build Walkabout

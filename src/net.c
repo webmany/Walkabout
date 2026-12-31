@@ -18,7 +18,7 @@
 #include "url.h"
 #include "prefs.h"
 
-#define USER_AGENT     "Walkabout/0.5 (AmigaOS 3.2; 68k)"
+#define USER_AGENT     "Walkabout/0.6 (AmigaOS 3.2; 68k)"
 #define MAX_REDIRECTS  5
 #define MAX_RESPONSE   (16L * 1024 * 1024)
 #define RECV_CHUNK     8192
@@ -95,6 +95,16 @@ void http_free(HttpResponse *resp)
 {
     free(resp->data);
     memset(resp, 0, sizeof(*resp));
+}
+
+static const char *post_body;
+static long post_len;
+
+static const char *post_headers(long len)
+{
+    static char h[96];
+    snprintf(h, sizeof(h), "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: %ld\r\n", len);
+    return h;
 }
 
 static int send_all(long s, const char *buf, long len)
@@ -185,24 +195,26 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
         snprintf(host, sizeof(host), "%s:%u", u->host, (unsigned)u->port);
 
     reqlen = snprintf(req, sizeof(req),
-                      "GET %s HTTP/1.0\r\n"
+                      "%s %s HTTP/1.0\r\n"
                       "Host: %s\r\n"
                       "User-Agent: " USER_AGENT "\r\n"
                       "Accept: text/html, text/plain;q=0.9, */*;q=0.5\r\n"
                       "Accept-Charset: utf-8, iso-8859-1;q=0.8\r\n"
                       "%s%s%s%s%s%s"
+                      "%s"
                       "Connection: close\r\n"
                       "\r\n",
-                      target, host,
+                      post_body ? "POST" : "GET", target, host,
                       valid_lm[0] ? "If-Modified-Since: " : "", valid_lm, valid_lm[0] ? "\r\n" : "",
-                      valid_etag[0] ? "If-None-Match: " : "", valid_etag, valid_etag[0] ? "\r\n" : "");
+                      valid_etag[0] ? "If-None-Match: " : "", valid_etag, valid_etag[0] ? "\r\n" : "",
+                      post_body ? post_headers(post_len) : "");
     if (reqlen >= (int)sizeof(req)) {
         CloseSocket(s);
         snprintf(err, (size_t)errlen, "The address is too long.");
         return -1;
     }
 
-    if (send_all(s, req, reqlen) < 0) {
+    if (send_all(s, req, reqlen) < 0 || (post_body && post_len && send_all(s, post_body, post_len) < 0)) {
         CloseSocket(s);
         snprintf(err, (size_t)errlen, "The connection to %s was closed while sending.", u->host);
         return -1;
@@ -295,6 +307,12 @@ static int fetch_once(const Url *u, HttpResponse *resp, char *err, int errlen,
     return 0;
 }
 
+void http_set_post(const char *body, long len)
+{
+    post_body = body;
+    post_len = body ? len : 0;
+}
+
 void http_set_validators(const char *last_modified, const char *etag)
 {
     snprintf(valid_lm, sizeof(valid_lm), "%s", last_modified ? last_modified : "");
@@ -313,6 +331,8 @@ int http_get(const char *url, HttpResponse *resp,
 {
     int rc = http_get_inner(url, resp, final_url, final_len, err, errlen, progress, userdata);
     valid_lm[0] = valid_etag[0] = '\0';     /* for one fetch only */
+    post_body = NULL;
+    post_len = 0;
     return rc;
 }
 
@@ -350,6 +370,10 @@ static int http_get_inner(const char *url, HttpResponse *resp,
         switch (resp->status) {
         case 301: case 302: case 303: case 307: case 308:
             if (http_header(resp, "Location", loc, sizeof(loc)) == 0 && url_resolve(&u, loc, &next) == 0) {
+                if (resp->status <= 303) {
+                    post_body = NULL;       /* the form's reply page: fetch it */
+                    post_len = 0;
+                }
                 http_free(resp);
                 u = next;
                 continue;

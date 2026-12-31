@@ -198,6 +198,7 @@ int page_init(Page *pg, struct Screen *scr, struct DrawInfo *dri, const Prefs *p
 {
     memset(pg, 0, sizeof(*pg));
     pg->hl_first = pg->hl_last = -1;
+    pg->forms.focus = -1;
     pg->screen = scr;
     pg->dri = dri;
     pg->prefs = prefs;
@@ -264,6 +265,7 @@ static void alloc_images(Page *pg)
 
 void page_free(Page *pg)
 {
+    forms_free(&pg->forms);
     free_images(pg);
     release_pens(pg);
     doc_free(pg->doc);
@@ -297,8 +299,11 @@ void page_set_doc(Page *pg, Doc *doc)
 {
     free_images(pg);
     release_pens(pg);
+    forms_free(&pg->forms);
     doc_free(pg->doc);
     pg->doc = doc;
+    if (doc)
+        forms_init(&pg->forms, doc);     /* without it the controls just show empty */
     free(pg->visited);
     pg->visited = doc && doc->nlinks ? calloc((size_t)doc->nlinks, 1) : NULL;
     alloc_images(pg);
@@ -347,6 +352,23 @@ int page_link_at(const Page *pg, const struct IBox *box, int mx, int my)
     if (f < 0)
         return -1;
     return pg->doc->items[pg->layout.frags[f].item].link;
+}
+
+int page_control_at(const Page *pg, const struct IBox *box, int mx, int my, long *frag)
+{
+    long f;
+    const DocItem *it;
+    if (!pg->doc || mx < box->Left || my < box->Top ||
+        mx >= box->Left + box->Width || my >= box->Top + box->Height)
+        return -1;
+    f = layout_hit(&pg->layout, mx - box->Left, my - box->Top + pg->top);
+    if (f < 0)
+        return -1;
+    it = &pg->doc->items[pg->layout.frags[f].item];
+    if (it->type != IT_CONTROL)
+        return -1;
+    *frag = f;
+    return it->image;
 }
 
 /* ------------------------------------------------------------------ */
@@ -498,6 +520,20 @@ static void frame(struct RastPort *rp, int x0, int y0, int x1, int y1, int n, LO
     }
 }
 
+/* Frame colours that show on the page's background: for tables, and
+   the sunken edges of text fields. */
+static void frame_pens(Page *pg, ULONG page_rgb, BOOL print, LONG *light, LONG *dark)
+{
+    if (print) {
+        *light = pen_for(pg, 0x909090);
+        *dark = pen_for(pg, 0x000000);
+    } else {
+        int avg = (int)(((page_rgb >> 16) & 0xFF) + ((page_rgb >> 8) & 0xFF) + (page_rgb & 0xFF)) / 3;
+        *light = pen_for(pg, avg > 0xE0 ? 0xC8C8C8 : shade(page_rgb, 400));
+        *dark = pen_for(pg, shade(page_rgb, 110));
+    }
+}
+
 /* Table frames and cell colours that show between top0 and bottom. */
 static void draw_boxes(Page *pg, struct RastPort *rp, const struct IBox *box, long top0, long bottom,
                        ULONG page_rgb, BOOL mine, BOOL print)
@@ -505,14 +541,7 @@ static void draw_boxes(Page *pg, struct RastPort *rp, const struct IBox *box, lo
     const Layout *lo = &pg->layout;
     long i;
     LONG light, dark;
-    if (print) {
-        light = pen_for(pg, 0x909090);
-        dark = pen_for(pg, 0x000000);
-    } else {
-        int avg = (int)(((page_rgb >> 16) & 0xFF) + ((page_rgb >> 8) & 0xFF) + (page_rgb & 0xFF)) / 3;
-        light = pen_for(pg, avg > 0xE0 ? 0xD0D0D0 : shade(page_rgb, 400));
-        dark = pen_for(pg, shade(page_rgb, 110));
-    }
+    frame_pens(pg, page_rgb, print, &light, &dark);
     for (i = 0; i < lo->nboxes; i++) {
         const LBox *b = &lo->boxes[i];
         int x0, y0, x1, y1;
@@ -535,8 +564,222 @@ static void draw_boxes(Page *pg, struct RastPort *rp, const struct IBox *box, lo
 
 /* Draw the document from y = top into box of rp. For printing, the page's
    own colours and background are left out: dark text on white paper. */
+/* ------------------------------------------------------------------ */
+/* Form controls                                                       */
+
+/* How many characters of s fit in w pixels. */
+static int fit(struct RastPort *rp, const char *s, int len, int w)
+{
+    struct TextExtent te;
+    if (len <= 0 || w <= 0)
+        return 0;
+    return (int)TextFit(rp, (STRPTR)s, (UWORD)len, &te, NULL, 1, (UWORD)w, 32767);
+}
+
+static void sunken(struct RastPort *rp, int x0, int y0, int x1, int y1, LONG shine, LONG shadow)
+{
+    SetAPen(rp, shadow);
+    Move(rp, x0, y1);
+    Draw(rp, x0, y0);
+    Draw(rp, x1, y0);
+    SetAPen(rp, shine);
+    Draw(rp, x1, y1);
+    Draw(rp, x0 + 1, y1);
+}
+
+static void raised(struct RastPort *rp, int x0, int y0, int x1, int y1, LONG shine, LONG shadow)
+{
+    sunken(rp, x0, y0, x1, y1, shadow, shine);
+}
+
+/* One line of a text field from character 'from', with the cursor if
+   'cursor' >= 0 (an index into s). */
+static void field_line(struct RastPort *rp, const char *s, int len, int from, int cursor,
+                       int x, int baseline, int w, int top, int bottom, LONG pen)
+{
+    int n = fit(rp, s + from, len - from, w);
+    SetAPen(rp, pen);
+    if (n > 0) {
+        Move(rp, x, baseline);
+        Text(rp, (STRPTR)(s + from), (UWORD)n);
+    }
+    if (cursor >= from && cursor <= from + n) {
+        int cx = x + (cursor > from ? TextLength(rp, (STRPTR)(s + from), (UWORD)(cursor - from)) : 0);
+        RectFill(rp, cx, top, cx + 1, bottom);
+    }
+}
+
+static void draw_control(Page *pg, struct RastPort *rp, const DocItem *it, int x, int baseline,
+                         BOOL print, LONG shine, LONG shadow, LONG light, LONG dark)
+{
+    const Doc *doc = pg->doc;
+    int ci = it->image;
+    const DocControl *c = &doc->controls[ci];
+    FieldState *fs = ci < pg->forms.n ? &pg->forms.f[ci] : NULL;
+    BOOL focus = !print && pg->forms.focus == ci;
+    int w, above, below, x0, y0, x1, y1, slot = layout_font_slot(it);
+    LONG white = pen_for(pg, 0xFFFFFF), black = pen_for(pg, 0x000000);
+    LONG face = print ? white : pg->dri->dri_Pens[BACKGROUNDPEN];
+    LONG label = print ? black : pg->dri->dri_Pens[TEXTPEN];
+
+    layout_control_size(doc, &pg->measurer, it, &w, &above, &below);
+    x0 = x;
+    x1 = x + w - 1;
+    y0 = baseline - above;
+    y1 = baseline + below - 1;
+
+    switch (c->type) {
+    case FC_TEXT:
+    case FC_PASSWORD:
+    case FC_TEXTAREA: {
+        char stars[256];
+        const char *v = fs && fs->value ? fs->value : "";
+        int len = fs ? fs->len : 0, iw = w - 2 - 2 * BOX_PAD, ix = x0 + 1 + BOX_PAD;
+        SetAPen(rp, white);
+        RectFill(rp, x0 + 1, y0 + 1, x1 - 1, y1 - 1);
+        sunken(rp, x0, y0, x1, y1, light, dark);
+        set_font(rp, pg, FIELD_SLOT, 0);
+        if (c->type == FC_PASSWORD) {
+            if (len > (int)sizeof(stars) - 1)
+                len = (int)sizeof(stars) - 1;
+            memset(stars, '*', (size_t)len);
+            stars[len] = '\0';
+            v = stars;
+        }
+        if (c->type != FC_TEXTAREA) {
+            int from = fs ? fs->scroll : 0, cur = focus && fs ? fs->cursor : -1;
+            if (fs && focus) {
+                /* keep the cursor in view */
+                if (fs->cursor < from)
+                    from = fs->cursor;
+                while (from < fs->cursor &&
+                       TextLength(rp, (STRPTR)(v + from), (UWORD)(fs->cursor - from)) > iw - 2)
+                    from++;
+                fs->scroll = from;
+            }
+            if (from > len)
+                from = len;
+            field_line(rp, v, len, from, cur, ix, baseline, iw, y0 + 2, y1 - 2, black);
+        } else {
+            /* lines split at newlines; the cursor's line kept in view */
+            struct TextFont *tf = pg->fonts[FIELD_SLOT];
+            int lh = tf->tf_YSize + 1, row = 0, first = 0, cur_row = 0, k, start;
+            for (k = 0; fs && k < fs->cursor && k < len; k++)
+                if (v[k] == '\n')
+                    cur_row++;
+            if (focus && cur_row >= c->rows)
+                first = cur_row - c->rows + 1;
+            start = 0;
+            for (k = 0; k <= len; k++) {
+                if (k == len || v[k] == '\n') {
+                    if (row >= first && row < first + c->rows) {
+                        int by = y0 + 2 + (row - first) * lh + tf->tf_Baseline;
+                        int cur = focus && fs && fs->cursor >= start && fs->cursor <= k ? fs->cursor - start : -1;
+                        field_line(rp, v + start, k - start, 0, cur, ix, by, iw,
+                                   by - tf->tf_Baseline, by - tf->tf_Baseline + tf->tf_YSize - 1, black);
+                    }
+                    row++;
+                    start = k + 1;
+                }
+            }
+        }
+        break;
+    }
+
+    case FC_CHECKBOX:
+    case FC_RADIO: {
+        int bx0 = x0 + 1, bx1 = x1 - 1, by0 = y0, by1 = y1;
+        BOOL on = fs && fs->checked;
+        if (c->type == FC_CHECKBOX) {
+            SetAPen(rp, white);
+            RectFill(rp, bx0 + 1, by0 + 1, bx1 - 1, by1 - 1);
+            sunken(rp, bx0, by0, bx1, by1, light, dark);
+            if (on) {
+                int mx = (bx0 + bx1) / 2, k;
+                SetAPen(rp, black);
+                for (k = 0; k < 2; k++) {      /* a tick, two pixels thick */
+                    Move(rp, bx0 + 2, (by0 + by1) / 2 + k);
+                    Draw(rp, mx - 1, by1 - 3 + k);
+                    Draw(rp, bx1 - 2, by0 + 2 + k);
+                }
+            }
+        } else {
+            /* a diamond: white inside, dark upper edges, light lower ones */
+            int mx = (bx0 + bx1) / 2, my = (by0 + by1) / 2, r = (bx1 - bx0) / 2, k;
+            for (k = -r; k <= r; k++) {
+                int span = r - (k < 0 ? -k : k);
+                SetAPen(rp, on && span > 1 && (k < 0 ? -k : k) < r - 1 ? black : white);
+                Move(rp, mx - span, my + k);
+                Draw(rp, mx + span, my + k);
+            }
+            if (on) {                               /* a white ring inside the edge */
+                SetAPen(rp, white);
+                Move(rp, mx - r + 1, my);
+                Draw(rp, mx, my - r + 1);
+                Draw(rp, mx + r - 1, my);
+                Draw(rp, mx, my + r - 1);
+                Draw(rp, mx - r + 1, my);
+            }
+            SetAPen(rp, dark);
+            Move(rp, mx - r, my);
+            Draw(rp, mx, my - r);
+            Draw(rp, mx + r, my);
+            SetAPen(rp, light);
+            Move(rp, mx + r - 1, my + 1);
+            Draw(rp, mx, my + r);
+            Draw(rp, mx - r + 1, my + 1);
+        }
+        break;
+    }
+
+    case FC_SUBMIT:
+    case FC_RESET:
+    case FC_BUTTON:
+    case FC_SELECT: {
+        const char *t = doc_text(doc, it);
+        int tl = (int)it->len, tx;
+        SetAPen(rp, face);
+        RectFill(rp, x0 + 1, y0 + 1, x1 - 1, y1 - 1);
+        raised(rp, x0, y0, x1, y1, shine, shadow);
+        set_font(rp, pg, slot, it->style);
+        if (c->type == FC_SELECT) {
+            int gx = x1 - 14, gy = (y0 + y1) / 2, k;
+            if (c->nopts > 0 && fs && fs->selected >= 0 && fs->selected < c->nopts) {
+                t = doc_str(doc, doc->options[c->opt_first + fs->selected].text);
+                tl = (int)strlen(t);
+            } else {
+                t = "";
+                tl = 0;
+            }
+            tl = fit(rp, t, tl, gx - (x0 + 1 + BOX_PAD) - 2);
+            tx = x0 + 1 + BOX_PAD;
+            /* the popup mark: a divider and a small down arrow */
+            SetAPen(rp, shadow);
+            Move(rp, gx, y0 + 2);
+            Draw(rp, gx, y1 - 2);
+            SetAPen(rp, shine);
+            Move(rp, gx + 1, y0 + 2);
+            Draw(rp, gx + 1, y1 - 2);
+            SetAPen(rp, label);
+            for (k = 0; k < 4; k++) {
+                Move(rp, gx + 4 + k, gy - 2 + k);
+                Draw(rp, gx + 10 - k, gy - 2 + k);
+            }
+        } else {
+            tx = x0 + (w - TextLength(rp, (STRPTR)t, (UWORD)tl)) / 2;
+        }
+        SetAPen(rp, label);
+        if (tl > 0) {
+            Move(rp, tx, baseline);
+            Text(rp, (STRPTR)t, (UWORD)tl);
+        }
+        break;
+    }
+    }
+}
+
 static void draw_page(Page *pg, struct RastPort *rp, struct Layer *layer, const struct IBox *box,
-                      long top0, int only_image, BOOL print, long stop)
+                      long top0, int only_image, BOOL print, long stop, const struct Rectangle *clip)
 {
     struct TextFont *saved_font = rp->Font;
     struct Region *region, *old;
@@ -560,6 +803,16 @@ static void draw_page(Page *pg, struct RastPort *rp, struct Layer *layer, const 
     r.MinY = box->Top;
     r.MaxX = box->Left + box->Width - 1;
     r.MaxY = box->Top + box->Height - 1;
+    if (clip) {
+        if (clip->MinX > r.MinX) r.MinX = clip->MinX;
+        if (clip->MinY > r.MinY) r.MinY = clip->MinY;
+        if (clip->MaxX < r.MaxX) r.MaxX = clip->MaxX;
+        if (clip->MaxY < r.MaxY) r.MaxY = clip->MaxY;
+        if (r.MinX > r.MaxX || r.MinY > r.MaxY) {
+            DisposeRegion(region);
+            return;
+        }
+    }
     OrRectRegion(region, &r);
     old = InstallClipRegion(layer, region);
 
@@ -676,6 +929,18 @@ static void draw_page(Page *pg, struct RastPort *rp, struct Layer *layer, const 
                 }
                 break;
 
+            case IT_CONTROL:
+                {
+                    LONG cl, cd;
+                    frame_pens(pg, print ? 0xFFFFFF : !mine && doc->bgcolor != COLOR_DEFAULT ? doc->bgcolor
+                                                                                   : pr->bg_color,
+                               print, &cl, &cd);
+                    draw_control(pg, rp, it, x, baseline, print, print ? pen_for(pg, 0xA0A0A0) : shine,
+                                 print ? pen_for(pg, 0x404040) : shadow, cl, cd);
+                }
+                cur_slot = cur_style = -1;      /* the font may have changed */
+                break;
+
             case IT_HR: {
                 int y = top + f->height / 2;
                 SetAPen(rp, shadow);
@@ -713,13 +978,41 @@ static void draw_page(Page *pg, struct RastPort *rp, struct Layer *layer, const 
 
 void page_draw(Page *pg, struct Window *win, const struct IBox *box)
 {
-    draw_page(pg, win->RPort, win->WLayer, box, pg->top, -1, FALSE, 0);
+    draw_page(pg, win->RPort, win->WLayer, box, pg->top, -1, FALSE, 0, NULL);
+}
+
+void page_draw_frag(Page *pg, struct Window *win, const struct IBox *box, long frag)
+{
+    struct Rectangle r;
+    const Frag *f;
+    if (!pg->doc || frag < 0 || frag >= pg->layout.nfrags)
+        return;
+    f = &pg->layout.frags[frag];
+    r.MinX = (WORD)(box->Left + f->x);
+    r.MaxX = (WORD)(box->Left + f->x + f->w - 1);
+    r.MinY = (WORD)(box->Top + (f->top - pg->top) < -1000 ? -1000 : box->Top + (f->top - pg->top));
+    r.MaxY = (WORD)(box->Top + (f->top + f->height - pg->top) > 30000 ? 30000
+                    : box->Top + (f->top + f->height - pg->top) - 1);
+    draw_page(pg, win->RPort, win->WLayer, box, pg->top, -1, FALSE, 0, &r);
+}
+
+long page_control_frag(const Page *pg, int control)
+{
+    long i;
+    if (!pg->doc)
+        return -1;
+    for (i = 0; i < pg->layout.nfrags; i++) {
+        const DocItem *it = &pg->doc->items[pg->layout.frags[i].item];
+        if (it->type == IT_CONTROL && it->image == control)
+            return i;
+    }
+    return -1;
 }
 
 void page_draw_image(Page *pg, struct Window *win, const struct IBox *box, int image)
 {
     if (pg->doc && image >= 0 && image < pg->nimages)
-        draw_page(pg, win->RPort, win->WLayer, box, pg->top, image, FALSE, 0);
+        draw_page(pg, win->RPort, win->WLayer, box, pg->top, image, FALSE, 0, NULL);
 }
 
 void page_set_highlight(Page *pg, long first, long last)
@@ -744,7 +1037,7 @@ void page_render(Page *pg, struct RastPort *rp, struct Layer *layer, int width, 
     box.Top = 0;
     box.Width = (WORD)width;
     box.Height = (WORD)height;
-    draw_page(pg, rp, layer, &box, top, -1, TRUE, stop);
+    draw_page(pg, rp, layer, &box, top, -1, TRUE, stop, NULL);
 }
 
 long page_break_before(const Page *pg, long y)

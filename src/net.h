@@ -28,6 +28,11 @@ void http_free(HttpResponse *resp);
    replies 304 Not Modified if the cached copy is still good. */
 void http_set_validators(const char *last_modified, const char *etag);
 
+/* Make the next http_get a POST of 'body' (application/x-www-form-
+   urlencoded). The body is not copied: keep it until http_get returns.
+   A 301/302/303 redirect after it is followed with a GET, as browsers do. */
+void http_set_post(const char *body, long len);
+
 /* Proxy settings to use from now on (NULL: none). The pointer is kept. */
 struct Prefs;
 void http_use_prefs(const struct Prefs *prefs);
