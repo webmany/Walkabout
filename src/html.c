@@ -129,7 +129,10 @@ static int cur_align(Parser *p)
 {
     if (p->para_align >= 0)
         return p->para_align;
-    return p->naligns ? p->aligns[p->naligns - 1] : AL_LEFT;
+    /* deeper than MAX_NEST: the last one kept (pushes past it only count) */
+    if (!p->naligns)
+        return AL_LEFT;
+    return p->aligns[(p->naligns < MAX_NEST ? p->naligns : MAX_NEST) - 1];
 }
 
 static int cur_size(Parser *p)

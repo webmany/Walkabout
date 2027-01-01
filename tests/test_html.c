@@ -400,6 +400,27 @@ static long image_frag(const Layout *lo, const Doc *d, int image)
     return -1;
 }
 
+/* Alignments nested deeper than the parser keeps (once read past its array). */
+static void test_deep_align(void)
+{
+    char buf[1200];
+    int i, n = 0;
+    Doc *d;
+    long k;
+    for (i = 0; i < 20; i++)
+        n += sprintf(buf + n, "<div align=%s>", i % 2 ? "right" : "center");
+    n += sprintf(buf + n, "deep");
+    for (i = 0; i < 20; i++)
+        n += sprintf(buf + n, "</div>");
+    n += sprintf(buf + n, "after");
+    d = doc_from_html(buf, n);
+    CHECK(d != NULL);
+    for (k = 0; d && k < d->nitems; k++)
+        if (d->items[k].type == IT_TEXT && d->items[k].len == 5 && !memcmp(doc_text(d, &d->items[k]), "after", 5))
+            CHECK(d->items[k].align == AL_LEFT);      /* all popped again */
+    doc_free(d);
+}
+
 static void test_floats(void)
 {
     Layout lo = { 0 };
@@ -1042,6 +1063,7 @@ int main(void)
     test_parser();
     test_layout();
     test_floats();
+    test_deep_align();
     printf("html/layout: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
