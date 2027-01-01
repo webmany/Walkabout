@@ -23,7 +23,7 @@
 
 #define CSS_UNSET (-1)
 
-enum { CSS_DISPLAY_NONE, CSS_DISPLAY_BLOCK, CSS_DISPLAY_INLINE, CSS_DISPLAY_FLEX };
+enum { CSS_DISPLAY_NONE, CSS_DISPLAY_BLOCK, CSS_DISPLAY_INLINE, CSS_DISPLAY_FLEX, CSS_DISPLAY_GRID };
 enum { CSS_SIZE_SMALL, CSS_SIZE_NORMAL, CSS_SIZE_H3, CSS_SIZE_H2, CSS_SIZE_H1 };
 
 #define CSS_NO_COLOR 0xFFFFFFFFUL
@@ -51,6 +51,7 @@ typedef struct {
     signed char position;       /* CSS_POS_ or CSS_UNSET */
     signed char clipped;        /* clip: rect(...) or clip-path: inset(...): 1, or CSS_UNSET */
     short off[4];               /* top right bottom left in pixels (may be negative), or CSS_OFF_UNSET */
+    signed char grid_cols;      /* grid-template-columns: how many (0: repeat(auto-fill...)), or CSS_UNSET */
 } CssStyle;
 
 enum { CSS_POS_STATIC, CSS_POS_RELATIVE, CSS_POS_ABSOLUTE, CSS_POS_FIXED, CSS_POS_STICKY };

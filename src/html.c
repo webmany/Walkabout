@@ -30,6 +30,8 @@ typedef struct {
     unsigned char has_float;     /* it started a float (IT_FLOAT_START) */
     unsigned char positioned;    /* CSS position other than static */
     unsigned char flex_level;    /* a flex row: the table it opened (ntables then), else 0 */
+    unsigned char grid_cols;     /* a grid laid out as that table: columns (0: one row) */
+    short grid_n;                /* its items so far */
     unsigned char flex_item;     /* a child of a flex row: it opened a cell */
     signed char saved_no_bullets; /* list-style it replaced, or -1 if it set none */
     signed char bold, italic, fixed, underline, size;     /* CSS, or CSS_UNSET */
@@ -1978,7 +1980,8 @@ static const char *handle_tag(Parser *p, const char *name, int closing,
     if (st.display == CSS_DISPLAY_INLINE && in_list(name, inlinable)) {
         e->skip = 1;
         p->pending_space = 1;
-    } else if ((st.display == CSS_DISPLAY_BLOCK || st.display == CSS_DISPLAY_FLEX) && in_list(name, inline_tags)) {
+    } else if ((st.display == CSS_DISPLAY_BLOCK || st.display == CSS_DISPLAY_FLEX ||
+                st.display == CSS_DISPLAY_GRID) && in_list(name, inline_tags)) {
         e->made_block = 1;
         block(p, 0);
     }
@@ -1990,7 +1993,19 @@ static const char *handle_tag(Parser *p, const char *name, int closing,
     }
     if (p->nelems >= 2 && p->elems[p->nelems - 2].flex_level &&
         p->ntables == p->elems[p->nelems - 2].flex_level && !e->skip) {
-        open_cell(p, "valign=top", 10, 0);   /* a flex item: a cell of the row */
+        Elem *g = &p->elems[p->nelems - 2];
+        if (g->grid_cols > 1) {
+            /* a grid item: a new row after every grid_cols, columns shared out evenly */
+            char ca[40];
+            if (g->grid_n > 0 && g->grid_n % g->grid_cols == 0)
+                open_row(p, "", 0);
+            if (g->grid_n < 30000)
+                g->grid_n++;
+            snprintf(ca, sizeof ca, "valign=top width=%d%%", 100 / g->grid_cols);
+            open_cell(p, ca, (int)strlen(ca), 0);
+        } else {
+            open_cell(p, "valign=top", 10, 0);   /* a flex item: a cell of the row */
+        }
         e = &p->elems[p->nelems - 1];
         e->flex_item = 1;
     }
@@ -2090,15 +2105,22 @@ static const char *handle_tag(Parser *p, const char *name, int closing,
         p->at_line_start = 1;
         p->pending_space = 0;
     }
-    if (st.display == CSS_DISPLAY_FLEX && st.flex_column != 1 && !e->skip && !in_list(name, raw_tags) &&
+    if (((st.display == CSS_DISPLAY_FLEX && st.flex_column != 1) ||
+         (st.display == CSS_DISPLAY_GRID && st.grid_cols != CSS_UNSET && st.grid_cols != 1)) &&
+        !e->skip && !in_list(name, raw_tags) &&
         strcmp(name, "table") != 0 && strcmp(name, "tr") != 0 && strcmp(name, "td") != 0 &&
         strcmp(name, "th") != 0 && strcmp(name, "body") != 0 && strcmp(name, "html") != 0 &&
         p->ntables < MAX_TABLES) {
         /* a flex row: its items side by side, as the cells of a table */
         flush_word(p);
-        open_table(p, "border=0 cellpadding=0 cellspacing=4", 37);
+        if (st.display == CSS_DISPLAY_GRID && st.grid_cols > 1)
+            open_table(p, "border=0 cellpadding=0 cellspacing=4 width=100%", 47);   /* a grid fills its box */
+        else
+            open_table(p, "border=0 cellpadding=0 cellspacing=4", 37);
         e = &p->elems[p->nelems - 1];
         e->flex_level = (unsigned char)p->ntables;
+        e->grid_cols = (unsigned char)(st.display == CSS_DISPLAY_GRID && st.grid_cols > 1 ? st.grid_cols : 0);
+        e->grid_n = 0;
     }
     if (in_list(name, raw_tags) && !e->skip) {
         /* it reads its own end tag: close it here, without acting again */

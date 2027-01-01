@@ -501,6 +501,26 @@ static void test_positioned(void)
     CHECK(y > 0 && x < 200);
 }
 
+/* display: grid with grid-template-columns: items in rows of N. */
+static void test_grid(void)
+{
+    const char *g = "<div class=g><div>aa</div><div>bb</div><div>cc</div><div>dd</div></div>";
+    long ax, ay, bx, by, cx, cy;
+    CHECK(frag_at(g, ".g{display:grid;grid-template-columns:1fr 1fr 1fr}", "aa", &ax, &ay));
+    CHECK(frag_at(g, ".g{display:grid;grid-template-columns:1fr 1fr 1fr}", "bb", &bx, &by));
+    CHECK(frag_at(g, ".g{display:grid;grid-template-columns:1fr 1fr 1fr}", "dd", &cx, &cy));
+    CHECK(by == ay && bx > ax + 50);          /* side by side */
+    CHECK(cy > ay && cx == ax);               /* the fourth starts the next row */
+    CHECK(frag_at(g, ".g{display:grid;grid-template-columns:repeat(2, minmax(0, 1fr))}", "cc", &cx, &cy));
+    CHECK(cy > ay && cx == ax);               /* two columns: the third starts row 2 */
+    CHECK(frag_at(g, ".g{display:grid}", "aa", &ax, &ay));
+    CHECK(frag_at(g, ".g{display:grid}", "bb", &bx, &by));
+    CHECK(by > ay && bx == ax);               /* no columns given: one column */
+    CHECK(frag_at(g, ".g{display:grid;grid-template-columns:1fr 1fr 1fr}", "aa", &ax, &ay));
+    CHECK(frag_at(g, ".g{display:grid;grid-template-columns:[a] 100px [b] auto}", "cc", &cx, &cy));
+    CHECK(cy > ay && cx == ax);               /* line names are not columns */
+}
+
 /* Alignments nested deeper than the parser keeps (once read past its array). */
 static void test_deep_align(void)
 {
@@ -1168,6 +1188,7 @@ int main(void)
     test_box_model();
     test_bg_image();
     test_positioned();
+    test_grid();
     printf("html/layout: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

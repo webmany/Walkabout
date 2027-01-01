@@ -237,7 +237,7 @@ void css_style_init(CssStyle *s)
     s->max_width = CSS_UNSET;
     s->max_width_pct = 0;
     s->bg_url = CSS_URL_UNSET;
-    s->position = s->clipped = CSS_UNSET;
+    s->position = s->clipped = s->grid_cols = CSS_UNSET;
     for (int i = 0; i < 4; i++)
         s->off[i] = CSS_OFF_UNSET;
 }
@@ -556,6 +556,8 @@ static void declare(CssStyle *st, const char *n, const char *ne, const char *v, 
             st->display = CSS_DISPLAY_INLINE;
         else if (word_is(v, ve, "flex"))
             st->display = CSS_DISPLAY_FLEX;
+        else if (word_is(v, ve, "grid") || word_is(v, ve, "inline-grid"))
+            st->display = CSS_DISPLAY_GRID;
         else if (!word_is(v, ve, "contents") && !word_is(v, ve, "inherit"))
             st->display = CSS_DISPLAY_BLOCK;
     } else if (word_is(n, ne, "list-style-type") || word_is(n, ne, "list-style")) {
@@ -649,6 +651,51 @@ static void declare(CssStyle *st, const char *n, const char *ne, const char *v, 
         for (p = v; p + 9 <= ve; p++)
             if (ci_eq_n(p, "underline", 9))
                 st->underline = 1;
+    } else if (word_is(n, ne, "grid-template-columns")) {
+        /* count the columns: words at the top level, repeat(N, ...) as N
+           times its words; repeat(auto-fill/auto-fit, ...) can't be counted */
+        const char *q = v;
+        int cols = 0, depth = 0;
+        while (q < ve && cols < 64) {
+            while (q < ve && (*q == ' ' || *q == '\t'))
+                q++;
+            if (q >= ve)
+                break;
+            if (ve - q > 7 && ci_eq_n(q, "repeat(", 7)) {
+                const char *r = q + 7, *c;
+                long times;
+                int words = 0, d2 = 0;
+                while (r < ve && *r == ' ')
+                    r++;
+                if (!number(&r, ve, &times) || times <= 0) {
+                    cols = 0;
+                    break;                /* auto-fill, auto-fit */
+                }
+                for (c = r; c < ve && *c != ','; c++)
+                    ;
+                for (c = c < ve ? c + 1 : c; c < ve; c++) {
+                    if (*c == '(') d2++;
+                    else if (*c == ')') { if (d2-- == 0) break; }
+                    else if (*c != ' ' && (c[-1] == ' ' || c[-1] == ',') && d2 == 0) words++;
+                }
+                cols += (int)(times / 100) * (words ? words : 1);
+                q = c < ve ? c + 1 : c;
+                continue;
+            }
+            if (*q == '[') {              /* a line name */
+                while (q < ve && *q != ']') q++;
+                q++;
+                continue;
+            }
+            cols++;
+            for (depth = 0; q < ve && (depth || (*q != ' ' && *q != '\t')); q++) {
+                if (*q == '(') depth++;
+                else if (*q == ')') depth--;
+            }
+        }
+        if (word_is(v, ve, "none"))
+            cols = 1;
+        st->grid_cols = (signed char)(cols > 64 ? 64 : cols);
     } else if (word_is(n, ne, "position")) {
         if (word_is(v, ve, "absolute")) st->position = CSS_POS_ABSOLUTE;
         else if (word_is(v, ve, "fixed")) st->position = CSS_POS_FIXED;
@@ -1293,6 +1340,7 @@ static void merge(CssStyle *o, const CssStyle *s)
     if (s->bg_url != CSS_URL_UNSET)
         o->bg_url = s->bg_url;
     if (s->position != CSS_UNSET) o->position = s->position;
+    if (s->grid_cols != CSS_UNSET) o->grid_cols = s->grid_cols;
     if (s->clipped != CSS_UNSET) o->clipped = s->clipped;
     for (int i = 0; i < 4; i++)
         if (s->off[i] != CSS_OFF_UNSET)
