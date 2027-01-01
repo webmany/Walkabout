@@ -400,6 +400,37 @@ static long image_frag(const Layout *lo, const Doc *d, int image)
     return -1;
 }
 
+/* CSS margins, padding, width and margin:auto move a block's text. */
+static long first_x(const char *html, const char *css)
+{
+    Layout lo;
+    Doc *d = doc_from_html_css(html, (long)strlen(html), css, (long)strlen(css), 300);
+    long x = -1;
+    memset(&lo, 0, sizeof lo);
+    if (d && layout_run(&lo, d, &fake, 300) == 0 && lo.nfrags > 0)
+        x = lo.frags[0].x;
+    layout_free(&lo);
+    doc_free(d);
+    return x;
+}
+
+static void test_box_model(void)
+{
+    long plain = first_x("<div>a</div>", "");
+    CHECK(plain >= 0);
+    CHECK(first_x("<div class=m>a</div>", ".m{margin-left:20px}") == plain + 20);
+    CHECK(first_x("<div class=m>a</div>", ".m{padding:0 0 0 1em}") == plain + 9);
+    CHECK(first_x("<div class=m>a</div>", ".m{margin:5px 10px 5px 15px;padding:3px}") == plain + 18);
+    /* a 100px column centred with margin: 0 auto */
+    {
+        long c = first_x("<div class=m>a</div>", ".m{width:100px;margin:0 auto}");
+        CHECK(c > plain + 50 && c < plain + 150);
+    }
+    CHECK(first_x("<div class=m>a</div>", ".m{margin-left:-50px}") == plain);       /* no negatives */
+    CHECK(first_x("<div class=m>a</div>", ".m{margin-left:99999px}") == plain);     /* no room: dropped */
+    CHECK(first_x("<body class=m>a</body>", ".m{margin:40px}") == plain);           /* body keeps its own */
+}
+
 /* Alignments nested deeper than the parser keeps (once read past its array). */
 static void test_deep_align(void)
 {
@@ -1064,6 +1095,7 @@ int main(void)
     test_layout();
     test_floats();
     test_deep_align();
+    test_box_model();
     printf("html/layout: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

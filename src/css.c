@@ -232,6 +232,63 @@ void css_style_init(CssStyle *s)
     s->width = CSS_UNSET;
     s->width_pct = 0;
     s->floating = s->clear = s->flex_column = s->list_none = CSS_UNSET;
+    for (int i = 0; i < 8; i++)
+        s->box[i] = CSS_UNSET;
+    s->max_width = CSS_UNSET;
+    s->max_width_pct = 0;
+}
+
+static int number(const char **sp, const char *e, long *hundredths);
+
+/* One length of margin or padding from [*sp, e), moving *sp past it:
+   pixels (px, em, rem, or a bare 0), CSS_AUTO, or CSS_UNSET for what is
+   not understood (percentages too). Negative margins count as 0. */
+static short box_length(const char **sp, const char *e, int allow_auto)
+{
+    const char *s = *sp, *t;
+    long v;
+    short r = CSS_UNSET;
+    while (s < e && (*s == ' ' || *s == '\t'))
+        s++;
+    t = s;
+    while (t < e && *t != ' ' && *t != '\t')
+        t++;
+    *sp = t;
+    if (t - s == 4 && ci_eq_n(s, "auto", 4))
+        return allow_auto ? CSS_AUTO : CSS_UNSET;
+    if (!number(&s, t, &v))
+        return CSS_UNSET;
+    if (v < 0)
+        v = 0;
+    if (s == t)
+        r = v == 0 ? 0 : CSS_UNSET;                 /* a bare number: only 0 */
+    else if (t - s == 2 && ci_eq_n(s, "px", 2))
+        r = (short)(v / 100 > CSS_BOX_MAX ? CSS_BOX_MAX : v / 100);
+    else if ((t - s == 2 && ci_eq_n(s, "em", 2)) || (t - s == 3 && ci_eq_n(s, "rem", 3)))
+        r = (short)(v * CSS_EM_PX / 100 > CSS_BOX_MAX ? CSS_BOX_MAX : v * CSS_EM_PX / 100);
+    return r;
+}
+
+/* margin / padding with one to four values, as CSS spreads them */
+static void box_shorthand(CssStyle *st, int first, const char *v, const char *ve)
+{
+    short val[4];
+    int n = 0;
+    const char *p = v;
+    while (n < 4) {
+        while (p < ve && (*p == ' ' || *p == '\t'))
+            p++;
+        if (p >= ve)
+            break;
+        val[n++] = box_length(&p, ve, first == CSS_MT);
+    }
+    if (n == 0)
+        return;
+    if (n == 1) val[1] = val[0];
+    if (n <= 2) val[2] = val[0];
+    if (n <= 3) val[3] = val[1];
+    for (int i = 0; i < 4; i++)
+        st->box[first + i] = val[i];
 }
 
 static const struct { const char *name; unsigned long rgb; } named[] = {
@@ -516,6 +573,32 @@ static void declare(CssStyle *st, const char *n, const char *ne, const char *v, 
         for (p = v; p + 9 <= ve; p++)
             if (ci_eq_n(p, "underline", 9))
                 st->underline = 1;
+    } else if (word_is(n, ne, "margin") || word_is(n, ne, "padding")) {
+        box_shorthand(st, *n == 'm' || *n == 'M' ? CSS_MT : CSS_PT, v, ve);
+    } else if (ne - n > 7 && (ci_eq_n(n, "margin-", 7) || (ne - n > 8 && ci_eq_n(n, "padding-", 8)))) {
+        int m = ci_eq_n(n, "margin-", 7), side = -1;
+        const char *sd = n + (m ? 7 : 8), *p = v;
+        if (word_is(sd, ne, "top")) side = 0;
+        else if (word_is(sd, ne, "right")) side = 1;
+        else if (word_is(sd, ne, "bottom")) side = 2;
+        else if (word_is(sd, ne, "left")) side = 3;
+        if (side >= 0)
+            st->box[(m ? CSS_MT : CSS_PT) + side] = box_length(&p, ve, m);
+    } else if (word_is(n, ne, "max-width")) {
+        long w;
+        const char *t = v;
+        if (number(&t, ve, &w) && w > 0) {
+            if (word_is(t, ve, "%") && w <= 10000) {
+                st->max_width = (short)(w / 100);
+                st->max_width_pct = 1;
+            } else if (word_is(t, ve, "px") && w < 400000) {
+                st->max_width = (short)(w / 100);
+                st->max_width_pct = 0;
+            } else if ((word_is(t, ve, "em") || word_is(t, ve, "rem")) && w < 40000) {
+                st->max_width = (short)(w * CSS_EM_PX / 100);
+                st->max_width_pct = 0;
+            }
+        }
     } else if (word_is(n, ne, "width")) {
         long w;
         const char *t = v;
@@ -1106,6 +1189,13 @@ static void merge(CssStyle *o, const CssStyle *s)
     if (s->width != CSS_UNSET) {
         o->width = s->width;
         o->width_pct = s->width_pct;
+    }
+    for (int i = 0; i < 8; i++)
+        if (s->box[i] != CSS_UNSET)
+            o->box[i] = s->box[i];
+    if (s->max_width != CSS_UNSET) {
+        o->max_width = s->max_width;
+        o->max_width_pct = s->max_width_pct;
     }
 }
 

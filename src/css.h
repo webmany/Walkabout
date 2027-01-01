@@ -43,7 +43,15 @@ typedef struct {
     signed char clear;          /* CSS_CLEAR_ bits (0 none), or CSS_UNSET */
     signed char flex_column;    /* flex-direction: column (1) or row (0), or CSS_UNSET */
     signed char list_none;      /* list-style(-type): none (1), or another (0), or CSS_UNSET */
+    short box[8];               /* margin top right bottom left, then padding: pixels,
+                                   CSS_AUTO (margins), or CSS_UNSET */
+    short max_width;            /* CSS_UNSET, or pixels / percent (max_width_pct) */
+    unsigned char max_width_pct;
 } CssStyle;
+
+#define CSS_AUTO (-2)
+enum { CSS_MT, CSS_MR, CSS_MB, CSS_ML, CSS_PT, CSS_PR, CSS_PB, CSS_PL };
+#define CSS_BOX_MAX 400             /* pixels: larger margins and padding are cut to this */
 
 enum { CSS_FLOAT_NONE, CSS_FLOAT_LEFT, CSS_FLOAT_RIGHT };
 #define CSS_CLEAR_LEFT  1

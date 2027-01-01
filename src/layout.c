@@ -121,6 +121,8 @@ typedef struct {
     int  box_left, box_right;   /* the column being filled (page or cell) */
     int  base_indent;           /* indent level of that column's own text */
     long bg_slot[16], bg_top[16];   /* open CSS backgrounds: box, and where it starts */
+    int  bg_left[16], bg_right[16];  /* the column before it (margins and padding) */
+    short bg_pad[16], bg_margin[16]; /* what goes below its contents, and below it */
     int  nbg;
     int  bg_extra;              /* open ones past the 16 followed */
     Float fl[MAX_FLOATS];       /* this column's floats */
@@ -404,15 +406,18 @@ static long add_box(State *s, int kind);
 static void end_background(State *s)
 {
     LBox *b;
-    s->nbg--;
-    s->y += BG_PAD;
-    if (s->bg_slot[s->nbg] < 0)
-        return;                       /* add_box failed */
-    b = &s->lo->boxes[s->bg_slot[s->nbg]];
-    b->top = s->bg_top[s->nbg];
-    b->h = (int)(s->y - b->top);
-    if (b->h <= 2 * BG_PAD)
-        b->w = 0;                     /* nothing in it */
+    int n = --s->nbg;
+    s->y += s->bg_pad[n];
+    s->box_left = s->bg_left[n];
+    s->box_right = s->bg_right[n];
+    if (s->bg_slot[n] >= 0) {
+        b = &s->lo->boxes[s->bg_slot[n]];
+        b->top = s->bg_top[n];
+        b->h = (int)(s->y - b->top);
+        if (b->h <= 2 * s->bg_pad[n])
+            b->w = 0;                 /* nothing in it */
+    }
+    s->y += s->bg_margin[n];
     s->placed_any = 1;
 }
 
@@ -719,27 +724,73 @@ static void run_range(State *s, long i, long end)
             s->placed_any = 1;
             continue;
 
-        case IT_BG_START:
+        case IT_BG_START: {
+            const DocBox *db = it->image >= 0 && it->image < doc->nboxes ? &doc->boxes[it->image] : NULL;
+            long gap = 0;
             finish_line(s);
             if (s->placed_any && s->pending_gap > 0)
-                s->y += (long)s->pending_gap * s->normal_height / 2;
+                gap = (long)s->pending_gap * s->normal_height / 2;
+            if (db && db->box[0] > gap)
+                gap = db->box[0];         /* margins collapse with the gap above */
+            s->y += gap;
             s->pending_gap = -1;
             if (s->nbg < 16) {
                 long slot = add_box(s, LB_BLOCK);
+                int n = s->nbg, x, r;
+                s->bg_left[n] = s->box_left;
+                s->bg_right[n] = s->box_right;
+                if (db) {
+                    int colw = s->box_right - s->box_left, w = 0, lauto = db->box[3] == BOX_AUTO,
+                        rauto = db->box[1] == BOX_AUTO, pl = db->box[7], pr = db->box[5];
+                    x = s->box_left + (lauto ? 0 : db->box[3]);
+                    r = s->box_right - (rauto ? 0 : db->box[1]);
+                    if (db->width > 0)
+                        w = (db->width_pct ? colw * db->width / 100 : db->width) + pl + pr;
+                    if (db->max_width > 0) {
+                        int mw = (db->max_width_pct ? colw * db->max_width / 100 : db->max_width) + pl + pr;
+                        if (!w || w > mw)
+                            w = mw;
+                    }
+                    if (w > 0 && w < r - x) {
+                        if (lauto && rauto)
+                            x += (r - x - w) / 2;
+                        else if (lauto)
+                            x = r - w;
+                        r = x + w;
+                    }
+                    if (r - x < 16) {             /* no room for the margins: drop them */
+                        x = s->box_left;
+                        r = s->box_right;
+                    }
+                    if (r - x - pl - pr < 16)
+                        pl = pr = 0;
+                    s->box_left = x + pl;
+                    s->box_right = r - pr;
+                    s->bg_pad[n] = db->box[6];
+                    s->bg_margin[n] = db->box[2] > 0 ? db->box[2] : 0;
+                    s->y += db->box[4];
+                } else {                          /* a plain background: a little around the text */
+                    x = s->box_left > 4 ? s->box_left - 4 : 0;
+                    r = s->box_right + 4;
+                    s->bg_pad[n] = BG_PAD;
+                    s->bg_margin[n] = 0;
+                }
                 if (slot >= 0) {
                     LBox *b = &s->lo->boxes[slot];
                     b->bg = it->color;
-                    b->x = s->box_left > 4 ? s->box_left - 4 : 0;
-                    b->w = s->box_right - b->x + 4;
+                    b->x = x;
+                    b->w = r - x;
                 }
-                s->bg_slot[s->nbg] = slot;
-                s->bg_top[s->nbg] = s->y;
+                s->bg_slot[n] = slot;
+                s->bg_top[n] = s->y - (db ? db->box[4] : 0);
                 s->nbg++;
-                s->y += BG_PAD;
+                if (!db)
+                    s->y += BG_PAD;
             } else {
                 s->bg_extra++;              /* too deep: counted, not drawn */
             }
             break;
+        }
 
         case IT_BG_END:
             finish_line(s);
@@ -790,7 +841,7 @@ typedef struct {
 
 static const DocBox *docbox(const Doc *doc, const DocItem *it)
 {
-    static const DocBox none = { 0, 0, AL_LEFT, VA_MIDDLE, 0, 0, 0, 0, 1, 2, 1, 1, COLOR_DEFAULT };
+    static const DocBox none = { 0, 0, AL_LEFT, VA_MIDDLE, 0, 0, 0, 0, 1, 2, 1, 1, COLOR_DEFAULT, {0}, 0, 0 };
     return it->image >= 0 && it->image < doc->nboxes ? &doc->boxes[it->image] : &none;
 }
 

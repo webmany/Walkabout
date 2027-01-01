@@ -93,7 +93,13 @@ typedef struct {
     short border, padding, spacing;     /* tables */
     short colspan, rowspan;             /* cells */
     unsigned long bgcolor;  /* or COLOR_DEFAULT */
+    /* CSS blocks (IT_BG_START): margin top right bottom left, then padding,
+       in pixels; margins may be BOX_AUTO */
+    short box[8];
+    short max_width;        /* 0 if not given */
+    unsigned char max_width_pct;
 } DocBox;
+#define BOX_AUTO (-2)
 
 /* style bits */
 #define ST_BOLD      1

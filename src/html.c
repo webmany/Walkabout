@@ -1982,13 +1982,34 @@ static const char *handle_tag(Parser *p, const char *name, int closing,
         p->at_line_start = 1;
         p->pending_space = 0;
     }
-    if (st.background != CSS_NO_COLOR && (in_list(name, block_tags) || e->made_block) && !e->skip &&
-        !(p->ntables && !p->tables[p->ntables - 1].in_cell)) {
+    int has_box = 0;
+    for (int k = 0; k < 8; k++)
+        if (st.box[k] > 0 || st.box[k] == CSS_AUTO)
+            has_box = 1;
+    if ((st.width != CSS_UNSET || st.max_width != CSS_UNSET) && st.floating != CSS_FLOAT_LEFT &&
+        st.floating != CSS_FLOAT_RIGHT)
+        has_box = 1;
+    if (!strcmp(name, "body") || !strcmp(name, "html") || !strcmp(name, "table") ||
+        !strcmp(name, "tr") || !strcmp(name, "td") || !strcmp(name, "th") || e->has_float)
+        has_box = 0;                     /* these have their own spacing */
+    if ((st.background != CSS_NO_COLOR || has_box) && (in_list(name, block_tags) || e->made_block) &&
+        !e->skip && !(p->ntables && !p->tables[p->ntables - 1].in_cell)) {
         DocItem *it;
+        DocBox *b = NULL;
+        int bi = -1;
         flush_word(p);
+        if (has_box && (bi = add_docbox(p, "", 0, &b)) >= 0 && b) {
+            for (int k = 0; k < 8; k++)
+                b->box[k] = (short)(st.box[k] == CSS_AUTO ? BOX_AUTO : st.box[k] > 0 ? st.box[k] : 0);
+            b->width = (short)(st.width != CSS_UNSET ? st.width : 0);
+            b->width_pct = st.width_pct;
+            b->max_width = (short)(st.max_width != CSS_UNSET ? st.max_width : 0);
+            b->max_width_pct = st.max_width_pct;
+        }
         it = add_item(p, IT_BG_START, NULL, 0);
         if (it) {
-            it->color = st.background;
+            it->color = st.background != CSS_NO_COLOR ? st.background : COLOR_DEFAULT;
+            it->image = (short)bi;
             e->has_bg = 1;
         }
         p->at_line_start = 1;
