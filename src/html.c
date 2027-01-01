@@ -28,6 +28,7 @@ typedef struct {
     unsigned char made_block;    /* display: block on an inline element */
     unsigned char has_bg;        /* it started a background (IT_BG_START) */
     unsigned char has_float;     /* it started a float (IT_FLOAT_START) */
+    unsigned char positioned;    /* CSS position other than static */
     unsigned char flex_level;    /* a flex row: the table it opened (ntables then), else 0 */
     unsigned char flex_item;     /* a child of a flex row: it opened a cell */
     signed char saved_no_bullets; /* list-style it replaced, or -1 if it set none */
@@ -1831,6 +1832,14 @@ static void style_for(Parser *p, const char *tag, const char *a, int alen, Elem 
         chain[n].attrs = a;
         chain[n].attrs_len = alen;
         css_compute(p->css, chain, n + 1, has_style ? style : NULL, st);
+        /* moved off the page or clipped to nothing (skip links, text only
+           for screen readers): not shown */
+        if ((st->position == CSS_POS_ABSOLUTE || st->position == CSS_POS_FIXED) &&
+            (st->clipped == 1 || (st->width != CSS_UNSET && !st->width_pct && st->width <= 1) ||
+             (st->off[0] != CSS_OFF_UNSET && st->off[0] <= -999) ||
+             (st->off[1] != CSS_OFF_UNSET && st->off[1] <= -999) ||
+             (st->off[3] != CSS_OFF_UNSET && st->off[3] <= -999)))
+            st->display = CSS_DISPLAY_NONE;
     }
     if (get_attr(a, alen, "hidden", v, sizeof(v)))
         st->display = CSS_DISPLAY_NONE;
@@ -2009,20 +2018,39 @@ static const char *handle_tag(Parser *p, const char *name, int closing,
         if ((c = add_structure(p, IT_CLEAR)) != NULL)
             c->space = (unsigned char)st.clear;
     }
-    if ((st.floating == CSS_FLOAT_LEFT || st.floating == CSS_FLOAT_RIGHT) && !e->skip &&
+    e->positioned = st.position == CSS_POS_RELATIVE || st.position == CSS_POS_ABSOLUTE ||
+                    st.position == CSS_POS_FIXED || st.position == CSS_POS_STICKY;
+    if ((st.position == CSS_POS_ABSOLUTE || st.position == CSS_POS_FIXED) && st.display != CSS_DISPLAY_NONE)
+        st.floating = CSS_FLOAT_POSITIONED;
+    if ((st.floating == CSS_FLOAT_LEFT || st.floating == CSS_FLOAT_RIGHT ||
+         st.floating == CSS_FLOAT_POSITIONED) && !e->skip &&
         strcmp(name, "table") != 0 && strcmp(name, "body") != 0 && strcmp(name, "html") != 0 &&
         !in_list(name, raw_tags) && !(p->ntables && !p->tables[p->ntables - 1].in_cell)) {
         DocBox *b = NULL;
         int bi = -1;
         DocItem *it;
         flush_word(p);
-        if (st.width != CSS_UNSET && (bi = add_docbox(p, "", 0, &b)) >= 0 && b) {
-            b->width = st.width;
-            b->width_pct = st.width_pct;
+        if ((st.width != CSS_UNSET || st.floating == CSS_FLOAT_POSITIONED) &&
+            (bi = add_docbox(p, "", 0, &b)) >= 0 && b) {
+            if (st.width != CSS_UNSET) {
+                b->width = st.width;
+                b->width_pct = st.width_pct;
+            }
+            if (st.floating == CSS_FLOAT_POSITIONED) {
+                /* offsets from the page; inside another positioned element
+                   they would be from that, which we don't know: left where it is */
+                int anc = 0;
+                for (int k = 0; k < p->nelems - 1; k++)
+                    if (p->elems[k].positioned)
+                        anc = 1;
+                for (int k = 0; k < 4; k++)
+                    b->box[k] = anc || st.off[k] == CSS_OFF_UNSET ? POS_UNSET : st.off[k];
+            }
         }
         it = add_structure(p, IT_FLOAT_START);
         if (it) {
-            it->align = (unsigned char)(st.floating == CSS_FLOAT_LEFT ? AL_LEFT : AL_RIGHT);
+            it->align = (unsigned char)(st.floating == CSS_FLOAT_POSITIONED ? AL_CENTER :
+                                        st.floating == CSS_FLOAT_LEFT ? AL_LEFT : AL_RIGHT);
             it->image = (short)bi;
             e->has_float = 1;
         }

@@ -1,0 +1,17 @@
+<html><head><title>Positioned elements</title>
+<style>
+.skip { position: absolute; left: -9999px; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+.badge { position: absolute; top: 60px; right: 20px; background: #ffe0a0; padding: 4px 8px; }
+.note { position: absolute; top: 150px; left: 300px; width: 180px; background: #d0e8ff; padding: 6px; }
+</style></head><body>
+<a class=skip href="#main">Skip to content (should not show)</a>
+<h2>Positioned elements</h2>
+<span class=sr>Text for screen readers only (should not show)</span>
+<div class=badge>Top right badge</div>
+<p>The badge sits 60 pixels from the top and 20 from the right,
+out of the text flow. The blue note is placed at 300, 150.</p>
+<div class=note>A note placed with top and left, 180 pixels wide.</div>
+<p>This paragraph flows as if the note were not there.</p>
+<p>Neither the skip link nor the screen-reader text shows.</p>
+</body></html>

@@ -237,6 +237,31 @@ void css_style_init(CssStyle *s)
     s->max_width = CSS_UNSET;
     s->max_width_pct = 0;
     s->bg_url = CSS_URL_UNSET;
+    s->position = s->clipped = CSS_UNSET;
+    for (int i = 0; i < 4; i++)
+        s->off[i] = CSS_OFF_UNSET;
+}
+
+static int number(const char **sp, const char *e, long *hundredths);
+
+/* top / right / bottom / left: px, em, rem or 0, negative allowed; else unset */
+static short off_length(const char *v, const char *ve)
+{
+    const char *t = v;
+    long x;
+    if (!number(&t, ve, &x))
+        return CSS_OFF_UNSET;
+    if (x > 3000000L) x = 3000000L;
+    if (x < -3000000L) x = -3000000L;
+    if (t == ve)
+        return x == 0 ? 0 : CSS_OFF_UNSET;
+    if (word_is(t, ve, "px"))
+        return (short)(x / 100);
+    if (word_is(t, ve, "em") || word_is(t, ve, "rem")) {
+        long p = x * CSS_EM_PX / 100;
+        return (short)(p > 30000 ? 30000 : p < -30000 ? -30000 : p);
+    }
+    return CSS_OFF_UNSET;
 }
 
 static long pool_add(CssSheet *sh, const char *s, int n, int fold);
@@ -289,8 +314,6 @@ int css_bg_url(const CssSheet *sheet, const CssStyle *st, char *out, int outlen)
     out[outlen - 1] = '\0';
     return 1;
 }
-
-static int number(const char **sp, const char *e, long *hundredths);
 
 /* One length of margin or padding from [*sp, e), moving *sp past it:
    pixels (px, em, rem, or a bare 0), CSS_AUTO, or CSS_UNSET for what is
@@ -626,6 +649,22 @@ static void declare(CssStyle *st, const char *n, const char *ne, const char *v, 
         for (p = v; p + 9 <= ve; p++)
             if (ci_eq_n(p, "underline", 9))
                 st->underline = 1;
+    } else if (word_is(n, ne, "position")) {
+        if (word_is(v, ve, "absolute")) st->position = CSS_POS_ABSOLUTE;
+        else if (word_is(v, ve, "fixed")) st->position = CSS_POS_FIXED;
+        else if (word_is(v, ve, "relative")) st->position = CSS_POS_RELATIVE;
+        else if (word_is(v, ve, "sticky") || word_is(v, ve, "-webkit-sticky")) st->position = CSS_POS_STICKY;
+        else if (word_is(v, ve, "static")) st->position = CSS_POS_STATIC;
+    } else if (word_is(n, ne, "top")) {
+        st->off[0] = off_length(v, ve);
+    } else if (word_is(n, ne, "right")) {
+        st->off[1] = off_length(v, ve);
+    } else if (word_is(n, ne, "bottom")) {
+        st->off[2] = off_length(v, ve);
+    } else if (word_is(n, ne, "left")) {
+        st->off[3] = off_length(v, ve);
+    } else if (word_is(n, ne, "clip") || word_is(n, ne, "clip-path")) {
+        st->clipped = (ve - v >= 5 && (ci_eq_n(v, "rect(", 5) || ci_eq_n(v, "inset", 5))) ? 1 : 0;
     } else if (word_is(n, ne, "background-image")) {
         take_url(st, v, ve);
     } else if (word_is(n, ne, "margin") || word_is(n, ne, "padding")) {
@@ -1253,6 +1292,11 @@ static void merge(CssStyle *o, const CssStyle *s)
             o->box[i] = s->box[i];
     if (s->bg_url != CSS_URL_UNSET)
         o->bg_url = s->bg_url;
+    if (s->position != CSS_UNSET) o->position = s->position;
+    if (s->clipped != CSS_UNSET) o->clipped = s->clipped;
+    for (int i = 0; i < 4; i++)
+        if (s->off[i] != CSS_OFF_UNSET)
+            o->off[i] = s->off[i];
     if (s->max_width != CSS_UNSET) {
         o->max_width = s->max_width;
         o->max_width_pct = s->max_width_pct;

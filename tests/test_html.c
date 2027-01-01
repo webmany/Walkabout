@@ -453,6 +453,54 @@ static void test_bg_image(void)
     CHECK(strcmp(bg_src("<p>x", ""), "") == 0);
 }
 
+/* position: absolute / fixed, and the hiding of off-page text. */
+static int frag_at(const char *html, const char *css, const char *word, long *x, long *y)
+{
+    Layout lo;
+    Doc *d = doc_from_html_css(html, (long)strlen(html), css, (long)strlen(css), 300);
+    int found = 0;
+    long i;
+    memset(&lo, 0, sizeof lo);
+    if (d && layout_run(&lo, d, &fake, 300) == 0)
+        for (i = 0; i < lo.nfrags && !found; i++) {
+            const DocItem *it = &d->items[lo.frags[i].item];
+            if (it->type == IT_TEXT && it->len == (long)strlen(word) && !memcmp(doc_text(d, it), word, it->len)) {
+                *x = lo.frags[i].x;
+                *y = lo.frags[i].top;
+                found = 1;
+            }
+        }
+    layout_free(&lo);
+    doc_free(d);
+    return found;
+}
+
+static void test_positioned(void)
+{
+    long x = 0, y = 0, x2 = 0, y2 = 0;
+    const char *page = "<p>one</p><p>two</p><p>three</p><div class=a>badge</div><p>four</p>";
+    CHECK(frag_at(page, ".a{position:absolute;top:2px;left:200px}", "badge", &x, &y));
+    CHECK(x == 200 && y == 2);
+    /* out of the flow: "four" is where it is without the badge */
+    CHECK(frag_at(page, ".a{position:absolute;top:2px;left:200px}", "four", &x, &y));
+    CHECK(frag_at("<p>one</p><p>two</p><p>three</p><p>four</p>", "", "four", &x2, &y2));
+    CHECK(y == y2);
+    /* right: from the right edge */
+    CHECK(frag_at(page, ".a{position:fixed;top:0;right:0}", "badge", &x, &y));
+    CHECK(x > 200 && y == 0);
+    /* no offsets: where it would have been */
+    CHECK(frag_at(page, ".a{position:absolute}", "badge", &x, &y));
+    CHECK(frag_at(page, "", "badge", &x2, &y2));
+    CHECK(y == y2);
+    /* skip links and text for screen readers are not shown */
+    CHECK(!frag_at(page, ".a{position:absolute;left:-9999px}", "badge", &x, &y));
+    CHECK(!frag_at(page, ".a{position:absolute;width:1px;height:1px;overflow:hidden}", "badge", &x, &y));
+    CHECK(!frag_at(page, ".a{position:absolute;clip:rect(0 0 0 0)}", "badge", &x, &y));
+    /* inside a positioned parent: offsets ignored (left where it is) */
+    CHECK(frag_at("<p>one</p><div class=r><div class=a>badge</div></div>", ".r{position:relative}.a{position:absolute;top:0;left:200px}", "badge", &x, &y));
+    CHECK(y > 0 && x < 200);
+}
+
 /* Alignments nested deeper than the parser keeps (once read past its array). */
 static void test_deep_align(void)
 {
@@ -1119,6 +1167,7 @@ int main(void)
     test_deep_align();
     test_box_model();
     test_bg_image();
+    test_positioned();
     printf("html/layout: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

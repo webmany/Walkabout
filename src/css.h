@@ -48,7 +48,13 @@ typedef struct {
     short max_width;            /* CSS_UNSET, or pixels / percent (max_width_pct) */
     unsigned char max_width_pct;
     long bg_url;                /* background-image: CSS_URL_ values, or where it is kept */
+    signed char position;       /* CSS_POS_ or CSS_UNSET */
+    signed char clipped;        /* clip: rect(...) or clip-path: inset(...): 1, or CSS_UNSET */
+    short off[4];               /* top right bottom left in pixels (may be negative), or CSS_OFF_UNSET */
 } CssStyle;
+
+enum { CSS_POS_STATIC, CSS_POS_RELATIVE, CSS_POS_ABSOLUTE, CSS_POS_FIXED, CSS_POS_STICKY };
+#define CSS_OFF_UNSET (-32768)
 
 #define CSS_URL_UNSET  (-1)
 #define CSS_URL_NONE   (-3)         /* background-image: none */
@@ -59,7 +65,7 @@ typedef struct {
 enum { CSS_MT, CSS_MR, CSS_MB, CSS_ML, CSS_PT, CSS_PR, CSS_PB, CSS_PL };
 #define CSS_BOX_MAX 400             /* pixels: larger margins and padding are cut to this */
 
-enum { CSS_FLOAT_NONE, CSS_FLOAT_LEFT, CSS_FLOAT_RIGHT };
+enum { CSS_FLOAT_NONE, CSS_FLOAT_LEFT, CSS_FLOAT_RIGHT, CSS_FLOAT_POSITIONED };
 #define CSS_CLEAR_LEFT  1
 #define CSS_CLEAR_RIGHT 2
 #define CSS_EM_PX       9           /* pixels in an em, for widths */

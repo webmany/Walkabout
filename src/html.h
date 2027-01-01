@@ -100,6 +100,7 @@ typedef struct {
     unsigned char max_width_pct;
 } DocBox;
 #define BOX_AUTO (-2)
+#define POS_UNSET (-32768)  /* box[0..3] of a positioned block (IT_FLOAT_START, AL_CENTER): offset not given */
 
 /* style bits */
 #define ST_BOLD      1

@@ -431,9 +431,12 @@ static long place_float(State *s, long i)
     int side, W, need, cw, fl = 0, fr = 0, x, minx, maxx, colw = s->box_right - s->box_left;
     long y, nb, start, end, next, bottom, f0 = s->lo->nfrags, b0 = s->lo->nboxes, k;
     int is_table = it->type == IT_TABLE;
+    int positioned = it->type == IT_FLOAT_START && it->align == AL_CENTER;
     Float *f;
     State sub;
 
+    if (positioned)
+        goto block;                       /* out of the flow: no gap, no float */
     if (s->placed_any && s->pending_gap > 0)
         s->y += (long)s->pending_gap * s->normal_height / 2;
     s->pending_gap = -1;
@@ -480,6 +483,7 @@ static long place_float(State *s, long i)
         return i + 1;
     }
 
+block:
     /* a block or table: where its contents start and end */
     if (is_table) {
         int depth = 0;
@@ -517,6 +521,8 @@ static long place_float(State *s, long i)
         measure_range(s, start, end, start < end ? doc->items[start].indent : 0, &minw, &maxw);
         if (bx && bx->width)
             W = bx->width_pct ? (int)((long)colw * bx->width / 100) : bx->width;
+        else if (positioned)
+            W = maxw;                     /* as wide as it wants */
         else
             W = maxw < colw / 2 ? maxw : colw / 2;
         if (W < minw)
@@ -527,6 +533,30 @@ static long place_float(State *s, long i)
             W = 1;
         need = W;
     }
+    if (positioned) {
+        /* where its top, left or right say (from the page), else where it would have been */
+        const DocBox *bx = it->image >= 0 && it->image < doc->nboxes ? &doc->boxes[it->image] : NULL;
+        int pw = s->width;
+        cw = W;
+        if (cw > pw - 2 * LAYOUT_MARGIN)
+            cw = pw - 2 * LAYOUT_MARGIN;
+        if (cw < 1)
+            cw = 1;
+        y = s->y;                         /* the gap above it, without using it up */
+        if (s->placed_any && s->pending_gap > 0)
+            y += (long)s->pending_gap * s->normal_height / 2;
+        x = s->box_left;
+        if (bx && bx->box[0] != POS_UNSET)
+            y = bx->box[0] > 0 ? bx->box[0] : 0;
+        if (bx && bx->box[3] != POS_UNSET)
+            x = bx->box[3];
+        else if (bx && bx->box[1] != POS_UNSET)
+            x = pw - bx->box[1] - cw;
+        if (x + cw > pw)
+            x = pw - cw;
+        if (x < 0)
+            x = 0;
+    } else {
     for (y = s->y;; y = nb) {
         float_edges(s, y, &fl, &fr);
         if (fr - fl >= need || (nb = float_next(s, y)) < 0)
@@ -536,6 +566,7 @@ static long place_float(State *s, long i)
     if (cw < 1)
         cw = 1;
     x = side == AL_LEFT ? fl : fr - cw;
+    }
 
     sub = *s;
     sub.nfl = sub.nfq = 0;
@@ -570,8 +601,8 @@ static long place_float(State *s, long i)
         if (s->lo->boxes[k].x + s->lo->boxes[k].w > maxx)
             maxx = s->lo->boxes[k].x + s->lo->boxes[k].w;
     }
-    if (maxx <= minx || bottom <= y)
-        return next;                      /* nothing in it */
+    if (maxx <= minx || bottom <= y || positioned)
+        return next;                      /* nothing in it, or out of the flow */
     {
         int dx = side == AL_RIGHT ? x + cw - maxx : x - minx;
         if (dx) {
@@ -1362,7 +1393,7 @@ int layout_run(Layout *lo, const Doc *doc, const Measurer *m, int width)
         f->low = (i + 1 < lo->nfrags && lo->frags[i + 1].low < f->top) ? lo->frags[i + 1].low : f->top;
     }
 
-    lo->height = s.y + LAYOUT_MARGIN;
+    lo->height = (lo->nfrags > 0 && reach > s.y ? reach : s.y) + LAYOUT_MARGIN;   /* positioned ones may reach further */
     /* give back what the doubling didn't use; the next layout grows it again */
     if (lo->nfrags > 0 && lo->nfrags < lo->cap) {
         Frag *nf = realloc(lo->frags, (size_t)lo->nfrags * sizeof(Frag));
