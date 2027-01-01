@@ -625,6 +625,16 @@ static void navigate_history(int delta)
 /* ------------------------------------------------------------------ */
 /* Bookmarks and the menu strip                                        */
 
+/* A PROGDIR: path, or without a program folder (started by a tool
+   that loads it itself, such as CodeWatcher) the same name in the
+   current folder, rather than a "Please insert volume PROGDIR:" requester. */
+static const char *home_path(const char *p)
+{
+    if (!GetProgramDir() && strncasecmp(p, "PROGDIR:", 8) == 0)
+        return p + 8;
+    return p;
+}
+
 #define BM_FILE      "PROGDIR:Bookmarks.html"
 #define BM_MENU_MAX  40                 /* bookmarks shown in the menu */
 #define BM_LABEL_MAX 44
@@ -643,7 +653,7 @@ static CookieJar cookie_jar;
 
 static void load_cookies(void)
 {
-    FILE *f = fopen(COOKIE_FILE, "rb");
+    FILE *f = fopen(home_path(COOKIE_FILE), "rb");
     long len;
     char *buf;
     if (!f)
@@ -670,7 +680,7 @@ static void save_cookies(void)
     text = cookies_format(&cookie_jar, http_now(), &len);
     if (!text)
         return;
-    if ((f = fopen(COOKIE_FILE, "wb"))) {
+    if ((f = fopen(home_path(COOKIE_FILE), "wb"))) {
         if (fwrite(text, 1, (size_t)len, f) == (size_t)len && fclose(f) == 0)
             cookie_jar.changed = 0;
         else
@@ -688,7 +698,7 @@ void forget_cookies(void)
 
 static void load_bookmarks(void)
 {
-    FILE *f = fopen(BM_FILE, "rb");
+    FILE *f = fopen(home_path(BM_FILE), "rb");
     long len;
     char *buf;
     if (!f)
@@ -711,7 +721,7 @@ static BOOL save_bookmarks(void)
     BOOL ok = FALSE;
     if (!text)
         return FALSE;
-    if ((f = fopen(BM_FILE, "wb"))) {
+    if ((f = fopen(home_path(BM_FILE), "wb"))) {
         ok = fwrite(text, 1, strlen(text), f) == strlen(text);
         if (fclose(f) != 0)
             ok = FALSE;
@@ -3898,7 +3908,7 @@ static void apply_prefs(const Prefs *np, BOOL save)
         set_status("Couldn't save the settings to ENVARC:.", NULL);
     set_menu_check(MID_AUTOIMG, prefs.auto_images);
     set_menu_check(MID_ANIMATE, prefs.animate);
-    cache_setup(prefs.mem_cache_kb, prefs.disk_cache_kb, prefs.cache_dir);
+    cache_setup(prefs.mem_cache_kb, prefs.disk_cache_kb, home_path(prefs.cache_dir));
     http_use_cookies(&cookie_jar, prefs.cookies);
     if (old.toolbar != prefs.toolbar)
         rebuild_toolbar();
@@ -4409,7 +4419,7 @@ int main(int argc, char **argv)
         close_libs();
         return r;
     }
-    cache_setup(prefs.mem_cache_kb, prefs.disk_cache_kb, prefs.cache_dir);
+    cache_setup(prefs.mem_cache_kb, prefs.disk_cache_kb, home_path(prefs.cache_dir));
     {
         /* Start the Auto Load Images item ticked or not, from the settings. */
         struct NewMenu *nm;
