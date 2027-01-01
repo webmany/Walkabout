@@ -355,3 +355,9 @@ picture.datatype. Then `WA:tools/amiga/Modes` lists the modes and
 | `tools/amiga/dtest.c`   | Check datatypes picture decoding on the test machine |
 | `tests/pages/`          | Test pages: pictures, tables, forms, CSS (`css.html`), frames (`frames.html`), refresh |
 | `tools/gen_icons.py`    | Draws the toolbar icons and writes `src/icons_data.h` |
+
+## Licence
+
+Walkabout is free software under the MIT licence: see [LICENSE](LICENSE).
+AmiSSL, AmigaOS and other Amiga software it uses are not part of it and
+keep their own licences.
