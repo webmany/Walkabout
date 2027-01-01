@@ -55,7 +55,7 @@ struct Library *ClickTabBase, *ChooserBase, *CheckBoxBase, *GetFontBase,
 
 enum {
     G_TABS = 1, G_TOOLBAR, G_START, G_HOME, G_UNDERLINE,
-    G_FONT, G_FIXED,
+    G_FONT, G_FIXED, G_USEBOLD, G_BOLD,
     G_TEXT, G_BG, G_LINK, G_FOLLOWED, G_MYCOLOURS,
     G_AUTOIMG, G_CSS,
     G_MEMCACHE, G_DISKCACHE, G_CACHEDIR, G_VERIFY, G_CLEARMEM, G_CLEARDISK,
@@ -70,8 +70,8 @@ static struct Window *win;
 static struct List tab_list;
 static BOOL libs_ok;
 static Prefs edit;                       /* settings being edited */
-static struct TextAttr font_ta[2];
-static char font_name[2][PREFS_NAME_MAX + 8];
+static struct TextAttr font_ta[3];
+static char font_name[3][PREFS_NAME_MAX + 8];
 
 static STRPTR toolbar_labels[] = { (STRPTR)"Pictures", (STRPTR)"Text", (STRPTR)"Pictures and Text", NULL };
 static STRPTR start_labels[] = { (STRPTR)"Home page", (STRPTR)"Blank page", NULL };
@@ -368,7 +368,22 @@ static Object *make_window(struct Screen *scr, int tab)
                 GETFONT_TextAttr, (ULONG)font_attr(1, edit.fixed_font, edit.fixed_size),
             End,
             CHILD_Label, label("Fixed width font"),
-            LAYOUT_AddImage, label("Headings use the next sizes up."),
+            LAYOUT_AddChild, gad[G_USEBOLD] = CheckBoxObject,
+                GA_ID, G_USEBOLD,
+                GA_RelVerify, TRUE,
+                GA_Text, (ULONG)"Use a separate bold font",
+                GA_Selected, edit.bold_font[0] != '\0',
+            End,
+            LAYOUT_AddChild, gad[G_BOLD] = GetFontObject,
+                GA_ID, G_BOLD,
+                GA_RelVerify, TRUE,
+                GA_Disabled, edit.bold_font[0] == '\0',
+                GETFONT_TitleText, (ULONG)"Bold font",
+                GETFONT_MaxHeight, 36,
+                GETFONT_TextAttr, (ULONG)font_attr(2, edit.bold_font[0] ? edit.bold_font : edit.font, edit.font_size),
+            End,
+            CHILD_Label, label("Bold font"),
+            LAYOUT_AddImage, label("Headings use the next sizes up; bold text uses the bold font at each size."),
             LAYOUT_AddChild, SpaceObject, End,
         End,
         /* Colours */
@@ -745,6 +760,12 @@ static void collect(Prefs *p)
     p->underline_links = get(G_UNDERLINE, GA_Selected) != 0;
     read_font(G_FONT, p->font, sizeof(p->font), &p->font_size);
     read_font(G_FIXED, p->fixed_font, sizeof(p->fixed_font), &p->fixed_size);
+    if (get(G_USEBOLD, GA_Selected)) {
+        int ignored = 0;                  /* sizes follow the proportional font */
+        read_font(G_BOLD, p->bold_font, sizeof(p->bold_font), &ignored);
+    } else {
+        p->bold_font[0] = '\0';
+    }
     p->text_color = get(G_TEXT, GETCOLOR_Color) & 0xFFFFFF;
     p->bg_color = get(G_BG, GETCOLOR_Color) & 0xFFFFFF;
     p->link_color = get(G_LINK, GETCOLOR_Color) & 0xFFFFFF;
@@ -802,8 +823,13 @@ int prefswin_handle(Prefs *out)
             break;
         case WMHI_GADGETUP:
             switch (result & WMHI_GADGETMASK) {
+            case G_USEBOLD:
+                SetGadgetAttrs((struct Gadget *)gad[G_BOLD], win, NULL,
+                               GA_Disabled, get(G_USEBOLD, GA_Selected) == 0, TAG_END);
+                break;
             case G_FONT:
             case G_FIXED:
+            case G_BOLD:
                 DoMethod(gad[result & WMHI_GADGETMASK], GFONT_REQUEST, (ULONG)win);
                 break;
             case G_TEXT: case G_BG: case G_LINK: case G_FOLLOWED:

@@ -49,6 +49,11 @@ static UBYTE soft_style(int style)
 
 static void set_font(struct RastPort *rp, Page *pg, int slot, int style)
 {
+    if ((style & ST_BOLD) && slot >= 0 && slot < SZ_COUNT && pg->bold[slot]) {
+        SetFont(rp, pg->bold[slot]);      /* a real bold font: no made-up bold */
+        SetSoftStyle(rp, soft_style(style & ~ST_BOLD), FSF_BOLD | FSF_ITALIC | FSF_UNDERLINED);
+        return;
+    }
     SetFont(rp, pg->fonts[slot]);
     SetSoftStyle(rp, soft_style(style), FSF_BOLD | FSF_ITALIC | FSF_UNDERLINED);
 }
@@ -164,6 +169,10 @@ static void close_fonts(Page *pg)
     for (i = 0; i < FONT_SLOTS; i++)
         if (pg->opened[i] && pg->fonts[i])
             CloseFont(pg->fonts[i]);
+    for (i = 0; i < SZ_COUNT; i++)
+        if (pg->bold[i])
+            CloseFont(pg->bold[i]);
+    memset(pg->bold, 0, sizeof(pg->bold));
     memset(pg->fonts, 0, sizeof(pg->fonts));
     memset(pg->opened, 0, sizeof(pg->opened));
     pg->mslot = -1;
@@ -180,8 +189,8 @@ static void open_fonts(Page *pg)
     font_file(names[1], sizeof(names[1]), pr->fixed_font[0] ? pr->fixed_font : "courier");
     base[0] = pr->font_size;
     base[1] = pr->fixed_size;
-    snprintf(pg->font_key, sizeof(pg->font_key), "%s/%d/%s/%d", pr->font, pr->font_size,
-             pr->fixed_font, pr->fixed_size);
+    snprintf(pg->font_key, sizeof(pg->font_key), "%s/%d/%s/%d/%s", pr->font, pr->font_size,
+             pr->fixed_font, pr->fixed_size, pr->bold_font);
 
     for (fixed = 0; fixed < 2; fixed++) {
         for (size = 0; size < SZ_COUNT; size++) {
@@ -202,6 +211,23 @@ static void open_fonts(Page *pg)
                 /* Fall back to the screen's font. */
                 pg->fonts[slot] = pg->dri->dri_Font;
                 pg->opened[slot] = FALSE;
+            }
+            /* the bold font at the same size as the proportional one */
+            if (!fixed && pr->bold_font[0] && DiskfontBase && f) {
+                char bname[PREFS_NAME_MAX + 8];
+                struct TextAttr bta;
+                font_file(bname, sizeof(bname), pr->bold_font);
+                bta.ta_Name = (STRPTR)bname;
+                bta.ta_YSize = f->tf_YSize;
+                bta.ta_Style = FS_NORMAL;
+                bta.ta_Flags = 0;
+                pg->bold[size] = OpenDiskFont(&bta);
+                /* a size far off would upset the line heights: made-up bold then */
+                if (pg->bold[size] && (pg->bold[size]->tf_YSize > f->tf_YSize + 2 ||
+                                       pg->bold[size]->tf_YSize + 2 < f->tf_YSize)) {
+                    CloseFont(pg->bold[size]);
+                    pg->bold[size] = NULL;
+                }
             }
         }
     }
@@ -422,7 +448,8 @@ void page_prefs_changed(Page *pg)
 {
     char key[sizeof(pg->font_key)];
     const Prefs *pr = pg->prefs;
-    snprintf(key, sizeof(key), "%s/%d/%s/%d", pr->font, pr->font_size, pr->fixed_font, pr->fixed_size);
+    snprintf(key, sizeof(key), "%s/%d/%s/%d/%s", pr->font, pr->font_size, pr->fixed_font, pr->fixed_size,
+             pr->bold_font);
     if (strcmp(key, pg->font_key) != 0) {
         close_fonts(pg);
         open_fonts(pg);

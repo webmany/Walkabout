@@ -27,6 +27,7 @@ typedef struct Prefs {
     char font[PREFS_NAME_MAX];         /* proportional, e.g. "helvetica" */
     int  font_size;
     char fixed_font[PREFS_NAME_MAX];
+    char bold_font[PREFS_NAME_MAX];    /* for bold text; "" = the font made bold */
     int  fixed_size;
     /* Colours, 0xRRGGBB */
     unsigned long text_color, bg_color, link_color, followed_color;

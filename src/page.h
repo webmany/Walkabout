@@ -49,7 +49,8 @@ typedef struct {
     Measurer         measurer;
 
     const Prefs *prefs;                    /* fonts, colours, link style */
-    char     font_key[2 * PREFS_NAME_MAX + 16];   /* fonts currently open */
+    char     font_key[3 * PREFS_NAME_MAX + 16];   /* fonts currently open */
+    struct TextFont *bold[SZ_COUNT];       /* the bold font per size, or NULL */
 
     Doc     *doc;
     unsigned char *visited;                /* per link: followed before */

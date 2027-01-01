@@ -100,6 +100,7 @@ static const Field fields[] = {
     F("font",              T_STR,   font,              PREFS_NAME_MAX, NULL),
     F("font_size",         T_INT,   font_size,         72, NULL),
     F("fixed_font",        T_STR,   fixed_font,        PREFS_NAME_MAX, NULL),
+    F("bold_font",         T_STR,   bold_font,         PREFS_NAME_MAX, NULL),
     F("fixed_size",        T_INT,   fixed_size,        72, NULL),
     F("text_color",        T_COLOR, text_color,        0, NULL),
     F("bg_color",          T_COLOR, bg_color,          0, NULL),
