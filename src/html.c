@@ -66,6 +66,7 @@ typedef struct {
     int naligns;
     int para_align;              /* -1 if the paragraph has no align= */
     int indent, dd;
+    unsigned char bg_css;        /* CSS chose the page's background picture (or none) */
     struct { int ordered, counter; } lists[MAX_NEST];
     int nlists;
     int pending_space;           /* whitespace seen since the last word */
@@ -519,6 +520,38 @@ static int num_attr(const char *a, int alen, const char *name, int dflt, int bar
     while (*q >= '0' && *q <= '9' && n <= maxv)
         n = n * 10 + (*q++ - '0');
     return n > maxv ? maxv : n;
+}
+
+/* The page's background picture: an image that no item shows. */
+static void set_bg_image(Parser *p, const char *src)
+{
+    Doc *d = p->doc;
+    DocImage *im;
+    while (*src == ' ')
+        src++;
+    if (!src[0] || d->nimages >= DOC_MAX_IMAGES)
+        return;
+    if (d->bg_image >= 0) {              /* a later one wins: reuse its entry */
+        d->images[d->bg_image].src = pool_add(p, src, (long)strlen(src));
+        return;
+    }
+    if (d->nimages == d->images_cap) {
+        long ncap = d->images_cap ? d->images_cap * 2 : 16;
+        DocImage *ni = realloc(d->images, (size_t)ncap * sizeof(DocImage));
+        if (!ni) {
+            p->failed = 1;
+            return;
+        }
+        d->images = ni;
+        d->images_cap = ncap;
+    }
+    im = &d->images[d->nimages];
+    memset(im, 0, sizeof(*im));
+    im->src = pool_add(p, src, (long)strlen(src));
+    im->border = -1;
+    im->control = -1;
+    im->usemap = -1;
+    d->bg_image = (short)d->nimages++;
 }
 
 static int add_docbox(Parser *p, const char *a, int alen, DocBox **out)
@@ -1523,6 +1556,11 @@ static const char *tag_action(Parser *p, const char *name, int closing,
         if (get_attr(a, alen, "text", v, sizeof(v)))    d->text_color = html_parse_color(v);
         if (get_attr(a, alen, "link", v, sizeof(v)))    d->link_color = html_parse_color(v);
         if (get_attr(a, alen, "vlink", v, sizeof(v)))   d->vlink_color = html_parse_color(v);
+        {
+            char u[URL_MAX_ATTR];
+            if (!p->bg_css && get_attr(a, alen, "background", u, sizeof(u)))
+                set_bg_image(p, u);
+        }
     } else if (name_is(name, "meta") && !closing) {
         char c[URL_MAX_ATTR];
         int secs;
@@ -1918,6 +1956,15 @@ static const char *handle_tag(Parser *p, const char *name, int closing,
             p->doc->bgcolor = st.background;
         if (st.color != CSS_NO_COLOR)
             p->doc->text_color = st.color;
+        if (st.bg_url != CSS_URL_UNSET)
+            p->bg_css = 1;
+        if (st.bg_url == CSS_URL_NONE) {
+            p->doc->bg_image = -1;
+        } else if (st.bg_url != CSS_URL_UNSET) {
+            char u[URL_MAX_ATTR];
+            if (css_bg_url(p->css, &st, u, sizeof(u)))
+                set_bg_image(p, u);
+        }
     }
     if (st.display == CSS_DISPLAY_INLINE && in_list(name, inlinable)) {
         e->skip = 1;
@@ -2204,6 +2251,7 @@ static Doc *new_doc(void)
     d->refresh_secs = -1;
     d->refresh_url = -1;
     d->bgcolor = d->text_color = d->link_color = d->vlink_color = COLOR_DEFAULT;
+    d->bg_image = -1;
     return d;
 }
 

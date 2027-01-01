@@ -431,6 +431,28 @@ static void test_box_model(void)
     CHECK(first_x("<body class=m>a</body>", ".m{margin:40px}") == plain);           /* body keeps its own */
 }
 
+/* Page background pictures: body background=, and CSS on body. */
+static const char *bg_src(const char *html, const char *css)
+{
+    static char out[128];
+    Doc *d = doc_from_html_css(html, (long)strlen(html), css, (long)strlen(css), 300);
+    out[0] = '\0';
+    if (d && d->bg_image >= 0 && d->bg_image < d->nimages)
+        snprintf(out, sizeof out, "%s", d->pool + d->images[d->bg_image].src);
+    doc_free(d);
+    return out;
+}
+
+static void test_bg_image(void)
+{
+    CHECK(strcmp(bg_src("<body background=t.gif>x", ""), "t.gif") == 0);
+    CHECK(strcmp(bg_src("<body>x", "body{background:#fff url('a b.png') repeat}"), "a b.png") == 0);
+    CHECK(strcmp(bg_src("<body style=\"background-image:url(c.gif)\">x", ""), "c.gif") == 0);
+    CHECK(strcmp(bg_src("<body background=t.gif>x", "body{background-image:none}"), "") == 0);
+    CHECK(strcmp(bg_src("<body>x", "body{background:url(data:image/png;base64,AAAA)}"), "") == 0);
+    CHECK(strcmp(bg_src("<p>x", ""), "") == 0);
+}
+
 /* Alignments nested deeper than the parser keeps (once read past its array). */
 static void test_deep_align(void)
 {
@@ -1096,6 +1118,7 @@ int main(void)
     test_floats();
     test_deep_align();
     test_box_model();
+    test_bg_image();
     printf("html/layout: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

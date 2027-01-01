@@ -184,6 +184,7 @@ typedef struct {
     long refresh_url;       /* where it goes (pool offset), or -1 for this page */
     char title[128];
     unsigned long bgcolor, text_color, link_color, vlink_color;   /* or COLOR_DEFAULT */
+    short bg_image;         /* the page's background picture (an image no item shows), or -1 */
 } Doc;
 
 /* Parse HTML (any encoding the text module understands). NULL if out of memory. */

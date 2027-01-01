@@ -673,6 +673,64 @@ static struct BitMap *picture_at(Page *pg, int image, PageImage *pic, int w, int
     return bm;
 }
 
+/* The page's background picture, tiled over r with a tile corner at
+   (ox, oy). It is copied side by side into a tile at least 128 pixels
+   each way first (kept in the image's 'scaled'), so small patterns take
+   few blits. */
+static void draw_bg_picture(Page *pg, struct RastPort *rp, const struct Rectangle *r, int ox, long oy)
+{
+    int bi = pg->doc->bg_image;
+    PageImage *pi = shown_image(pg, bi), *here;
+    struct BitMap *t;
+    int tw, th, x;
+    long y, sy, sx;
+
+    if (!pi || pi->w <= 0 || pi->h <= 0)
+        return;
+    here = &pg->images[bi];
+    tw = pi->w * ((127 + pi->w) / pi->w);
+    th = pi->h * ((127 + pi->h) / pi->h);
+    if (tw > 1024) tw = pi->w;
+    if (th > 1024) th = pi->h;
+    if (tw == pi->w && th == pi->h) {
+        t = pi->bm;
+    } else if (here->scaled && here->sw == tw && here->sh == th) {
+        t = here->scaled;
+    } else {
+        if (here->scaled)
+            FreeBitMap(here->scaled);
+        here->scaled = t = AllocBitMap((ULONG)tw, (ULONG)th, GetBitMapAttr(pi->bm, BMA_DEPTH), 0, pi->bm);
+        if (t) {
+            int tx, ty;
+            for (ty = 0; ty < th; ty += pi->h)
+                for (tx = 0; tx < tw; tx += pi->w)
+                    BltBitMap(pi->bm, 0, 0, t, tx, ty, pi->w, pi->h, 0xC0, 0xFF, NULL);
+            here->sw = tw;
+            here->sh = th;
+        } else {
+            t = pi->bm;
+            tw = pi->w;
+            th = pi->h;
+        }
+    }
+    sy = r->MinY - (((r->MinY - oy) % th) + th) % th;
+    sx = r->MinX - (((r->MinX - ox) % tw) + tw) % tw;
+    for (y = sy; y <= r->MaxY; y += th) {
+        int srcy = y < r->MinY ? (int)(r->MinY - y) : 0;
+        int h = th - srcy;
+        if (y + srcy + h - 1 > r->MaxY)
+            h = (int)(r->MaxY - (y + srcy)) + 1;
+        for (x = (int)sx; x <= r->MaxX; x += tw) {
+            int srcx = x < r->MinX ? r->MinX - x : 0;
+            int w = tw - srcx;
+            if (x + srcx + w - 1 > r->MaxX)
+                w = r->MaxX - (x + srcx) + 1;
+            if (w > 0 && h > 0)
+                BltBitMapRastPort(t, srcx, srcy, rp, x + srcx, (int)(y + srcy), w, h, 0xC0);
+        }
+    }
+}
+
 /* A sized image: the picture if loaded, else a sunken frame with the alt text. */
 static void draw_picture(Page *pg, struct RastPort *rp, const DocItem *it, int x, int baseline,
                          int w, int h, int b, LONG border_pen, LONG text_pen, LONG bg)
@@ -1082,6 +1140,8 @@ static void draw_page(Page *pg, struct RastPort *rp, struct Layer *layer, const 
     if (only_image < 0) {
         SetAPen(rp, bg);
         RectFill(rp, r.MinX, r.MinY, r.MaxX, r.MaxY);
+        if (doc && doc->bg_image >= 0 && !print && !mine)
+            draw_bg_picture(pg, rp, &r, box->Left, (long)box->Top - top0);
         if (doc && pg->layout.nboxes)
             draw_boxes(pg, rp, box, top0, bottom,
                        print ? 0xFFFFFF : !mine && doc->bgcolor != COLOR_DEFAULT ? doc->bgcolor : pr->bg_color,
@@ -1329,8 +1389,11 @@ long page_control_frag(const Page *pg, int control)
 
 void page_draw_image(Page *pg, struct Window *win, const struct IBox *box, int image)
 {
-    if (pg->doc && image >= 0 && image < pg->nimages)
-        draw_page(pg, win->RPort, win->WLayer, box, pg->top, image, FALSE, 0, NULL);
+    if (!pg->doc || image < 0 || image >= pg->nimages)
+        return;
+    if (image == pg->doc->bg_image || (pg->doc->bg_image >= 0 && pg->images[pg->doc->bg_image].share == image))
+        image = -1;                      /* the background: everything over it again */
+    draw_page(pg, win->RPort, win->WLayer, box, pg->top, image, FALSE, 0, NULL);
 }
 
 void page_set_highlight(Page *pg, long first, long last)

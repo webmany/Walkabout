@@ -47,7 +47,13 @@ typedef struct {
                                    CSS_AUTO (margins), or CSS_UNSET */
     short max_width;            /* CSS_UNSET, or pixels / percent (max_width_pct) */
     unsigned char max_width_pct;
+    long bg_url;                /* background-image: CSS_URL_ values, or where it is kept */
 } CssStyle;
+
+#define CSS_URL_UNSET  (-1)
+#define CSS_URL_NONE   (-3)         /* background-image: none */
+#define CSS_URL_INLINE (-2)         /* from a style attribute (kept until the next one) */
+
 
 #define CSS_AUTO (-2)
 enum { CSS_MT, CSS_MR, CSS_MB, CSS_ML, CSS_PT, CSS_PR, CSS_PB, CSS_PL };
@@ -68,6 +74,10 @@ typedef struct {
 } CssElem;
 
 typedef struct CssSheet CssSheet;
+
+/* The background-image URL of a style css_compute gave: 1 and the URL in
+   out, or 0 if it has none. */
+int css_bg_url(const CssSheet *sheet, const CssStyle *st, char *out, int outlen);
 
 /* Parse style sheet text (which may be several sheets one after another).
    view_width is the width in pixels to judge @media (min/max-width) by.

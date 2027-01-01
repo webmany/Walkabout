@@ -236,6 +236,58 @@ void css_style_init(CssStyle *s)
         s->box[i] = CSS_UNSET;
     s->max_width = CSS_UNSET;
     s->max_width_pct = 0;
+    s->bg_url = CSS_URL_UNSET;
+}
+
+static long pool_add(CssSheet *sh, const char *s, int n, int fold);
+static CssSheet *url_sheet;         /* the sheet being parsed: URLs go in its pool */
+static char inline_url[512];        /* the last style attribute's URL */
+
+/* url(...) somewhere in [v, ve): keep it, and set st->bg_url. */
+static void take_url(CssStyle *st, const char *v, const char *ve)
+{
+    const char *p, *e;
+    for (p = v; p + 4 <= ve; p++)
+        if (ci_eq_n(p, "url(", 4))
+            break;
+    if (p + 4 > ve) {
+        for (p = v; p + 4 <= ve; p++)
+            if (ci_eq_n(p, "none", 4))
+                st->bg_url = CSS_URL_NONE;
+        return;
+    }
+    p += 4;
+    for (e = p; e < ve && *e != ')'; e++)
+        ;
+    while (p < e && (*p == ' ' || *p == '"' || *p == '\''))
+        p++;
+    while (e > p && (e[-1] == ' ' || e[-1] == '"' || e[-1] == '\''))
+        e--;
+    if (e <= p || e - p >= (long)sizeof(inline_url) || (e - p > 5 && ci_eq_n(p, "data:", 5)))
+        return;
+    if (url_sheet) {
+        long at = pool_add(url_sheet, p, (int)(e - p), 0);
+        if (at >= 0)
+            st->bg_url = at;
+    } else {
+        memcpy(inline_url, p, (size_t)(e - p));
+        inline_url[e - p] = '\0';
+        st->bg_url = CSS_URL_INLINE;
+    }
+}
+
+int css_bg_url(const CssSheet *sheet, const CssStyle *st, char *out, int outlen)
+{
+    const char *u = NULL;
+    if (st->bg_url == CSS_URL_INLINE)
+        u = inline_url;
+    else if (st->bg_url >= 0 && sheet && st->bg_url < sheet->pool_len)
+        u = sheet->pool + st->bg_url;
+    if (!u || !u[0] || outlen < 2)
+        return 0;
+    strncpy(out, u, (size_t)outlen - 1);
+    out[outlen - 1] = '\0';
+    return 1;
 }
 
 static int number(const char **sp, const char *e, long *hundredths);
@@ -508,6 +560,7 @@ static void declare(CssStyle *st, const char *n, const char *ne, const char *v, 
         if (c != CSS_NO_COLOR)
             st->background = c;
     } else if (word_is(n, ne, "background")) {
+        take_url(st, v, ve);
         /* the first word that is a colour */
         const char *t = v;
         while (t < ve) {
@@ -573,6 +626,8 @@ static void declare(CssStyle *st, const char *n, const char *ne, const char *v, 
         for (p = v; p + 9 <= ve; p++)
             if (ci_eq_n(p, "underline", 9))
                 st->underline = 1;
+    } else if (word_is(n, ne, "background-image")) {
+        take_url(st, v, ve);
     } else if (word_is(n, ne, "margin") || word_is(n, ne, "padding")) {
         box_shorthand(st, *n == 'm' || *n == 'M' ? CSS_MT : CSS_PT, v, ve);
     } else if (ne - n > 7 && (ci_eq_n(n, "margin-", 7) || (ne - n > 8 && ci_eq_n(n, "padding-", 8)))) {
@@ -1004,8 +1059,11 @@ CssSheet *css_parse(const char *text, long len, int view_width)
     for (i = 0; i < HASH_SIZE; i++)
         sh->head[i] = -1;
     sh->view_width = view_width;
-    if (text && len > 0)
+    if (text && len > 0) {
+        url_sheet = sh;
         parse_rules(sh, text, text + len, &order, 0);
+        url_sheet = NULL;
+    }
     return sh;
 }
 
@@ -1193,6 +1251,8 @@ static void merge(CssStyle *o, const CssStyle *s)
     for (int i = 0; i < 8; i++)
         if (s->box[i] != CSS_UNSET)
             o->box[i] = s->box[i];
+    if (s->bg_url != CSS_URL_UNSET)
+        o->bg_url = s->bg_url;
     if (s->max_width != CSS_UNSET) {
         o->max_width = s->max_width;
         o->max_width_pct = s->max_width_pct;
