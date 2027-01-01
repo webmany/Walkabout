@@ -2881,6 +2881,8 @@ static void load_images(void)
                 page_image_share(&page, i, j);
             else
                 page_image_failed(&page, i);
+        } else if (page_image_state(&page, i) == IMG_LOADED) {
+            /* already decoded while sizing (the server sent all of it) */
         } else {
             HttpResponse resp;
             int rc;

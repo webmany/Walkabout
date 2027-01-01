@@ -99,6 +99,10 @@ clean:
 tools/amiga/Ptr: tools/amiga/ptr.c
 	$(CC) $(CPU) -O2 -noixemul -Wall -o $@ $<
 
+# DTLoop: decodes a picture many times through datatypes, to check for leaks.
+tools/amiga/DTLoop: tools/amiga/dtloop.c
+	$(CC) $(CPU) -O2 -noixemul -Wall -o $@ $<
+
 # Modes: lists screen modes; "Modes WB <id> <depth>" sets Workbench's.
 tools/amiga/Modes: tools/amiga/modes.c
 	$(CC) $(CPU) -O2 -noixemul -Wall -o $@ $<

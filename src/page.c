@@ -1460,6 +1460,19 @@ int page_image_decode(Page *pg, int image, const void *data, long len)
     if (image < 0 || image >= pg->nimages || !DataTypesBase || len <= 0)
         goto fail;
     pi = &pg->images[image];
+    if (pi->dto) {
+        /* decoded before: let the old one go (its lock and temp file too) */
+        if (pi->scaled) {
+            FreeBitMap(pi->scaled);
+            pi->scaled = NULL;
+        }
+        free_anim(pg, pi);
+        DisposeDTObject(pi->dto);
+        pi->dto = NULL;
+        pi->bm = NULL;
+        delete_tmp(pi->tmpfile);
+        pi->tmpfile = 0;
+    }
 
     o = NULL;
     if (memory_ok) {
