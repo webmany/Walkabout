@@ -260,7 +260,8 @@ static void free_anim(Page *pg, PageImage *pi)
     if (pi->pens) {
         for (i = 0; i < pi->npens; i++)
             ReleasePen(cm, (ULONG)pi->pens[i]);
-        ReleasePen(cm, (ULONG)pi->pens[255]);
+        if (pi->pens[255] >= 0)
+            ReleasePen(cm, (ULONG)pi->pens[255]);
         free(pi->pens);
     }
     free(pi->delays);
@@ -295,6 +296,8 @@ static void make_anim(Page *pg, PageImage *pi, const void *data, long len, ULONG
     }
     pi->pens = malloc(256 * sizeof(LONG));
     pi->frames = calloc((size_t)g.nframes, sizeof(struct BitMap *));
+    if (pi->pens)
+        pi->pens[255] = -1;                /* nothing obtained yet */
     if (!pi->pens || !pi->frames)
         goto fail;
     pi->pens[255] = ObtainBestPen(cm, ((bg >> 16) & 0xFF) * 0x01010101UL, ((bg >> 8) & 0xFF) * 0x01010101UL,

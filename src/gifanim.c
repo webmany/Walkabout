@@ -294,7 +294,7 @@ int gifanim_decode(const void *data, long len, long max_pixels, GifAnim *g)
             g->delays[g->nframes] = (unsigned short)(delay < 2 ? 10 : delay);
             g->nframes++;
             /* what this frame leaves for the next */
-            if (disposal == 2) {
+            if (disposal == 2 && fx < g->w) {   /* (a frame may lie outside the picture) */
                 for (y = fy; y < fy + fh && y < g->h; y++)
                     memset(canvas + (long)y * g->w + fx, 255,
                            (size_t)(fx + fw > g->w ? g->w - fx : fw));

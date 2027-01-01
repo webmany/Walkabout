@@ -79,6 +79,40 @@ int main(void)
             gifanim_free(&g);
         free(junk);
     }
+    /* frames placed past the right edge that clear their area after
+       (disposal 2): once wrote past the canvas */
+    if (d) {
+        unsigned char *m = malloc((size_t)n);
+        long q = 13 + ((d[10] & 0x80) ? 3L * (2 << (d[10] & 7)) : 0);
+        int nimg = 0;
+        memcpy(m, d, (size_t)n);
+        while (q < n && m[q] != 0x3B) {
+            if (m[q] == 0x21) {
+                if (m[q + 1] == 0xF9)
+                    m[q + 3] = (unsigned char)((m[q + 3] & ~0x1C) | (2 << 2));
+                q += 2;
+                while (q < n && m[q])
+                    q += m[q] + 1;
+                q++;
+            } else if (m[q] == 0x2C) {
+                if (nimg++ > 0) {
+                    m[q + 1] = 100;        /* left = 100, picture is 40 wide */
+                    m[q + 2] = 0;
+                }
+                q += 10 + ((m[q + 9] & 0x80) ? 3L * (2 << (m[q + 9] & 7)) : 0);
+                q++;                       /* LZW minimum code size */
+                while (q < n && m[q])
+                    q += m[q] + 1;
+                q++;
+            } else {
+                break;
+            }
+        }
+        CHECK(nimg == 4);
+        CHECK(gifanim_decode(m, n, 1000000, &g) == 0 && g.nframes == 4);
+        gifanim_free(&g);
+        free(m);
+    }
     free(d);
     printf("gifanim: %d checks, %d failed\n", checks, failed);
     return failed != 0;

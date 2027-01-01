@@ -2198,6 +2198,18 @@ static void save_buffer(const char *url, const char *disp, const char *data, lon
     say_saved(path, len);
 }
 
+/* s for inside quotes on a command line: each * doubled. */
+static void dos_quote(char *out, int outlen, const char *s)
+{
+    int o = 0;
+    for (; *s && o < outlen - 2; s++) {
+        if (*s == '*')
+            out[o++] = '*';
+        out[o++] = *s;
+    }
+    out[o] = '\0';
+}
+
 /* Downloads go straight to disk as they arrive. */
 typedef struct {
     HttpSink base;
@@ -2231,8 +2243,12 @@ static int save_want(HttpSink *s, const char *url, const char *headers)
            the login isn't passed on.) */
         static Url u;
         if (url_parse(url, &u) != 0 || !http_has_login(u.host)) {
-            static char cmd[URL_MAX + 1200];
-            snprintf(cmd, sizeof(cmd), "\"%s\" DOWNLOAD \"%s\" \"%s\"", program_path, url, ss->path);
+            static char cmd[3 * URL_MAX];
+            char qu[2 * URL_MAX], qp[1100];
+            /* inside quotes, * is AmigaDOS's escape character: ** is one */
+            dos_quote(qu, sizeof(qu), url);
+            dos_quote(qp, sizeof(qp), ss->path);
+            snprintf(cmd, sizeof(cmd), "\"%s\" DOWNLOAD \"%s\" \"%s\"", program_path, qu, qp);
             if (run_async(cmd)) {
                 ss->background = TRUE;
                 return -1;              /* this fetch stops; that one starts */
