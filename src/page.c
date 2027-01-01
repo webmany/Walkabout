@@ -1417,6 +1417,33 @@ void page_image_share(Page *pg, int image, int from)
         pg->stale = TRUE;
 }
 
+/* Blend a picture's alpha channel with colour bg, a row at a time,
+   leaving it opaque. */
+static void blend_alpha(Object *o, int w, int h, ULONG bg)
+{
+    UBYTE *row = malloc((size_t)w * 4);
+    int y, x;
+    unsigned br = (bg >> 16) & 0xFF, bgr = (bg >> 8) & 0xFF, bb = bg & 0xFF;
+    if (!row)
+        return;
+    for (y = 0; y < h; y++) {
+        if (!DoMethod(o, PDTM_READPIXELARRAY, (ULONG)row, PBPAFMT_ARGB, (ULONG)w * 4, 0UL, (ULONG)y, (ULONG)w, 1UL))
+            break;
+        for (x = 0; x < w; x++) {
+            UBYTE *p = row + 4 * x;
+            unsigned a = p[0];
+            if (a != 255) {
+                p[1] = (UBYTE)((p[1] * a + br * (255 - a) + 127) / 255);
+                p[2] = (UBYTE)((p[2] * a + bgr * (255 - a) + 127) / 255);
+                p[3] = (UBYTE)((p[3] * a + bb * (255 - a) + 127) / 255);
+                p[0] = 255;
+            }
+        }
+        DoMethod(o, PDTM_WRITEPIXELARRAY, (ULONG)row, PBPAFMT_ARGB, (ULONG)w * 4, 0UL, (ULONG)y, (ULONG)w, 1UL);
+    }
+    free(row);
+}
+
 int page_image_decode(Page *pg, int image, const void *data, long len)
 {
     PageImage *pi;
@@ -1500,6 +1527,13 @@ int page_image_decode(Page *pg, int image, const void *data, long len)
         c[0] = ((bg >> 16) & 0xFF) * 0x01010101UL;
         c[1] = ((bg >> 8) & 0xFF) * 0x01010101UL;
         c[2] = (bg & 0xFF) * 0x01010101UL;
+    } else {
+        /* An alpha channel (PNG): blend each pixel with the page colour,
+           as a real browser would over a plain background. */
+        ULONG has_alpha = 0;
+        GetDTAttrs(o, PDTA_AlphaChannel, (ULONG)&has_alpha, TAG_END);
+        if (has_alpha || bmh->bmh_Masking == mskHasAlpha)
+            blend_alpha(o, tw, th, bg);
     }
 
     if (!DoMethod(o, DTM_PROCLAYOUT, 0UL, 1UL)) {
